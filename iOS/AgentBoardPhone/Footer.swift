@@ -27,49 +27,162 @@ struct UsageBar: View {
     }
 }
 
-/// The organization screen's foot: the agents' plan usage, then each connected host's processor,
-/// memory and storage. Each part hides while it has nothing to say.
-struct BrowseFooter: View {
+extension HostStats {
+    /// What a strain says of a host's health, as the Mac's compute menu.
+    static func verdict(_ strain: Double) -> String {
+        strain > 0.9 ? "Critical" : strain > 0.75 ? "Under load" : "Healthy"
+    }
+
+    /// "3.1 / 8 GB", as the Mac's compute menu.
+    static func used(_ used: UInt64, of total: UInt64) -> String {
+        let gigabytes = { (bytes: UInt64, digits: Int) in (Double(bytes) / 1_073_741_824).formatted(.number.precision(.fractionLength(digits))) }
+        return "\(gigabytes(used, 1)) / \(gigabytes(total, 0)) GB"
+    }
+}
+
+/// A control's own area in the bars: a solid fill on a soft continuous shape.
+private let chipShape = RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
+
+/// The organization screen's bottom bar: the most strained host and the agents' plan, each a
+/// small gauge that opens Compute.
+struct ComputeStrip: View {
     let hosts: Hosts
     let organization: UUID?
 
     var body: some View {
-        let measured = hosts.list.compactMap { host in hosts.link(id: host.id).flatMap { link in link.hostStats.map { (host, $0) } } }
-        VStack(spacing: 8) {
-            AgentUsageBlock(link: hosts.list.lazy.compactMap { hosts.link(id: $0.id) }.first { $0.phase == .connected }, organization: organization)
-            if !measured.isEmpty {
-                VStack(alignment: .leading, spacing: 10) {
-                    ForEach(measured, id: \.0.id) { host, stats in
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(host.name).font(Theme.Font.label).foregroundStyle(Theme.ink).lineLimit(1)
-                            HStack(spacing: 12) {
-                                item("CPU", stats.cpu)
-                                item("Memory", HostStats.fraction(stats.memoryUsed, stats.memoryTotal))
-                                item("Storage", HostStats.fraction(stats.diskUsed, stats.diskTotal))
-                            }
-                        }
-                        .accessibilityElement(children: .combine)
+        let strains = hosts.list.compactMap { hosts.link(id: $0.id)?.hostStats?.strain }
+        HStack(spacing: 8) {
+            NavigationLink(value: Route.hosts) {
+                HStack(spacing: 8) {
+                    Image(systemName: "desktopcomputer").font(Theme.Font.label).foregroundStyle(Theme.ink).accessibilityHidden(true)
+                    if let worst = strains.max() {
+                        MiniGauge(title: "Load", fraction: worst, color: worst > 0.9 ? Theme.danger : Theme.accent)
+                    } else {
+                        Text("Compute").font(Theme.Font.label).foregroundStyle(Theme.ink)
                     }
                 }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
-                .transition(.opacity)
+                .chip()
             }
+            .accessibilityLabel("Compute")
+            .accessibilityValue(strains.max().map { HostStats.verdict($0) } ?? "")
+            .accessibilityHint("Each host's processor, memory and storage, and the agents' plan usage.")
+            AgentUsageBlock(link: hosts.list.lazy.compactMap { hosts.link(id: $0.id) }.first { $0.phase == .connected },
+                            organization: organization, compact: true)
+            Spacer(minLength: 0)
         }
         .padding(.horizontal, 16).padding(.vertical, 8)
-        .animation(.smooth, value: measured.map(\.1))
+        .background(Theme.window)
+        .animation(.smooth, value: strains)
     }
+}
 
-    private func item(_ title: String, _ fraction: Double) -> some View {
-        let high = fraction > 0.9
-        return VStack(alignment: .leading, spacing: 5) {
+/// A title and a percent over a short bar, for the bars.
+struct MiniGauge: View {
+    let title: String
+    let fraction: Double
+    let color: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 4) {
                 Text(title).foregroundStyle(Theme.inkMuted)
                 Text(fraction, format: .percent.precision(.fractionLength(0))).fontWeight(.semibold).monospacedDigit()
-                    .foregroundStyle(high ? Theme.danger : Theme.ink).contentTransition(.numericText())
+                    .foregroundStyle(Theme.ink).contentTransition(.numericText())
             }
             .font(Theme.Font.caption).lineLimit(1)
+            UsageBar(fraction: fraction, color: color)
+        }
+        .frame(width: 72, alignment: .leading)
+    }
+}
+
+extension View {
+    /// A bar control: its own solid area, a comfortable touch target.
+    fileprivate func chip() -> some View {
+        padding(.horizontal, 12).frame(minHeight: 44).background(Theme.surfaceDeep, in: chipShape).contentShape(chipShape)
+    }
+}
+
+/// The account's hosts as the Mac's compute menu shows them: each one's state and health, and
+/// what it is using; tapping one opens its worktrees.
+struct ComputeHosts: View {
+    let hosts: Hosts
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(hosts.list) { host in
+                NavigationLink(value: host) { row(host, stats: hosts.link(id: host.id)?.hostStats) }
+                    .buttonStyle(.plain)
+                    .disabled(!host.online)
+            }
+        }
+        .padding(6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
+        .animation(.smooth, value: hosts.list.map { hosts.link(id: $0.id)?.hostStats })
+    }
+
+    private static func symbol(_ platform: String?) -> String {
+        let platform = platform ?? ""
+        return platform.hasPrefix("linux") ? "server.rack" : platform.hasPrefix("windows") ? "pc" : "desktopcomputer"
+    }
+
+    private func row(_ host: Host, stats: HostStats?) -> some View {
+        let state = hosts.state(host)
+        let online = state.text == "Online"
+        let verdict = online ? stats.map { HostStats.verdict($0.strain) } : nil
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Image(systemName: Self.symbol(host.platform))
+                    .font(Theme.Font.title).foregroundStyle(online ? Theme.ink : Theme.inkMuted)
+                    .frame(width: 40, height: 40)
+                    .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(host.name).font(Theme.Font.heading).foregroundStyle(Theme.ink).lineLimit(1)
+                    HStack(spacing: 6) {
+                        Text(state.text).foregroundStyle(state.color)
+                        if let verdict {
+                            Text(verdict).foregroundStyle(verdict == "Critical" ? Theme.danger : verdict == "Under load" ? Theme.deep : Theme.inkMuted)
+                        }
+                    }
+                    .font(Theme.Font.caption).lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                if host.online { Image(systemName: "chevron.right").font(Theme.Font.label).foregroundStyle(Theme.inkMuted) }
+            }
+            if online, let stats {
+                HStack(spacing: 12) {
+                    item("CPU", stats.cpu.formatted(.percent.precision(.fractionLength(0))), fraction: stats.cpu)
+                    item("Memory", HostStats.used(stats.memoryUsed, of: stats.memoryTotal), fraction: HostStats.fraction(stats.memoryUsed, stats.memoryTotal))
+                    item("Storage", HostStats.used(stats.diskUsed, of: stats.diskTotal), fraction: HostStats.fraction(stats.diskUsed, stats.diskTotal))
+                }
+                .font(Theme.Font.caption)
+            } else if online {
+                // Holds the stats' place until the first ones arrive.
+                HStack(spacing: 12) {
+                    ForEach(0..<3, id: \.self) { _ in
+                        RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous).fill(Theme.surfaceDeep).frame(height: 13)
+                    }
+                }
+                .accessibilityHidden(true)
+            }
+        }
+        .padding(10)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .accessibilityHint(host.online ? "Opens its worktrees." : "")
+    }
+
+    private func item(_ title: String, _ value: String, fraction: Double) -> some View {
+        let high = fraction > 0.9
+        return VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title).foregroundStyle(Theme.inkMuted)
+                Text(value).fontWeight(.semibold).monospacedDigit().foregroundStyle(high ? Theme.danger : Theme.ink)
+                    .contentTransition(.numericText()).minimumScaleFactor(0.8)
+            }
+            .lineLimit(1)
             UsageBar(fraction: fraction, color: high ? Theme.danger : Theme.accent)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -120,6 +233,11 @@ struct AgentUsage: Equatable {
         return usage.session == nil && usage.week == nil ? nil : usage
     }
 
+    /// "Resets Thu 14:00"; nil without a time.
+    static func resets(_ window: Window) -> String? {
+        window.resetsAt.map { "Resets \($0.formatted(.dateTime.weekday(.abbreviated).hour().minute()))" }
+    }
+
     private static func window(_ value: Any?) -> Window? {
         guard let value = value as? [String: Any], let used = (value["utilization"] as? NSNumber)?.doubleValue else { return nil }
         let fractional = ISO8601DateFormatter()
@@ -146,12 +264,27 @@ struct AgentUsage: Equatable {
 struct AgentUsageBlock: View {
     let link: HostLink?
     let organization: UUID?
+    /// The bottom bar's gauges, which open Compute; else the whole block, with when each resets.
+    var compact = false
     @State private var usage: AgentUsage?
     private static let provider = AgentCatalog.provider(id: "claude")
 
     var body: some View {
         ZStack {
-            if let usage {
+            if let usage, compact {
+                NavigationLink(value: Route.hosts) {
+                    HStack(spacing: 10) {
+                        AgentIcon(providerID: "claude").frame(width: 14, height: 14).accessibilityHidden(true)
+                        if let session = usage.session { MiniGauge(title: "Session", fraction: session.used / 100, color: Self.color(session, Theme.accent)) }
+                        if let week = usage.week { MiniGauge(title: "Week", fraction: week.used / 100, color: Self.color(week, Theme.deep)) }
+                    }
+                    .chip()
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("Agent usage")
+                .accessibilityHint("Opens Compute, with when each limit resets.")
+                .transition(.opacity)
+            } else if let usage {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 6) {
                         AgentIcon(providerID: "claude").frame(width: 14, height: 14).accessibilityHidden(true)
@@ -183,18 +316,25 @@ struct AgentUsageBlock: View {
         }
     }
 
+    private static func color(_ window: AgentUsage.Window, _ color: Color) -> Color { window.used > 80 ? Theme.danger : color }
+
     private func row(_ title: String, _ window: AgentUsage.Window, color: Color) -> some View {
         let used = window.used / 100
-        return HStack(spacing: 10) {
-            Text(title).font(Theme.Font.caption).foregroundStyle(Theme.inkMuted).frame(width: 56, alignment: .leading)
-            UsageBar(fraction: used, color: used > 0.8 ? Theme.danger : color)
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 10) {
+                Text(title).font(Theme.Font.caption).foregroundStyle(Theme.inkMuted).frame(width: 56, alignment: .leading)
+                UsageBar(fraction: used, color: Self.color(window, color))
             Text(used, format: .percent.precision(.fractionLength(0)))
                 .font(Theme.Font.caption.weight(.semibold).monospacedDigit())
                 .foregroundStyle(Theme.ink)
                 .frame(minWidth: 36, alignment: .trailing)
                 .contentTransition(.numericText())
+            }
+            // The Mac says it on hover; a phone has none, so it is written under the bar.
+            if let resets = AgentUsage.resets(window) {
+                Text(resets).font(Theme.Font.caption).foregroundStyle(Theme.inkMuted).padding(.leading, 66)
+            }
         }
         .accessibilityElement(children: .combine)
-        .accessibilityHint(window.resetsAt.map { "Resets \($0.formatted(.dateTime.weekday(.abbreviated).hour().minute()))" } ?? "")
     }
 }

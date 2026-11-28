@@ -110,7 +110,7 @@ struct CanvasView: View {
                     ForEach(cards) { card in
                         let rect = place(frame(card))
                         CardView(link: link, card: card, live: visible.intersects(frame(card)), zoom: rasterZoom ?? scale,
-                                 lifted: lifted?.id == card.id)
+                                 lifted: lifted?.id == card.id, place: worktree.place)
                         .frame(width: rect.width, height: rect.height)
                         .offset(x: rect.minX, y: rect.minY)
                         .onTapGesture { opened = card }
@@ -236,7 +236,7 @@ struct CanvasView: View {
                 if let asked {
                     DebugTerm.log("decision: opened \"\(asked.ask.question)\"")
                     try? await Task.sleep(nanoseconds: UInt64(DebugLaunch.value("answerDelay").flatMap(Double.init) ?? 10) * 1_000_000_000)
-                    link.send(BoardSay.answerDecision(asked.id, answer))
+                    link.send(BoardSay.answerDecision(asked.id, answer == "ok" ? .ok : .option(answer)))
                     DebugTerm.log("decision: answered \(answer)")
                     for _ in 0..<120 {
                         try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -580,14 +580,16 @@ extension Card: Hashable {
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
 }
 
-/// A terminal card: a solid header, the live screen under it, and the agent's open decision in
-/// a balloon above. Held, it wears the accent ring, as a focused card on the Mac.
+/// A terminal card: a solid header, the live screen under it, and the agent's decisions in
+/// a balloon at its left. Held, it wears the accent ring, as a focused card on the Mac.
 struct CardView: View {
     let link: HostLink
     let card: Card
     let live: Bool
     let zoom: CGFloat
     let lifted: Bool
+    /// Project and worktree, for the decision balloon's band.
+    let place: String
 
     var body: some View {
         #if DEBUG
@@ -614,77 +616,19 @@ struct CardView: View {
                 .background(Theme.surface)
         }
         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
-        .overlay(alignment: .top) {
-            if let decision = link.decisions.first(where: { $0.agent == card.id }) {
-                DecisionBalloon(link: link, decision: decision).offset(y: -4).alignmentGuide(.top) { $0[.bottom] }
-            } else if let asked = link.attention.first(where: { $0.id == card.id }), let questions = asked.questions, !questions.isEmpty {
-                QuestionBalloon(link: link, agent: card.id, questions: questions).offset(y: -4).alignmentGuide(.top) { $0[.bottom] }
+        // As the Mac's: left of the card, its top at the card's, the wedge pointing at it.
+        .overlay(alignment: .topLeading) {
+            Group {
+                if let sequence = link.decisionSequence(of: card.id) {
+                    DecisionBalloon(link: link, sequence: sequence, name: card.name, place: place)
+                } else if let asked = link.attention.first(where: { $0.id == card.id }), let questions = asked.questions, !questions.isEmpty {
+                    QuestionBalloon(link: link, agent: card.id, name: card.name, questions: questions)
+                }
             }
+            .alignmentGuide(.leading) { $0[.trailing] + DecisionMetrics.gap }
+            .transition(.scale(scale: 0.02, anchor: .topTrailing).combined(with: .opacity))
         }
-    }
-}
-
-/// The agent's question, with its quick answers; the rest waits on the Mac. Tapping it opens
-/// the decision as a sheet at full size, for answering without zooming in.
-struct DecisionBalloon: View {
-    let link: HostLink
-    let decision: Decision
-    @State private var reading = false
-
-    var body: some View {
-        balloon
-            .contentShape(Rectangle())
-            .onTapGesture { reading = true }
-            .sheet(isPresented: $reading) { DecisionSheet(link: link, decision: decision) }
-            #if DEBUG
-            // `-readDecision YES`: opens the sheet as a tap would, for screenshots.
-            .task { if UserDefaults.standard.bool(forKey: "readDecision") { reading = true } }
-            #endif
-    }
-
-    private var balloon: some View {
-        BalloonShape {
-            Text(decision.ask.question).font(Theme.Font.heading).foregroundStyle(Theme.ink)
-            if !decision.framing.isEmpty {
-                Text(decision.framing).font(Theme.Font.caption).foregroundStyle(Theme.inkMuted).lineLimit(3)
-            }
-            HStack(spacing: 6) {
-                ForEach(decision.answers, id: \.value) { answer($0.value == "useRecommended" || $0.value == "ok" ? $0.title : $0.value, $0.value) }
-            }
-        }
-    }
-
-    private func answer(_ title: String, _ value: String) -> some View {
-        Button(title) { link.send(BoardSay.answerDecision(decision.id, value)) }
-            .buttonStyle(SolidButton(fill: value == "useRecommended" ? Theme.surfaceDeep : Theme.accent,
-                                     text: value == "useRecommended" ? Theme.ink : Theme.onAccent))
-    }
-}
-
-/// The Mac's decision balloon on the board: a surface panel with dialog corners and a wedge,
-/// here pointing down at the card it sits over (the Mac's wedge takes its top band's accent-soft).
-struct BalloonShape<Content: View>: View {
-    @ViewBuilder let content: Content
-
-    var body: some View {
-        VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 8) { content }
-                .padding(12)
-                .frame(maxWidth: 320, alignment: .leading)
-                .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
-            Wedge().fill(Theme.surface).frame(width: 20, height: 12)
-        }
-    }
-
-    private struct Wedge: Shape {
-        func path(in rect: CGRect) -> Path {
-            Path { path in
-                path.move(to: rect.origin)
-                path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
-                path.addLine(to: CGPoint(x: rect.midX, y: rect.maxY))
-                path.closeSubpath()
-            }
-        }
+        .animation(.snappy, value: link.decisionSequence(of: card.id) == nil)
     }
 }
 
@@ -692,14 +636,21 @@ struct BalloonShape<Content: View>: View {
 struct QuestionBalloon: View {
     let link: HostLink
     let agent: UUID
+    let name: String
     let questions: [AgentQuestion]
     @State private var reading = false
 
     var body: some View {
         BalloonShape {
-            Text(questions[0].question).font(Theme.Font.heading).foregroundStyle(Theme.ink)
-            Text(questions.count == 1 ? "Tap to answer." : "And \(questions.count - 1) more. Tap to answer.")
-                .font(Theme.Font.caption).foregroundStyle(Theme.inkMuted)
+            Text(name).font(Theme.Font.label.weight(.regular)).foregroundStyle(Theme.ink).lineLimit(1)
+        } content: {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(questions[0].question).font(Theme.Font.heading).foregroundStyle(Theme.ink)
+                Text(questions.count == 1 ? "Tap to answer." : "And \(questions.count - 1) more. Tap to answer.")
+                    .font(Theme.Font.label.weight(.regular)).foregroundStyle(Theme.inkMuted)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16).padding(.vertical, 14)
         }
         .contentShape(Rectangle())
         .onTapGesture { reading = true }
@@ -793,118 +744,6 @@ struct QuestionSheet: View {
     private func send(_ answers: [String: String]?) {
         link.send(BoardSay.answerQuestions(agent, answers))
         withAnimation(.snappy) { dismiss() }
-    }
-}
-
-/// A decision at reading size: what it is about, the question, and each answer as a full-width button.
-struct DecisionSheet: View {
-    let link: HostLink
-    let decision: Decision
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        ScrollView {
-        VStack(alignment: .leading, spacing: 16) {
-            if !decision.framing.isEmpty {
-                Text(decision.framing).font(Theme.Font.label).foregroundStyle(Theme.inkMuted)
-            }
-            ForEach(Array(decision.cards.enumerated()), id: \.offset) { index, card in
-                DecisionCardView(link: link, number: index + 1, card: card)
-            }
-            Text(decision.ask.question).font(Theme.Font.title).foregroundStyle(Theme.ink)
-            VStack(spacing: 10) {
-                ForEach(decision.answers, id: \.value) { answer in
-                    Button {
-                        link.send(BoardSay.answerDecision(decision.id, answer.value))
-                        withAnimation(.snappy) { dismiss() }
-                    } label: {
-                        Text(answer.title).frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(SolidButton(fill: answer.value == "useRecommended" ? Theme.surfaceDeep : Theme.accent,
-                                             text: answer.value == "useRecommended" ? Theme.ink : Theme.onAccent))
-                    .accessibilityIdentifier("decisionAnswer-\(answer.value)")
-                }
-            }
-        }
-        .padding(20)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .background(Theme.surface)
-        .presentationDetents(decision.cards.isEmpty ? [.medium] : [.large, .medium])
-        .presentationCornerRadius(Theme.Radius.dialog)
-    }
-}
-
-/// One card of a decision: its claim, its evidence at full width, and what it is compared against.
-struct DecisionCardView: View {
-    let link: HostLink
-    let number: Int
-    let card: Decision.Card
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("\(number). \(card.claim)").font(Theme.Font.heading).foregroundStyle(Theme.ink)
-            Group {
-                if let diagram = card.evidence.diagram {
-                    if let before = diagram.before {
-                        // A phone is narrow: before above after instead of a divider.
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("Before").font(Theme.Font.caption.weight(.semibold)).foregroundStyle(Theme.inkMuted)
-                            DiagramPicture(svg: before)
-                            Text("After").font(Theme.Font.caption.weight(.semibold)).foregroundStyle(Theme.inkMuted)
-                            DiagramPicture(svg: diagram.svg)
-                        }
-                    } else {
-                        DiagramPicture(svg: diagram.svg)
-                    }
-                } else if let picture = card.evidence.image, let item = link.media.first(where: { $0.id == picture.after }) {
-                    ZStack {
-                        Theme.surfaceDeep
-                        if let data = link.files[item.file], let image = UIImage(data: data) {
-                            Image(uiImage: image).resizable().scaledToFit()
-                        }
-                    }
-                    .frame(height: 260)
-                    .task { link.fetch(item.file) }
-                } else {
-                    Text("This evidence is shown on the Mac.").font(Theme.Font.caption).foregroundStyle(Theme.inkMuted)
-                        .frame(maxWidth: .infinity, minHeight: 60)
-                }
-            }
-            .padding(12)
-            .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
-            if let reference = card.reference {
-                Text(reference).font(Theme.Font.caption).foregroundStyle(Theme.inkMuted)
-            }
-        }
-    }
-}
-
-/// A decision's diagram, drawn from its vector at the screen's pixel density.
-struct DiagramPicture: View {
-    let svg: String
-    @Environment(\.displayScale) private var displayScale
-
-    var body: some View {
-        if let diagram = try? SVGDiagram(svg) {
-            GeometryReader { proxy in
-                if let image = diagram.image(size: proxy.size, scale: displayScale) {
-                    Image(uiImage: UIImage(cgImage: image, scale: displayScale, orientation: .up))
-                }
-            }
-            .aspectRatio(diagram.viewBox.width / diagram.viewBox.height, contentMode: .fit)
-            .accessibilityIdentifier("decisionDiagram")
-        } else {
-            Text("This diagram can't be drawn.").font(Theme.Font.caption).foregroundStyle(Theme.inkMuted)
-        }
-    }
-}
-
-extension Decision {
-    /// The answers it offers: OK for a validation; each variant, then Use Recommended, for a choice.
-    var answers: [(title: String, value: String)] {
-        ask.variants.isEmpty ? [("OK", "ok")]
-            : ask.variants.map { ("\($0.letter). \($0.name)", $0.letter) } + [("Use Recommended", "useRecommended")]
     }
 }
 

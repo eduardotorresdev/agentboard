@@ -23,7 +23,18 @@ import UIKit
     private(set) var postIts: [PostIt] = []
     private(set) var media: [Media] = []
     private(set) var attention: [Attention] = []
+    /// What agents asked the user, oldest first. One the agent closed with an echo stays a
+    /// while as `closed`, so the echo can be read (the Mac's `AgentStore.decisions`).
     private(set) var decisions: [Decision] = []
+    /// The last answer of an agent's questions, by agent, held for the undo window.
+    private(set) var pendingAnswers: [UUID: PendingAnswer] = [:]
+    /// Questions answered so far in each agent's current run, for "2 of 3".
+    private var answeredInRun: [UUID: Int] = [:]
+    /// One second of the undo window, in nanoseconds (shorter in the tests).
+    @ObservationIgnored var undoTick: UInt64 = 1_000_000_000
+    /// How long a closed decision's echo stays, in nanoseconds.
+    @ObservationIgnored var echoLinger: UInt64 = 8_000_000_000
+    static let undoSeconds = 5
     private(set) var elements: [Element] = []
     /// What the running runners serve and cost; its stats change every second, so only runner cards read it.
     private(set) var runners = RunnerReport()
@@ -375,6 +386,106 @@ import UIKit
         return blocking + waiting + provisional
     }
 
+    // MARK: Decisions
+
+    /// The last answer of an agent's questions, held for the undo window before the core hears it.
+    struct PendingAnswer: Equatable {
+        let decision: UUID
+        let answer: Decision.Answer
+        var secondsLeft: Int
+    }
+
+    /// Where the user is in an agent's questions: the one to show and its place in the run.
+    struct DecisionSequence: Equatable {
+        var shown: Decision
+        var position: Int
+        var total: Int
+        /// Still the user's to answer (or to undo), as opposed to sent and waiting on the agent.
+        var isWaiting: Bool
+    }
+
+    /// As the Mac's `AgentStore.decisionSequence`: the oldest unanswered, else the answer in its
+    /// undo window, else an answer the agent still has to echo.
+    func decisionSequence(of agent: UUID) -> DecisionSequence? {
+        let mine = decisions.filter { $0.agent == agent }
+        let pending = pendingAnswers[agent]
+        let unanswered = mine.filter { $0.state == .open && $0.answer == nil && $0.id != pending?.decision }
+        let done = answeredInRun[agent] ?? 0
+        if let next = unanswered.first {
+            return DecisionSequence(shown: next, position: done + 1, total: done + unanswered.count, isWaiting: true)
+        }
+        if let held = mine.first(where: { $0.id == pending?.decision }) {
+            return DecisionSequence(shown: held, position: max(done, 1), total: max(done, 1), isWaiting: true)
+        }
+        // OK and a picked alternative need nothing more from the agent: their balloon leaves at once.
+        let echoing = mine.last { decision in
+            if decision.echo != nil { return true }
+            switch decision.answer {
+            case .redirect, .useRecommended: return true
+            default: return false
+            }
+        }
+        return echoing.map { DecisionSequence(shown: $0, position: max(done, 1), total: max(done, 1), isWaiting: false) }
+    }
+
+    /// The user's answer. With more questions of the agent waiting it goes to the core at once
+    /// and the next one shows; the last one waits out the undo window first.
+    func answer(_ decision: Decision, _ answer: Decision.Answer) {
+        guard decisions.contains(where: { $0.id == decision.id && $0.state == .open && $0.answer == nil }),
+              pendingAnswers[decision.agent] == nil else { return }
+        answeredInRun[decision.agent, default: 0] += 1
+        if decisions.contains(where: { $0.agent == decision.agent && $0.id != decision.id && $0.state == .open && $0.answer == nil }) {
+            commit(decision.id, answer)
+        } else {
+            pendingAnswers[decision.agent] = PendingAnswer(decision: decision.id, answer: answer, secondsLeft: Self.undoSeconds)
+            countDown(decision.agent, decision.id)
+        }
+    }
+
+    /// Takes back the answer in its undo window: the question shows again.
+    func undoAnswer(of agent: UUID) {
+        guard pendingAnswers.removeValue(forKey: agent) != nil else { return }
+        answeredInRun[agent] = (answeredInRun[agent] ?? 1) - 1
+    }
+
+    /// Ends the undo window now: the core hears the answer.
+    func confirmAnswer(of agent: UUID) {
+        guard let pending = pendingAnswers.removeValue(forKey: agent) else { return }
+        commit(pending.decision, pending.answer)
+    }
+
+    /// Sends the answer and shows it as given before the core says so.
+    private func commit(_ id: UUID, _ answer: Decision.Answer) {
+        send(BoardSay.answerDecision(id, answer))
+        guard let index = decisions.firstIndex(where: { $0.id == id }) else { return }
+        decisions[index].answer = answer
+    }
+
+    /// The window lives here, not in a view: it closes whatever happens to the screen.
+    private func countDown(_ agent: UUID, _ decision: UUID) {
+        Task { @MainActor [weak self] in
+            while let pending = self?.pendingAnswers[agent], pending.decision == decision {
+                guard pending.secondsLeft > 0 else { self?.confirmAnswer(of: agent); return }
+                try? await Task.sleep(nanoseconds: self?.undoTick ?? 0)
+                guard self?.pendingAnswers[agent]?.decision == decision else { return }
+                self?.pendingAnswers[agent]?.secondsLeft -= 1
+            }
+        }
+    }
+
+    /// After the core's list changed: a question that arrived during the undo window is just the
+    /// next one, so the held answer goes now; one whose decision is gone is dropped.
+    private func settleDecisions() {
+        for (agent, pending) in pendingAnswers {
+            if !decisions.contains(where: { $0.id == pending.decision && $0.state == .open && $0.answer == nil }) {
+                pendingAnswers[agent] = nil
+            } else if decisions.contains(where: { $0.agent == agent && $0.id != pending.decision && $0.state == .open && $0.answer == nil }) {
+                confirmAnswer(of: agent)
+            }
+        }
+        for agent in answeredInRun.keys where !decisions.contains(where: { $0.agent == agent }) { answeredInRun[agent] = nil }
+    }
+
     // MARK: Terminals
 
     /// The card's session, mirroring the core's; attached on first use.
@@ -438,7 +549,8 @@ import UIKit
         postIts = state.postIts ?? []
         media = state.images ?? []
         attention = state.attention ?? []
-        decisions = (state.decisions ?? []).filter { $0.state == .open }
+        decisions = state.decisions ?? []
+        settleDecisions()
         elements = state.elements ?? []
         runners = state.runners ?? RunnerReport()
         live = true
@@ -471,7 +583,16 @@ import UIKit
             #if DEBUG
             for asked in list where !(asked.questions ?? []).isEmpty { DebugTerm.log("attention: \(asked.id) asks \(asked.questions!.map(\.question))") }
             #endif
-        case .decisions(let list): decisions = list.filter { $0.state == .open }
+        case .decisions(let list):
+            let lingering = decisions.filter { old in old.state == .closed && !list.contains { $0.id == old.id } }
+            decisions = lingering + list.filter { $0.state != .closed || $0.echo != nil }
+            for closed in list where closed.state == .closed && closed.echo != nil {
+                Task { [weak self, echoLinger] in
+                    try? await Task.sleep(nanoseconds: echoLinger)
+                    self?.decisions.removeAll { $0.id == closed.id }
+                }
+            }
+            settleDecisions()
         case .postItAdded(let note), .postItUpdated(let note): upsert(note, in: &postIts)
         case .postItRemoved(let id): postIts.removeAll { $0.id == id }
         case .imageAdded(let item), .imageUpdated(let item): upsert(item, in: &media)

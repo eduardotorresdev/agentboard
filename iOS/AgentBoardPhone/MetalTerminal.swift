@@ -11,17 +11,20 @@ import UIKit
 /// `live`; `zoom` is how much larger than 1:1 it shows, so its glyphs are rasterized for that
 /// size (the canvas passes it when a pinch ends, never per frame). With `scrolls`, a vertical
 /// drag scrolls the scrollback, or sends wheel reports to a program that tracks the mouse.
+/// With `fits`, the session is resized to what the view holds at 1:1 (the full-screen page),
+/// and handed back to the size it had once the view goes.
 struct MetalTerminal: UIViewRepresentable {
     let session: AgentSession
     var live = true
     var zoom: CGFloat = 1
     var showsCursor = false
     var scrolls = false
+    var fits = false
 
     func makeUIView(context: Context) -> MetalTerminalView { MetalTerminalView() }
 
     func updateUIView(_ view: MetalTerminalView, context: Context) {
-        view.configure(session: session, live: live, zoom: zoom, showsCursor: showsCursor, scrolls: scrolls)
+        view.configure(session: session, live: live, zoom: zoom, showsCursor: showsCursor, scrolls: scrolls, fits: fits)
     }
 
     static func dismantleUIView(_ view: MetalTerminalView, coordinator: ()) {
@@ -49,6 +52,9 @@ final class MetalTerminalView: UIView, UIGestureRecognizerDelegate {
     private static var viewers: [ObjectIdentifier: NSHashTable<MetalTerminalView>] = [:]
     private var zoom: CGFloat = 1
     private var showsCursor = false
+    private var fits = false
+    /// The size the core had the session at before this view fitted it: given back when it stops.
+    private var handBack: (cols: Int, rows: Int)?
     // Scrolling: the position over the scrollback, or a drag sending wheel reports instead.
     private(set) var scroll = TerminalScroll()
     private var wheel: TerminalScroll?
@@ -92,8 +98,14 @@ final class MetalTerminalView: UIView, UIGestureRecognizerDelegate {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
-    func configure(session: AgentSession?, live: Bool, zoom: CGFloat, showsCursor: Bool, scrolls: Bool = false) {
+    func configure(session: AgentSession?, live: Bool, zoom: CGFloat, showsCursor: Bool, scrolls: Bool = false, fits: Bool = false) {
         isUserInteractionEnabled = scrolls
+        if fits != self.fits || session !== self.session {
+            // Whoever showed it before (the Mac's card) gets its size back, as the last one asking wins on the core.
+            if let handBack, let previous = self.session { previous.resize(cols: handBack.cols, rows: handBack.rows) }
+            handBack = nil
+            self.fits = fits
+        }
         // SwiftUI calls this on every board update; only a real change costs a frame.
         guard session !== self.session || live != self.live || abs(zoom - self.zoom) > 0.01 || showsCursor != self.showsCursor else { return }
         let previous = self.session
@@ -252,12 +264,21 @@ final class MetalTerminalView: UIView, UIGestureRecognizerDelegate {
         return atlas
     }
 
+    /// Resizes the session to the view, once the core's snapshot said what size it had.
+    private func fit(_ session: AgentSession, glyphs: GlyphCache) {
+        guard let core = session.coreSize,
+              let grid = TerminalGrid.fit(bounds.size, scale: rasterScale, cell: (glyphs.cellWidth, glyphs.cellHeight)) else { return }
+        if handBack == nil { handBack = core }
+        session.resize(cols: grid.cols, rows: grid.rows)
+    }
+
     private func draw() {
         guard let presenter = Self.presenter, let session, window != nil, bounds.width > 0, bounds.height > 0,
               let glyphs = glyphs(), !session.isMidUpdate else { return }
         #if DEBUG
         DebugPerf.count("draw")
         #endif
+        if fits { fit(session, glyphs: glyphs) }
         let state = layerState ?? TerminalLayer(device: presenter.device)
         layerState = state
         presenter.beginFrame()

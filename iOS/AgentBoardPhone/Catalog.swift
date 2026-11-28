@@ -79,6 +79,8 @@ struct Worktree: Identifiable, Hashable, Codable {
             .split(separator: " ").joined(separator: " ")
         return words.isEmpty ? folder : words.prefix(1).uppercased() + words.dropFirst()
     }
+    /// Project, then worktree, as the Mac's `ProjectStore.Place.title`.
+    var place: String { [project, title].filter { !$0.isEmpty }.joined(separator: " - ") }
 }
 
 /// Organization → project → worktrees, as the Mac's sidebar has them.

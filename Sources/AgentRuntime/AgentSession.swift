@@ -69,6 +69,7 @@ public final class AgentSession {
     /// The size the board last asked for, if it did; a snapshot from the core may come in
     /// another one, which is kept until the board asks.
     private var requestedSize: (cols: Int, rows: Int)?
+    private var _coreSize: (cols: Int, rows: Int)?
 
     /// Called on the main queue while the session is observed, at most once per change the
     /// board hasn't drawn yet.
@@ -95,6 +96,10 @@ public final class AgentSession {
     }
 
     public var state: State { lock.withLock { _state } }
+
+    /// The size the core's latest snapshot came in, before this board's own size was applied:
+    /// what whoever sized the session last (another board) asked for. Nil until a snapshot.
+    public var coreSize: (cols: Int, rows: Int)? { lock.withLock { _coreSize } }
 
     /// The program's process id while it runs.
     public var processID: Int32? { lock.withLock { _processID } }
@@ -234,6 +239,7 @@ public final class AgentSession {
     func coreSnapshot(_ bytes: [UInt8]) {
         let resize = lock.withLock { () -> (Int, Int)? in
             guard terminal.restore(bytes) else { return nil }
+            _coreSize = (terminal.cols, terminal.rows)
             changePending = false
             syncStart = nil
             return requestedSize

@@ -100,4 +100,19 @@ final class TerminalScrollTests: XCTestCase {
         terminal.render(from: -1, into: view)
         XCTAssertEqual(view.screenText(), ["", "line 1", "line 2", "line 3"])
     }
+
+    func testTheGridIsWhatFitsAtOneToOne() {
+        // 369 x 300 points at 3x, cells 22 x 43 pixels: 1107 / 22 = 50 columns, 900 / 43 = 20 rows.
+        let grid = TerminalGrid.fit(CGSize(width: 369, height: 300), scale: 3, cell: (22, 43))
+        XCTAssertEqual(grid?.cols, 50)
+        XCTAssertEqual(grid?.rows, 20)
+    }
+
+    func testTheGridKeepsItsMinimumsAndSkipsAnEmptyView() {
+        let tiny = TerminalGrid.fit(CGSize(width: 30, height: 20), scale: 3, cell: (22, 43))
+        XCTAssertEqual(tiny?.cols, TerminalGrid.minimum.cols)
+        XCTAssertEqual(tiny?.rows, TerminalGrid.minimum.rows)
+        XCTAssertNil(TerminalGrid.fit(.zero, scale: 3, cell: (22, 43)))
+        XCTAssertNil(TerminalGrid.fit(CGSize(width: 100, height: 100), scale: 3, cell: (0, 43)))
+    }
 }

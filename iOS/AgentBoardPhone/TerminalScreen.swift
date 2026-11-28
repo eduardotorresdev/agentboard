@@ -47,7 +47,7 @@ struct TerminalPage: View {
     var body: some View {
         VStack(spacing: 0) {
             if card.runner != nil { RunnerStrip(link: link, card: card) }
-            MetalTerminal(session: link.session(card.id), showsCursor: true, scrolls: true)
+            MetalTerminal(session: link.session(card.id), showsCursor: true, scrolls: true, fits: true)
                 .padding(12)  // the Mac card's inset
                 .background(Theme.surface)  // the dark terminal theme's own background
                 .contentShape(Rectangle())

@@ -126,3 +126,15 @@ extension Terminal {
         return "\u{1b}[\(codes.joined(separator: ";"))m"
     }
 }
+
+/// The columns and rows a terminal view holds at 1:1, as the Mac sizes a card's session.
+enum TerminalGrid {
+    /// Below these an agent's screen stops being usable: a smaller view shows it scaled down.
+    static let minimum = (cols: 20, rows: 5)
+
+    /// For `size` points at `scale` pixels per point, with cells `cell` pixels; nil for an empty view.
+    static func fit(_ size: CGSize, scale: CGFloat, cell: (width: Int, height: Int)) -> (cols: Int, rows: Int)? {
+        guard size.width > 0, size.height > 0, scale > 0, cell.width > 0, cell.height > 0 else { return nil }
+        return (max(minimum.cols, Int(size.width * scale) / cell.width), max(minimum.rows, Int(size.height * scale) / cell.height))
+    }
+}

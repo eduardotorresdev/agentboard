@@ -87,7 +87,12 @@ struct AgentQuestion: Decodable, Equatable {
 }
 
 struct Decision: Decodable, Identifiable, Equatable {
-    struct Variant: Decodable, Equatable { let letter: String; let name: String }
+    struct Variant: Decodable, Equatable {
+        let letter: String
+        let name: String
+        var detail: String? = nil
+        var title: String { "\(letter) - \(name)" }
+    }
     enum Ask: Decodable, Equatable {
         case validation(question: String)
         case choice(question: String, variants: [Variant])
@@ -95,36 +100,68 @@ struct Decision: Decodable, Identifiable, Equatable {
         var variants: [Variant] { if case .choice(_, let v) = self { v } else { [] } }
     }
     enum State: String, Decodable { case open, awaitingEcho, closed }
-    /// What a card shows: an image on the board or a diagram the agent drew; other kinds are
-    /// looked at on the Mac.
+    /// As Swift's synthesized Codable writes `Decision.Answer`, so it is sent back as it decodes.
+    enum Answer: Codable, Equatable {
+        case ok
+        case option(String)
+        case useRecommended
+        case redirect(String)
+    }
+    /// What a card shows: an image on the board or a diagram the agent drew; a browser or a
+    /// video is looked at on its own card.
     struct Evidence: Decodable, Equatable {
         struct Picture: Decodable, Equatable { var before: UUID?; let after: UUID }
         struct Drawing: Decodable, Equatable { let svg: String; var before: String? }
+        struct Element: Decodable, Equatable { let id: UUID }
         var image: Picture?
         var diagram: Drawing?
+        var browser: Element?
+        var video: Element?
     }
+    /// A doubt at an exact place of the evidence, `x` and `y` from 0 to 1 from its top left.
+    struct Pin: Decodable, Equatable { let x: Double; let y: Double; let question: String }
     struct Card: Decodable, Equatable {
         let claim: String
         let evidence: Evidence
         var reference: String?
+        var pins: [Pin] = []
+
+        private enum CodingKeys: String, CodingKey { case claim, evidence, reference, pins }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            (claim, evidence) = (try c.decode(String.self, forKey: .claim), try c.decode(Evidence.self, forKey: .evidence))
+            reference = try c.decodeIfPresent(String.self, forKey: .reference)
+            pins = try c.decodeIfPresent([Pin].self, forKey: .pins) ?? []
+        }
     }
     let id: UUID
     let agent: UUID
     let framing: String
     let ask: Ask
-    let state: State
+    var state: State
     var cards: [Card] = []
     /// The agent waits for the answer instead of carrying on with its own choice.
     var blocking = false
-    /// Answered, and the answer still on its way to the agent (the core keeps it open until then).
-    var answered = false
+    /// `surface`, `flow` or `foundation`.
+    var family = ""
+    /// What the agent checked before asking.
+    var verified: [String] = []
+    /// It closes the worktree's work, showing how the feature ended up.
+    var final = false
+    /// The answer given; the core keeps the decision open until it reaches the agent.
+    var answer: Answer?
+    /// What the agent understood from the answer, in one line.
+    var echo: String?
+    var answered: Bool { answer != nil }
 
-    init(id: UUID, agent: UUID, framing: String, ask: Ask, state: State, cards: [Card] = [], blocking: Bool = false, answered: Bool = false) {
+    init(id: UUID, agent: UUID, framing: String, ask: Ask, state: State, cards: [Card] = [], blocking: Bool = false,
+         family: String = "", answer: Answer? = nil, echo: String? = nil) {
         (self.id, self.agent, self.framing, self.ask, self.state, self.cards) = (id, agent, framing, ask, state, cards)
-        (self.blocking, self.answered) = (blocking, answered)
+        (self.blocking, self.family, self.answer, self.echo) = (blocking, family, answer, echo)
     }
 
-    private enum CodingKeys: String, CodingKey { case id, agent, framing, ask, state, cards, blocking, answer }
+    private enum CodingKeys: String, CodingKey { case id, agent, framing, ask, state, cards, blocking, family, verified, final, answer, echo }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -132,7 +169,20 @@ struct Decision: Decodable, Identifiable, Equatable {
                   framing: try c.decode(String.self, forKey: .framing), ask: try c.decode(Ask.self, forKey: .ask),
                   state: try c.decode(State.self, forKey: .state), cards: try c.decodeIfPresent([Card].self, forKey: .cards) ?? [],
                   blocking: try c.decodeIfPresent(Bool.self, forKey: .blocking) ?? false,
-                  answered: try c.contains(.answer) && !c.decodeNil(forKey: .answer))
+                  family: try c.decodeIfPresent(String.self, forKey: .family) ?? "",
+                  answer: try c.decodeIfPresent(Answer.self, forKey: .answer), echo: try c.decodeIfPresent(String.self, forKey: .echo))
+        verified = try c.decodeIfPresent([String].self, forKey: .verified) ?? []
+        final = try c.decodeIfPresent(Bool.self, forKey: .final) ?? false
+    }
+
+    /// The answer in words, as the Mac's `Decision.title(of:)`.
+    func title(of answer: Answer) -> String {
+        switch answer {
+        case .ok: "OK"
+        case .option(let letter): ask.variants.first { $0.letter == letter }?.title ?? letter
+        case .useRecommended: "Use Recommended"
+        case .redirect: "Redirect"
+        }
     }
 }
 
@@ -231,7 +281,6 @@ enum BoardSay {
         return json(["answerQuestions": request])
     }
 
-    /// `answer`: "ok", "useRecommended", or a variant's letter.
     /// Takes a card off the board.
     static func removeCard(_ id: UUID) -> Data {
         json(["removeCard": ["_0": id.uuidString]])
@@ -262,8 +311,8 @@ enum BoardSay {
         json(["createWorktree": ["request": request.uuidString, "project": project, "branch": branch]])
     }
 
-    static func answerDecision(_ id: UUID, _ answer: String) -> Data {
-        let value: Any = ["ok", "useRecommended"].contains(answer) ? [answer: [String: Any]()] : ["option": ["_0": answer]]
+    static func answerDecision(_ id: UUID, _ answer: Decision.Answer) -> Data {
+        let value = (try? JSONEncoder().encode(answer)).flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? [:]
         return json(["answerDecision": ["id": id.uuidString, "answer": value]])
     }
 

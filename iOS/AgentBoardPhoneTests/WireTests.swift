@@ -40,11 +40,16 @@ final class WireTests: XCTestCase {
         XCTAssertEqual(card["frame"] as? [[Double]], [[5, 6], [7, 8]])
     }
 
+    /// Every answer, redirect included, as the core's shared fixtures have them.
     func testDecisionAnswersAsSwiftEncodesThem() throws {
-        let ok = try JSONSerialization.jsonObject(with: BoardSay.answerDecision(UUID(), "ok")) as! [String: [String: Any]]
-        XCTAssertNotNil((ok["answerDecision"]?["answer"] as? [String: Any])?["ok"])
-        let option = try JSONSerialization.jsonObject(with: BoardSay.answerDecision(UUID(), "B")) as! [String: [String: Any]]
-        XCTAssertEqual(((option["answerDecision"]?["answer"] as? [String: Any])?["option"] as? [String: String])?["_0"], "B")
+        let ids = try (5...7).map { try XCTUnwrap(UUID(uuidString: "0000000\($0)-ABCD-4EF0-8A1B-00000000000\($0)")) }
+        let sent: [(String, Data)] = [("ok", BoardSay.answerDecision(ids[0], .ok)), ("option", BoardSay.answerDecision(ids[1], .option("B"))),
+                                      ("useRecommended", BoardSay.answerDecision(ids[1], .useRecommended)),
+                                      ("redirect", BoardSay.answerDecision(ids[2], .redirect("Make it shorter")))]
+        for (name, data) in sent {
+            let expected = try JSONSerialization.jsonObject(with: fixture("request_answerDecision_" + name)) as? NSDictionary
+            XCTAssertEqual(try JSONSerialization.jsonObject(with: data) as? NSDictionary, expected, name)
+        }
     }
 
     func testParsesHostWorktreesPerProject() {
@@ -273,15 +278,11 @@ final class WireTests: XCTestCase {
         XCTAssertFalse(WaitingBanner.onBoard(card: "/w/phone-test-a", host: "abc", nil))
     }
 
-    /// Every answer a decision offers, as full-size buttons: OK for a validation, each variant
-    /// and Use Recommended for a choice.
-    func testADecisionOffersItsAnswers() {
+    /// The answer in words, as the Mac's `Decision.title(of:)` says it.
+    func testADecisionNamesItsAnswersAsTheMacDoes() {
         let id = UUID()
-        let validation = Decision(id: id, agent: id, framing: "f", ask: .validation(question: "Ship?"), state: .open)
-        XCTAssertEqual(validation.answers.map(\.value), ["ok"])
         let choice = Decision(id: id, agent: id, framing: "f", ask: .choice(question: "Which?", variants: [.init(letter: "A", name: "List"), .init(letter: "B", name: "Grid")]), state: .open)
-        XCTAssertEqual(choice.answers.map(\.value), ["A", "B", "useRecommended"])
-        XCTAssertEqual(choice.answers.map(\.title), ["A. List", "B. Grid", "Use Recommended"])
+        XCTAssertEqual([.ok, .option("B"), .useRecommended, .redirect("x")].map(choice.title(of:)), ["OK", "B - Grid", "Use Recommended", "Redirect"])
     }
 
     private static let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../core/fixtures/orchestration")
@@ -325,10 +326,83 @@ final class WireTests: XCTestCase {
         XCTAssertEqual(RunnerStrip.metrics(nil, stats: nil).text, "Stopped")
     }
 
-    func testDecisionsDecodeBlockingAndAnswered() throws {
+    /// Everything the Mac's `Decision` carries: family, variant details, pins, verified, final,
+    /// the answer (redirect included) and the echo, from the core's shared fixture.
+    func testDecisionsDecodeEverythingTheMacShows() throws {
         guard case .decisions(let list) = try JSONDecoder().decode(BoardUpdate.self, from: fixture("event_decisions")) else { return XCTFail() }
         XCTAssertEqual(list.map(\.blocking), [false, true, false])
         XCTAssertEqual(list.map(\.answered), [false, true, true])
+        XCTAssertEqual(list.map(\.answer), [nil, .useRecommended, .redirect("Make it shorter")])
+        XCTAssertEqual(list.map(\.state), [.open, .awaitingEcho, .closed])
+        XCTAssertEqual(list.map(\.family), ["surface", "foundation", "flow"])
+        XCTAssertEqual(list.map(\.final), [false, true, false])
+        XCTAssertEqual(list.map(\.verified), [["Opened it"], ["Drew it", "Checked it"], ["Ran it"]])
+        XCTAssertEqual(list.map(\.echo), [nil, nil, "Cut a step"])
+        XCTAssertEqual(list[0].cards[0].pins, [Decision.Pin(x: 0.25, y: 1, question: "Here?")])
+        XCTAssertNotNil(list[0].cards[0].evidence.image?.before)
+        XCTAssertEqual(list[1].ask.variants.map(\.detail), ["Through the core", nil])
+        XCTAssertEqual(list[1].ask.variants.map(\.title), ["A - Core", "B - Direct"])
+        XCTAssertEqual(list[2].cards.map { $0.evidence.browser?.id ?? $0.evidence.video?.id }.compactMap { $0?.uuidString },
+                       ["00000005-ABCD-4EF0-8A1B-000000000005", "00000007-ABCD-4EF0-8A1B-000000000007"])
+    }
+
+    /// As the Mac's store: a closed decision with an echo stays a while so the echo shows, then
+    /// goes; one closed without an echo goes at once.
+    @MainActor func testClosedDecisionsStayForTheirEcho() async throws {
+        let link = HostLink(host: Host(id: UUID().uuidString, name: "h", platform: nil, public_key: "", online: true, addresses: nil))
+        link.echoLinger = 50_000_000
+        link.serviced(try fixture("event_decisions"))
+        let closed = try XCTUnwrap(link.decisions.first { $0.state == .closed })
+        XCTAssertEqual(closed.echo, "Cut a step")
+        XCTAssertEqual(link.decisionSequence(of: closed.agent)?.shown.echo, "Cut a step")
+        XCTAssertEqual(link.decisionSequence(of: closed.agent)?.isWaiting, false)
+        // The next list no longer has it: it lingers until its time is up.
+        link.serviced(try JSONSerialization.data(withJSONObject: ["decisions": ["_0": [Any]()]]))
+        XCTAssertEqual(link.decisions.map(\.id), [closed.id])
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertTrue(link.decisions.isEmpty)
+        // Closed without an echo: nothing to read, so nothing kept.
+        let quiet: [String: Any] = ["id": UUID().uuidString, "agent": UUID().uuidString, "framing": "f", "state": "closed",
+                                    "ask": ["validation": ["question": "Ship?"]]]
+        link.serviced(try JSONSerialization.data(withJSONObject: ["decisions": ["_0": [quiet]]]))
+        XCTAssertTrue(link.decisions.isEmpty)
+    }
+
+    /// As the Mac's 5 s undo: the last answer waits out the window (undo brings the question
+    /// back), then goes; with another question waiting it goes at once.
+    @MainActor func testTheLastAnswerWaitsFiveSecondsToBeUndone() async throws {
+        let link = HostLink(host: Host(id: UUID().uuidString, name: "h", platform: nil, public_key: "", online: true, addresses: nil))
+        link.undoTick = 10_000_000
+        let agent = UUID(), first = UUID(), second = UUID()
+        func decision(_ id: UUID) -> [String: Any] {
+            ["id": id.uuidString, "agent": agent.uuidString, "framing": "f", "state": "open", "ask": ["validation": ["question": "Ship?"]]]
+        }
+        link.serviced(try JSONSerialization.data(withJSONObject: ["decisions": ["_0": [decision(first), decision(second)]]]))
+        XCTAssertEqual(link.decisionSequence(of: agent)?.total, 2)
+        // Another waits: no window, and the next one shows.
+        link.answer(link.decisions[0], .ok)
+        XCTAssertNil(link.pendingAnswers[agent])
+        XCTAssertEqual(link.decisions[0].answer, .ok)
+        XCTAssertEqual(link.decisionSequence(of: agent)?.shown.id, second)
+        XCTAssertEqual(link.decisionSequence(of: agent)?.position, 2)
+        // The last one: held for five seconds, still shown.
+        link.answer(link.decisions[1], .redirect("Shorter"))
+        XCTAssertEqual(link.pendingAnswers[agent], HostLink.PendingAnswer(decision: second, answer: .redirect("Shorter"), secondsLeft: 5))
+        XCTAssertNil(link.decisions[1].answer)
+        XCTAssertEqual(link.decisionSequence(of: agent)?.shown.id, second)
+        link.undoAnswer(of: agent)
+        XCTAssertNil(link.pendingAnswers[agent])
+        XCTAssertEqual(link.decisionSequence(of: agent)?.isWaiting, true)
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertNil(link.decisions[1].answer, "undone: never sent")
+        link.answer(link.decisions[1], .redirect("Shorter"))
+        try await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertLessThan(try XCTUnwrap(link.pendingAnswers[agent]).secondsLeft, 5)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertNil(link.pendingAnswers[agent])
+        XCTAssertEqual(link.decisions[1].answer, .redirect("Shorter"))
+        // A redirect waits for the agent's echo, so the balloon stays.
+        XCTAssertEqual(link.decisionSequence(of: agent)?.isWaiting, false)
     }
 
     func testCardStatusesFollowTheMacs() {

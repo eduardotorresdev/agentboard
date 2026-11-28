@@ -275,14 +275,14 @@ struct BrowseView: View {
                     }
                     .tabViewStyle(.page(indexDisplayMode: .never))
                 }
-                BrowseFooter(hosts: hosts, organization: current?.organization.id)
+                ComputeStrip(hosts: hosts, organization: current?.organization.id)
             }
             .background(Theme.canvas)
             // No large title: the selected organization chip already says where you are.
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    NavigationLink(value: Route.hosts) { Image(systemName: "server.rack") }.accessibilityLabel("Hosts")
+                    NavigationLink(value: Route.hosts) { Image(systemName: "desktopcomputer") }.accessibilityLabel("Compute")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
@@ -296,7 +296,7 @@ struct BrowseView: View {
             .onChange(of: scenePhase) { _, phase in if phase == .active { hosts.links.values.forEach { $0.resume() } } }
             .task { await reload() }
             .task(id: phases) { await browse() }
-            .navigationDestination(for: Route.self) { _ in HostsView(account: account, hosts: hosts) }
+            .navigationDestination(for: Route.self) { _ in HostsView(account: account, hosts: hosts, organization: current?.organization.id) }
             .navigationDestination(for: OrganizationGroup.Project.self) { ProjectView(project: $0, hosts: hosts) }
             .navigationDestination(for: Host.self) { host in WorktreesView(account: account, link: hosts.link(host), path: $path) }
             .navigationDestination(for: Worktree.self) { worktree in
@@ -487,17 +487,18 @@ struct ProjectView: View {
     }
 }
 
-/// The account's hosts, to see their state and trust this phone on them.
+/// Compute, as the Mac's menu of it: each host's state, health and what it uses (each opens its
+/// worktrees), the agents' plan usage, and how hosts recognize this phone.
 struct HostsView: View {
     let account: Account
     let hosts: Hosts
+    let organization: UUID?
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
-                ForEach(hosts.list) { host in
-                    NavigationLink(value: host) { ListRow(title: host.name, detail: nil, state: hosts.state(host)) }.disabled(!host.online)
-                }
+                if !hosts.list.isEmpty { ComputeHosts(hosts: hosts) }
+                AgentUsageBlock(link: hosts.list.lazy.compactMap { hosts.link(id: $0.id) }.first { $0.phase == .connected }, organization: organization)
                 if hosts.list.isEmpty, hosts.error == nil {
                     Text("No hosts on this account yet.").font(Theme.Font.body).foregroundStyle(Theme.inkMuted)
                 }
@@ -506,7 +507,7 @@ struct HostsView: View {
             .padding(16)
         }
         .background(Theme.canvas)
-        .navigationTitle("Hosts")
+        .navigationTitle("Compute")
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await hosts.load(account: account) }
     }

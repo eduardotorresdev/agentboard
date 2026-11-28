@@ -91,4 +91,16 @@ final class BrowseTests: XCTestCase {
         XCTAssertNil(AgentUsage.parse("plan pro\nnot json"))
         XCTAssertNil(AgentUsage.parse("plan pro\n{\"error\":\"unauthorized\"}"))
     }
+
+    func testComputeFormatsAsTheMac() {
+        let tenth = Locale.current.decimalSeparator ?? "."
+        XCTAssertEqual(HostStats.used(3_328_599_655, of: 8_589_934_592), "3\(tenth)1 / 8 GB")
+        XCTAssertEqual(HostStats.verdict(0.5), "Healthy")
+        XCTAssertEqual(HostStats.verdict(0.8), "Under load")
+        XCTAssertEqual(HostStats.verdict(0.95), "Critical")
+        let stats = HostStats(cpu: 0.99, memoryUsed: 1, memoryTotal: 4, diskUsed: 9, diskTotal: 10, load: 2, cores: 8)
+        XCTAssertEqual(stats.strain, 0.9, accuracy: 0.0001, "the most used of load per core, memory and disk, not a CPU burst")
+        XCTAssertNil(AgentUsage.resets(.init(used: 10, resetsAt: nil)))
+        XCTAssertEqual(AgentUsage.resets(.init(used: 10, resetsAt: Date()))?.hasPrefix("Resets "), true)
+    }
 }
