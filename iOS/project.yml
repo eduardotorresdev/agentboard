@@ -16,6 +16,12 @@ targets:
         buildPhase: resources
       - path: ../Sources/AgentBoard/Resources/BoardHand-Bold.ttf
         buildPhase: resources
+    # The launch screen is the window's own color (Theme.window), so the first frame matches it.
+    info:
+      path: AgentBoardPhone/Info.plist
+      properties:
+        UILaunchScreen:
+          UIColorName: LaunchBackground
     dependencies:
       - package: AgentBoard
         product: TerminalCore
@@ -31,7 +37,6 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.0"
         GENERATE_INFOPLIST_FILE: YES
-        INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UIUserInterfaceStyle: Dark
         INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
         INFOPLIST_KEY_CFBundleDisplayName: AgentBoard

@@ -6,8 +6,8 @@ import Foundation
 // change the phone sends back (a card moved) carries every field the phone doesn't know.
 // shortcut: mirrors instead of the real types until Orchestration builds for iOS.
 
-struct Card: Decodable, Identifiable, Equatable {
-    struct Runner: Decodable, Equatable { let command: String }
+struct Card: Codable, Identifiable, Equatable {
+    struct Runner: Codable, Equatable { let command: String }
     let id: UUID
     let worktree: String
     let providerID: String
@@ -17,7 +17,7 @@ struct Card: Decodable, Identifiable, Equatable {
 }
 
 /// An element only a Mac board runs (a browser, a simulator, a file tree), as `ElementInfo` says.
-struct Element: Decodable, Identifiable, Equatable {
+struct Element: Codable, Identifiable, Equatable {
     let id: UUID
     let name: String
     /// `ElementKind`'s text: `browser`, `simulator`, `filetree`...
@@ -29,7 +29,7 @@ struct Element: Decodable, Identifiable, Equatable {
     var streams: Bool { ["browser", "simulator"].contains(kind) }
 }
 
-struct Line: Decodable, Identifiable, Equatable {
+struct Line: Codable, Identifiable, Equatable {
     let id: UUID
     let a: UUID
     let b: UUID
@@ -38,7 +38,7 @@ struct Line: Decodable, Identifiable, Equatable {
     var bSide: Side?
 }
 
-struct PostIt: Decodable, Identifiable, Equatable {
+struct PostIt: Codable, Identifiable, Equatable {
     let id: UUID
     let worktree: String
     var name: String
@@ -47,7 +47,7 @@ struct PostIt: Decodable, Identifiable, Equatable {
 }
 
 /// A picture or a video; its file lives in the host's data folder, under `images/`.
-struct Media: Decodable, Identifiable, Equatable {
+struct Media: Codable, Identifiable, Equatable {
     let id: UUID
     let worktree: String
     var name: String

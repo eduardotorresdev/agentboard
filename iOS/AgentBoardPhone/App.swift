@@ -4,12 +4,18 @@ import SwiftUI
 @main
 struct PhoneApp: App {
     @State private var account = Account()
+    /// The launch screen's plain window color still covers the app; it hands over once drawn.
+    @State private var launched = false
 
     var body: some Scene {
         WindowGroup {
             Group {
                 if account.token == nil { SignInView(account: account) } else { BrowseView(account: account) }
             }
+            .scaleEffect(launched ? 1 : 0.97)
+            .overlay { Theme.window.ignoresSafeArea().opacity(launched ? 0 : 1).allowsHitTesting(false) }
+            .background(Theme.window)
+            .onAppear { withAnimation(.smooth(duration: 0.45)) { launched = true } }
             .preferredColorScheme(.dark)
             #if DEBUG
             .onAppear { account.logKey() }
@@ -219,8 +225,11 @@ struct BrowseView: View {
     @State private var groups: [OrganizationGroup]
     /// What the last full browse found, saved for the next launch.
     @State private var found: Browse
-    @State private var selected: String?
+    /// The organization on screen, kept across launches.
+    @AppStorage("selectedOrganization") private var selected: String?
     @State private var path = NavigationPath()
+    /// Only the newest load lands: an older one finishing late would put back what it saw.
+    @State private var loads = 0
     @State private var banner: (card: Card, link: HostLink, more: Int)?
     @Environment(\.scenePhase) private var scenePhase
 
@@ -238,50 +247,35 @@ struct BrowseView: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    // As the Mac's bar: every organization's avatar, even when there is only one.
-                    if !groups.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(groups) { group in
-                                    let on = group.id == current?.id
-                                    Button { withAnimation(.snappy) { selected = group.id } } label: {
-                                        HStack(spacing: 8) {
-                                            Avatar(organization: group.organization, size: 28)
-                                            Text(group.organization.name).font(Theme.Font.label).foregroundStyle(on ? Theme.deep : Theme.ink)
-                                        }
-                                        .padding(.leading, 6).padding(.trailing, 12).padding(.vertical, 6)
-                                        .background(on ? Theme.accentSoft : Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
-                                    }
-                                    .buttonStyle(.plain)
-                                    .accessibilityAddTraits(on ? .isSelected : [])
-                                }
-                            }
-                        }
-                        .padding(.bottom, 6)
-                    }
-                    if let current {
-                        Text("PROJECTS").font(Theme.Font.eyebrow).tracking(Theme.Font.eyebrowTracking).foregroundStyle(Theme.inkMuted)
-                        ForEach(current.projects) { project in
-                            let waiting = project.worktrees.reduce(0) { $0 + hosts.waiting(in: $1) }
-                            NavigationLink(value: project) {
-                                ListRow(title: project.name, detail: project.worktrees.count == 1 ? "1 worktree" : "\(project.worktrees.count) worktrees",
-                                        state: waiting == 0 ? nil : ("\(waiting) waiting for you", Theme.you), tile: true)
-                            }
-                        }
-                        if current.projects.isEmpty {
-                            Text("No worktrees in this organization on your hosts yet.").font(Theme.Font.body).foregroundStyle(Theme.inkMuted)
-                        }
-                    } else if hosts.loaded {
-                        Text(hosts.list.isEmpty ? "No hosts on this account yet." : "No projects on your hosts yet.")
-                            .font(Theme.Font.body).foregroundStyle(Theme.inkMuted)
-                    } else {
-                        ProgressView().frame(maxWidth: .infinity).padding(40)
-                    }
-                    if let error = hosts.error { Text(error).font(Theme.Font.caption).foregroundStyle(Theme.danger) }
+            VStack(spacing: 0) {
+                // As the Mac's bar: every organization's avatar, even when there is only one.
+                if !groups.isEmpty { chips }
+                if let error = hosts.error {
+                    Text(error).font(Theme.Font.caption).foregroundStyle(Theme.danger).padding(.horizontal, 16).frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(16)
+                if groups.isEmpty {
+                    ScrollView {
+                        Group {
+                            if hosts.loaded {
+                                Text(hosts.list.isEmpty ? "No hosts on this account yet." : "No projects on your hosts yet.")
+                                    .font(Theme.Font.body).foregroundStyle(Theme.inkMuted)
+                            } else {
+                                ProgressView().frame(maxWidth: .infinity).padding(40)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(16)
+                    }
+                } else {
+                    // A page per organization, in the Mac's order: swiping sideways moves between them.
+                    TabView(selection: Binding(get: { current?.id ?? "" }, set: { id in withAnimation(.snappy) { selected = id } })) {
+                        ForEach(groups) { group in
+                            ScrollView { projects(of: group).padding(16) }.tag(group.id)
+                        }
+                    }
+                    .tabViewStyle(.page(indexDisplayMode: .never))
+                }
+                BrowseFooter(hosts: hosts, organization: current?.organization.id)
             }
             .background(Theme.canvas)
             // No large title: the selected organization chip already says where you are.
@@ -358,6 +352,52 @@ struct BrowseView: View {
         }
     }
 
+    private var chips: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(groups) { group in
+                        let on = group.id == current?.id
+                        Button { withAnimation(.snappy) { selected = group.id } } label: {
+                            HStack(spacing: 8) {
+                                Avatar(organization: group.organization, size: 28)
+                                Text(group.organization.name).font(Theme.Font.label).foregroundStyle(on ? Theme.deep : Theme.ink)
+                            }
+                            .padding(.leading, 6).padding(.trailing, 12).padding(.vertical, 6)
+                            .background(on ? Theme.accentSoft : Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(on ? .isSelected : [])
+                        .id(group.id)
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+            .padding(.vertical, 8)
+            .onChange(of: current?.id, initial: true) { _, id in
+                guard let id else { return }
+                withAnimation(.snappy) { proxy.scrollTo(id, anchor: .center) }
+            }
+        }
+    }
+
+    @ViewBuilder private func projects(of group: OrganizationGroup) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("PROJECTS").font(Theme.Font.eyebrow).tracking(Theme.Font.eyebrowTracking).foregroundStyle(Theme.inkMuted)
+            ForEach(group.projects) { project in
+                let waiting = project.worktrees.reduce(0) { $0 + hosts.waiting(in: $1) }
+                NavigationLink(value: project) {
+                    ListRow(title: project.name, detail: project.worktrees.count == 1 ? "1 worktree" : "\(project.worktrees.count) worktrees",
+                            state: waiting == 0 ? nil : ("\(waiting) waiting for you", Theme.you), tile: true)
+                }
+            }
+            if group.projects.isEmpty {
+                Text("No worktrees in this organization on your hosts yet.").font(Theme.Font.body).foregroundStyle(Theme.inkMuted)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private func reload() async {
         await hosts.load(account: account)
         await browse()
@@ -372,11 +412,15 @@ struct BrowseView: View {
     private func browse() async {
         let catalog: any CatalogSource = AccountCatalog(server: account.server)
         let links = hosts.list.map(hosts.link)
-        let browse = await catalog.browse(links)
-        // A host still connecting would only give the catalog's list: keep the cached one until it answers.
-        if !groups.isEmpty, links.contains(where: { $0.host.online && $0.phase == .connecting }) { return }
+        loads += 1
+        let load = loads
+        let next = await catalog.browse(links)
+        guard load == loads else { return }
+        // A host still connecting would only give the catalog's list: keep what is shown until it answers.
+        let settled = !links.contains { $0.host.online && $0.phase == .connecting }
+        guard let browse = self.found.updated(with: next, settled: settled) else { return }
         let found = OrganizationGroup.group(browse)
-        withAnimation(.smooth) { groups = found }
+        if found != groups { withAnimation(.smooth) { groups = found } }
         if browse != self.found { self.found = browse; BrowseCache.save(.init(hosts: hosts.list, browse: browse)) }
         #if DEBUG
         if let name = DebugLaunch.value("openProject"), let project = found.flatMap(\.projects).first(where: { $0.name == name }) {
@@ -609,8 +653,11 @@ struct WorktreesView: View {
         .task(id: link.phase) {
             guard link.phase == .connected else { return }
             let catalog = AccountCatalog(server: account.server)
-            let list = await catalog.worktrees(on: link, document: await catalog.document())
-            withAnimation(.smooth) { worktrees = list }
+            let found = await catalog.worktrees(on: link, document: try? await catalog.document())
+            // The order the organization screen uses: the Mac's places, then the last one shown.
+            let list = OrganizationGroup.group(Browse(worktrees: Browse(worktrees: worktrees).reconciled(Browse(worktrees: found)).worktrees))
+                .flatMap(\.projects).flatMap(\.worktrees)
+            if list != worktrees { withAnimation(.smooth) { worktrees = list } }
             #if DEBUG
             // `-openWorktree <path>` and `-openCard <uuid>`, once. `agent` for either: the first
             // agent card's worktree, or that card.

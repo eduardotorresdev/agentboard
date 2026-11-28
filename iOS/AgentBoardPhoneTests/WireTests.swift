@@ -72,7 +72,8 @@ final class WireTests: XCTestCase {
                 Worktree(path: "/b/loose", project: "loose", host: "h2"),
                 Worktree(path: "/b/stray", organization: UUID(), host: "h2"),
             ])
-        let groups = OrganizationGroup.group(browse)
+        // A first load (nothing shown yet) orders new projects by name.
+        let groups = OrganizationGroup.group(Browse().reconciled(browse))
         XCTAssertEqual(groups.map(\.organization.name), ["Work", "Home", "Default"])
         XCTAssertEqual(groups[0].projects.map(\.name), ["api", "app"])
         // The same branch on two hosts stays two worktrees.
@@ -132,10 +133,10 @@ final class WireTests: XCTestCase {
 
     /// No catalog (or an empty one): every worktree is in the Mac's own Default organization.
     func testWithoutACatalogEverythingIsInTheLocalOrganization() {
-        let groups = OrganizationGroup.group(Browse(organizations: [], worktrees: [
+        let groups = OrganizationGroup.group(Browse().reconciled(Browse(organizations: [], worktrees: [
             Worktree(path: "/a/app", project: "app", host: "h1"),
             Worktree(path: "/b/api", project: "api", organization: UUID(), host: "h2"),
-        ]))
+        ])))
         XCTAssertEqual(groups.map(\.organization), [.local])
         XCTAssertEqual(groups.first?.organization.id, OrganizationHome.defaultID)
         XCTAssertEqual(groups.first?.projects.map(\.name), ["api", "app"])

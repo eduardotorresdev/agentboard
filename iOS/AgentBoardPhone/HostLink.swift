@@ -29,6 +29,12 @@ import UIKit
     private(set) var runners = RunnerReport()
     /// Each card's last session status as the core reported it, as the Mac's `AgentStore.statuses`.
     private(set) var statuses: [UUID: SessionStatus] = [:]
+    /// The board above is the core's live one; false while it is the one saved last time
+    /// (`BoardCache`), shown until the welcome replaces it. Actions wait for the link meanwhile.
+    private(set) var live = false
+    /// The host machine's processor, memory and disk, every 2 s while connected; nil otherwise.
+    private(set) var hostStats: HostStats?
+    @ObservationIgnored private var saving: Task<Void, Never>?
     @ObservationIgnored private var tickets: [UUID: [UUID: CheckedContinuation<(port: Int, token: String)?, Never>]] = [:]
     @ObservationIgnored private var making: [UUID: CheckedContinuation<(path: String?, error: String?), Never>] = [:]
     /// Pictures and videos brought from the host, by file name; nil while on their way or refused.
@@ -43,7 +49,25 @@ import UIKit
     private var opening = false
     private var dataFolder: String?
 
-    init(host: Host) { self.host = host }
+    init(host: Host) {
+        self.host = host
+        if let cached = BoardCache.load(host: host.id) {
+            (cards, lines, postIts, media, elements, statuses) = (cached.cards, cached.lines, cached.postIts, cached.media, cached.elements, cached.statuses)
+        }
+    }
+
+    /// What the board shows now, as the next launch draws it before the welcome.
+    var cache: BoardCache { BoardCache(cards: cards, lines: lines, postIts: postIts, media: media, elements: elements, statuses: statuses) }
+
+    /// Saved a moment after the last change, so a burst of updates writes once.
+    private func saveSoon() {
+        saving?.cancel()
+        saving = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled, let self, self.live else { return }
+            BoardCache.save(self.cache, host: self.host.id)
+        }
+    }
 
     // MARK: Connection
 
@@ -96,6 +120,8 @@ import UIKit
             statuses = client.known
             client.onStatus = { [weak self] id, status in DispatchQueue.main.async { MainActor.assumeIsolated { self?.statuses[id] = status } } }
             client.subscribeToStatuses()
+            client.onHost = { [weak self] stats in DispatchQueue.main.async { MainActor.assumeIsolated { self?.hostStats = stats } } }
+            client.subscribeToHost()
             client.onService { [weak self] data in DispatchQueue.main.async { self?.serviced(data) } }
             phase = .connected
             // After a reconnect: the sessions shown before attach again, and get a fresh snapshot.
@@ -145,6 +171,8 @@ import UIKit
         making.values.forEach { $0.resume(returning: (nil, why)) }
         making = [:]
         phase = .failed(why)
+        live = false
+        hostStats = nil
         fetching.removeAll()
         // Tries again in a moment, while anyone still holds this link.
         Task { [weak self] in
@@ -388,11 +416,14 @@ import UIKit
         decisions = (state.decisions ?? []).filter { $0.state == .open }
         elements = state.elements ?? []
         runners = state.runners ?? RunnerReport()
+        live = true
+        BoardCache.save(cache, host: host.id)
     }
 
     /// One service frame from the core (internal for the tests).
     func serviced(_ data: Data) {
         guard let update = try? JSONDecoder().decode(BoardUpdate.self, from: data) else { return }
+        defer { saveSoon() }
         let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         func keepRaw(_ id: UUID) { rawCards[id] = (object?.values.first as? [String: Any])?["_0"] as? [String: Any] }
         func upsert<T: Identifiable>(_ item: T, in list: inout [T]) {
@@ -428,4 +459,25 @@ import UIKit
             making.removeValue(forKey: request)?.resume(returning: (path, error))
         }
     }
+}
+
+/// A host's board as last seen: cards, lines, post-its, picture and video records (no file
+/// bytes), elements and statuses, in Application Support/Boards/<host>.json.
+struct BoardCache: Codable, Equatable {
+    var cards: [Card] = []
+    var lines: [Line] = []
+    var postIts: [PostIt] = []
+    var media: [Media] = []
+    var elements: [Element] = []
+    var statuses: [UUID: SessionStatus] = [:]
+
+    private static func file(_ host: String) -> URL {
+        let folder = Stored.url("Boards")
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder.appendingPathComponent(host.lowercased() + ".json")
+    }
+
+    static func load(host: String) -> BoardCache? { (try? Data(contentsOf: file(host))).flatMap { try? JSONDecoder().decode(BoardCache.self, from: $0) } }
+
+    static func save(_ cache: BoardCache, host: String) { try? JSONEncoder().encode(cache).write(to: file(host), options: .atomic) }
 }

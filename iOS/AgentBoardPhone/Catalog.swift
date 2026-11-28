@@ -6,12 +6,36 @@ import Foundation
 @MainActor protocol CatalogSource {
     /// Every worktree the account knows, from any host: the connected ones' git, and the catalog's
     /// list for the rest.
-    func browse(_ links: [HostLink]) async -> Browse
+    /// Nil when the account server didn't answer: nothing to go on, so what is shown stays.
+    func browse(_ links: [HostLink]) async -> Browse?
 }
 
 struct Browse: Equatable, Codable {
     var organizations: [Organization] = []
     var worktrees: [Worktree] = []
+
+    /// `next` in the order this one showed: what both have keeps its slot, what is new goes
+    /// after it by project and title, what is gone drops. The catalog's positions still win in `group`.
+    func reconciled(_ next: Browse) -> Browse {
+        let rank = Dictionary(worktrees.enumerated().map { ($1.id, $0) }, uniquingKeysWith: min)
+        var result = next
+        result.worktrees = next.worktrees.sorted {
+            let (a, b) = (rank[$0.id] ?? .max, rank[$1.id] ?? .max)
+            // New ones by name, loose folders (no project) last.
+            return a != b ? a < b : ($0.project.isEmpty ? 1 : 0, $0.project, $0.title, $0.host) < ($1.project.isEmpty ? 1 : 0, $1.project, $1.title, $1.host)
+        }
+        return result
+    }
+
+    /// What the screen shows after a load, nil to keep what it shows: the load failed, a host is
+    /// still connecting (`settled` false), or it came back empty over something already shown.
+    func updated(with next: Browse?, settled: Bool) -> Browse? {
+        guard let next else { return nil }
+        let showing = !worktrees.isEmpty || !organizations.isEmpty
+        // shortcut: an account emptied on purpose keeps its last list until relaunch with no cache; fine while removals are rare.
+        if showing, !settled || (next.worktrees.isEmpty && next.organizations.isEmpty) { return nil }
+        return reconciled(next)
+    }
 }
 
 struct Organization: Hashable, Identifiable, Codable {
@@ -72,6 +96,7 @@ struct OrganizationGroup: Identifiable, Equatable {
     /// organization no catalog entry names go in the Mac's own Default one.
     static func group(_ browse: Browse) -> [OrganizationGroup] {
         let known = Set(browse.organizations.map(\.id))
+        let order = Dictionary(browse.worktrees.enumerated().map { ($1.id, $0) }, uniquingKeysWith: min)
         var result = browse.organizations.map { OrganizationGroup(organization: $0, projects: []) }
         for worktree in browse.worktrees {
             let key = known.contains(worktree.organization) ? worktree.organization : Organization.local.id
@@ -87,13 +112,13 @@ struct OrganizationGroup: Identifiable, Equatable {
             }
         }
         for index in result.indices {
-            // As the Mac orders them; what it never placed goes after, by name.
+            // As the Mac orders them; what it never placed keeps the order given (the last one shown, `Browse.reconciled`).
             result[index].projects.sort {
                 let a = $0.worktrees.compactMap(\.projectPosition).min() ?? .max, b = $1.worktrees.compactMap(\.projectPosition).min() ?? .max
-                return a != b ? a < b : $0.name.localizedStandardCompare($1.name) == .orderedAscending
+                return a != b ? a < b : order[$0.worktrees[0].id, default: 0] < order[$1.worktrees[0].id, default: 0]
             }
             for p in result[index].projects.indices {
-                result[index].projects[p].worktrees.sort { ($0.position ?? .max, $0.title, $0.host) < ($1.position ?? .max, $1.title, $1.host) }
+                result[index].projects[p].worktrees.sort { ($0.position ?? .max, order[$0.id, default: 0]) < ($1.position ?? .max, order[$1.id, default: 0]) }
             }
         }
         return result
@@ -115,8 +140,8 @@ struct AccountCatalog: CatalogSource {
         let worktrees: [Entry]
     }
 
-    /// Nil when the server has no catalog (not deployed, or nothing written yet).
-    func document() async -> Document? {
+    /// Nil when the server has no catalog (not deployed, or nothing written yet); throws when it didn't answer.
+    func document() async throws -> Document? {
         #if DEBUG
         // Whether the server has a catalog for this account at all: status and counts, never the token or contents.
         do {
@@ -130,7 +155,9 @@ struct AccountCatalog: CatalogSource {
             DebugTerm.log("catalog: no answer")
         }
         #endif
-        guard let text = await get("v1/catalog")?["document"] as? String, let data = Data(base64Encoded: text) else { return nil }
+        let answer: Any?
+        do { answer = try await fetch("v1/catalog") } catch let error as AccountServer.ServerError where error.status == 404 { return nil }
+        guard let text = (answer as? [String: Any])?["document"] as? String, let data = Data(base64Encoded: text) else { return nil }
         return try? JSONDecoder().decode(Document.self, from: data)
     }
 
@@ -144,23 +171,28 @@ struct AccountCatalog: CatalogSource {
 
     private func get(_ path: String) async -> [String: Any]? { await getAny(path) as? [String: Any] }
 
-    private func getAny(_ path: String) async -> Any? {
+    private func getAny(_ path: String) async -> Any? { try? await fetch(path) }
+
+    private func fetch(_ path: String) async throws -> Any? {
         #if DEBUG
         // `-catalogServer <url> -catalogToken <token>`: the catalog alone from another server (a
         // local `wrangler dev`) with its own session; the real token never goes there.
         if let base = DebugLaunch.value("catalogServer").flatMap(URL.init), let token = DebugLaunch.value("catalogToken") {
             var request = URLRequest(url: base.appendingPathComponent(path))
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-            guard let (data, response) = try? await URLSession.shared.data(for: request),
-                  (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard status == 200 else { throw AccountServer.ServerError(status: status, code: "http_\(status)") }
             return try? JSONSerialization.jsonObject(with: data)
         }
         #endif
-        return (try? await server.call("GET", path)).flatMap { try? JSONSerialization.jsonObject(with: $0) }
+        return try? JSONSerialization.jsonObject(with: try await server.call("GET", path))
     }
 
-    func browse(_ links: [HostLink]) async -> Browse {
-        let document = await document()
+    func browse(_ links: [HostLink]) async -> Browse? {
+        // Absent (404) is an answer; no answer at all keeps what is shown.
+        let document: Document?
+        do { document = try await self.document() } catch { return nil }
         var worktrees: [Worktree] = []
         for link in links {
             if link.phase == .connected {
@@ -172,9 +204,9 @@ struct AccountCatalog: CatalogSource {
         }
         // Avatars by version: only the ones that changed since the last look come down again.
         var versions: [String: Int] = [:]
-        if let list = await getAny("v1/catalog/avatars") as? [[String: Any]] {
-            for row in list { if let id = row["organization"] as? String, let version = row["version"] as? Int { versions[id] = version } }
-        }
+        // Unanswered, every avatar would vanish: keep what is shown instead.
+        guard let list = try? await fetch("v1/catalog/avatars") as? [[String: Any]] else { return nil }
+        for row in list { if let id = row["organization"] as? String, let version = row["version"] as? Int { versions[id] = version } }
         var organizations: [Organization] = []
         for organization in document?.organizations ?? [] {
             let key = organization.id.uuidString.lowercased()
@@ -258,12 +290,25 @@ struct AccountCatalog: CatalogSource {
     }
 }
 
-/// The home's last hosts and worktrees, shown at once on launch while they load again.
-enum BrowseCache {
-    struct Snapshot: Codable { var hosts: [Host]; var browse: Browse }
-    private static var file: URL { URL.cachesDirectory.appendingPathComponent("browse.json") }
+/// A file the app keeps across launches, in Application Support: unlike Caches, the system never purges it.
+enum Stored {
+    static func url(_ name: String) -> URL {
+        let folder = URL.applicationSupportDirectory
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder.appendingPathComponent(name)
+    }
+}
 
-    static func load() -> Snapshot? { (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(Snapshot.self, from: $0) } }
+/// The home's last hosts and worktrees (in the order shown), drawn at once on launch while they load again.
+enum BrowseCache {
+    struct Snapshot: Codable, Equatable { var hosts: [Host]; var browse: Browse }
+    private static var file: URL { Stored.url("browse.json") }
+
+    static func load() -> Snapshot? {
+        // Where it was kept before Application Support, read once more.
+        let data = (try? Data(contentsOf: file)) ?? (try? Data(contentsOf: URL.cachesDirectory.appendingPathComponent("browse.json")))
+        return data.flatMap { try? JSONDecoder().decode(Snapshot.self, from: $0) }
+    }
 
     static func save(_ snapshot: Snapshot?) {
         guard let snapshot else { try? FileManager.default.removeItem(at: file); return }

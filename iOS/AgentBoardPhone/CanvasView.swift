@@ -37,6 +37,8 @@ struct CanvasView: View {
     @State private var draft = ""
     @State private var editing: PostIt?
     @State private var text = ""
+    /// Zen mode, as on the Mac: only the canvas, its tools and Needs you. Not kept across launches.
+    @State private var zen = false
 
     enum Adding: Identifiable { case postIt, runner; var id: Self { self } }
 
@@ -174,6 +176,22 @@ struct CanvasView: View {
                 }
             }
         }
+        .overlay(alignment: .topTrailing) {
+            // The bar steps aside in zen; its tools and the way out float over the canvas.
+            if zen {
+                HStack(spacing: 6) {
+                    addMenu.buttonStyle(SolidButton(fill: Theme.surfaceDeep, text: Theme.ink))
+                    Button { withAnimation(.smooth) { zen = false } } label: { Image(systemName: "figure.walk") }
+                        .buttonStyle(SolidButton(fill: Theme.surfaceDeep, text: Theme.ink))
+                        .accessibilityLabel("Leave zen mode")
+                        .accessibilityHint("Brings back the bar.")
+                }
+                .padding(.horizontal, 12).padding(.top, 4)
+                .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .topTrailing)))
+            }
+        }
+        .toolbar(zen ? .hidden : .visible, for: .navigationBar)
+        .statusBarHidden(zen)
         .navigationTitle(worktree.title)
         .onAppear { WaitingBanner.board = worktree }
         #if DEBUG
@@ -268,26 +286,11 @@ struct CanvasView: View {
         }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    Section("Agent") {
-                        ForEach(AgentCatalog.all, id: \.id) { provider in
-                            Button { link.addAgent(provider, to: worktree.path) } label: {
-                                Text(provider.title)
-                                Text(provider.subtitle.isEmpty ? "Starts a new conversation in this worktree." : provider.subtitle)
-                            }
-                        }
-                    }
-                    Button { draft = ""; adding = .runner } label: {
-                        Text("Runner")
-                        Text("Keeps a command running, like a dev server.")
-                    }
-                    Button { draft = ""; adding = .postIt } label: {
-                        Text("Post-it")
-                        Text("A note every connected agent can read.")
-                    }
-                } label: { Image(systemName: "plus") }
-                .accessibilityLabel("Add")
+                Button { withAnimation(.smooth) { zen = true } } label: { Image(systemName: "figure.mind.and.body") }
+                    .accessibilityLabel("Zen mode")
+                    .accessibilityHint("Hides everything but the canvas, its tools, and Needs you.")
             }
+            ToolbarItem(placement: .topBarTrailing) { addMenu }
         }
         .alert(adding == .runner ? "New runner" : "New post-it", isPresented: Binding(get: { adding != nil }, set: { if !$0 { adding = nil } })) {
             TextField(adding == .runner ? "Command, e.g. npm run dev" : "Text", text: $draft)
@@ -298,6 +301,29 @@ struct CanvasView: View {
         } message: {
             Text(adding == .runner ? "Runs in the worktree's folder. Leave empty for a shell." : "Shows on this worktree's board.")
         }
+    }
+
+    /// The element tools: what can be added to this board.
+    private var addMenu: some View {
+        Menu {
+            Section("Agent") {
+                ForEach(AgentCatalog.all, id: \.id) { provider in
+                    Button { link.addAgent(provider, to: worktree.path) } label: {
+                        Text(provider.title)
+                        Text(provider.subtitle.isEmpty ? "Starts a new conversation in this worktree." : provider.subtitle)
+                    }
+                }
+            }
+            Button { draft = ""; adding = .runner } label: {
+                Text("Runner")
+                Text("Keeps a command running, like a dev server.")
+            }
+            Button { draft = ""; adding = .postIt } label: {
+                Text("Post-it")
+                Text("A note every connected agent can read.")
+            }
+        } label: { Image(systemName: "plus") }
+        .accessibilityLabel("Add")
     }
 }
 
