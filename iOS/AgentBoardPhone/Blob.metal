@@ -59,7 +59,7 @@ static half4 over(half4 below, half4 color, float coverage) {
 
 // pose: lift, look, eyes, trail. motion: breath, wobble. traits: chubby, tall, tilt, settle.
 [[ stitchable ]] half4 blob(float2 p, half4 current, float4 pose, float2 motion, float4 traits, float phase,
-                            half4 deep, half4 white, half4 cloudColor, float sparkles, half4 sparkleColor) {
+                            half4 bodyColor, half4 white, half4 cloudColor, float sparkles, half4 sparkleColor) {
     float lift = pose.x, look = pose.y, eyes = pose.z, trail = pose.w;
     float breath = motion.x, wobble = motion.y;
     half4 color = half4(0);
@@ -90,7 +90,7 @@ static half4 over(half4 below, half4 color, float coverage) {
         a -= error;
     }
     float2 q = outline(a, rx, ry, traits, phase, breath, wobble);
-    color = over(color, deep, cover(length(d) - length(q)));
+    color = over(color, bodyColor, cover(length(d) - length(q)));
 
     // Eyes: two 12 x 19 capsules, 10 apart, 8 below the box's middle; they look and blink.
     float2 face = float2(origin.x + 44 + look * 8, origin.y + 38 + 8);

@@ -70,20 +70,27 @@ struct CanvasView: View {
             let place = { (rect: CGRect) in rect.offsetBy(dx: -board.minX, dy: -board.minY) }
 
             ZStack(alignment: .topLeading) {
-                Theme.sky
+                Theme.canvas
+                DotGrid(origin: origin, scale: scale)
                 // The board, laid out once in its own points; panning and zooming only move and
                 // scale it as a whole.
                 ZStack(alignment: .topLeading) {
+                    let ropes = link.lines.compactMap { line -> [CGPoint]? in
+                        guard let a = frameOf(line.a), let b = frameOf(line.b) else { return nil }
+                        return Ropes.points(line, place(a), place(b))
+                    }
+                    // As the Mac's lines: faint, dashed, a dot where each meets its card. Board
+                    // points: they thicken with zoom.
                     Path { path in
-                        for line in link.lines {
-                            guard let a = frameOf(line.a), let b = frameOf(line.b) else { continue }
-                            let points = Ropes.points(line, place(a), place(b))
-                            guard let first = points.first else { continue }
-                            path.move(to: first)
-                            points.dropFirst().forEach { path.addLine(to: $0) }
+                        for points in ropes { path.addLines(points) }
+                    }
+                    .stroke(Theme.faint, style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round, dash: [4, 5]))
+                    Path { path in
+                        for point in ropes.flatMap({ [$0.first, $0.last].compactMap { $0 } }) {
+                            path.addEllipse(in: CGRect(x: point.x - 3.5, y: point.y - 3.5, width: 7, height: 7))
                         }
                     }
-                    .stroke(Theme.accent, lineWidth: 2)  // board points: thickens with zoom, as on the Mac
+                    .fill(Theme.faint)
                     ForEach(notes) { note in
                         let rect = place(note.frame)
                         PostItView(note: note).frame(width: rect.width, height: rect.height).offset(x: rect.minX, y: rect.minY)
@@ -112,7 +119,7 @@ struct CanvasView: View {
                 .offset(x: board.minX * scale - origin.x, y: board.minY * scale - origin.y)
             }
             .clipped()  // nothing of the board under the top bar
-            .background(Theme.sky.ignoresSafeArea())
+            .background(Theme.canvas.ignoresSafeArea())
             .contentShape(Rectangle())
             .gesture(BoardTouches(
                 lift: { point in
@@ -349,23 +356,96 @@ extension CanvasView {
 }
 #endif
 
+/// The canvas's dot grid (the Mac's `SkyCanvas`): a dot every 22 board points, moving and
+/// scaling with the board. Zoomed far out it keeps every other dot, so it never thickens into a haze.
+struct DotGrid: View {
+    let origin: CGPoint
+    let scale: CGFloat
+
+    var body: some View {
+        Canvas { context, size in
+            var step: CGFloat = 22 * scale
+            while step < 11 { step *= 2 }
+            let r = max(0.5, scale)
+            var dots = Path()
+            var x = (-origin.x).truncatingRemainder(dividingBy: step)
+            if x < 0 { x += step }
+            while x < size.width {
+                var y = (-origin.y).truncatingRemainder(dividingBy: step)
+                if y < 0 { y += step }
+                while y < size.height {
+                    dots.addEllipse(in: CGRect(x: x - r, y: y - r, width: 2 * r, height: 2 * r))
+                    y += step
+                }
+                x += step
+            }
+            context.fill(dots, with: .color(Theme.dot))
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+/// A card's solid title bar, as the Mac's `CardFrame`: its icon, its name, and on the right
+/// whatever state it shows.
+struct CardHeader<Icon: View, Trailing: View>: View {
+    let name: String
+    @ViewBuilder let icon: Icon
+    @ViewBuilder var trailing: Trailing
+
+    var body: some View {
+        HStack(spacing: 8) {
+            icon.frame(width: 14, height: 14)
+            Text(name).font(Theme.Font.label).foregroundStyle(Theme.ink).lineLimit(1)
+            Spacer(minLength: 0)
+            trailing
+        }
+        .padding(.horizontal, 12).frame(height: 34)
+        .background(Theme.surfaceDeep)
+    }
+}
+
+extension CardHeader where Trailing == EmptyView {
+    init(name: String, @ViewBuilder icon: () -> Icon) { self.init(name: name, icon: icon, trailing: { EmptyView() }) }
+}
+
+/// A card's glyph: Claude's own mark in its orange, a runner's play box, other agents a generic
+/// glyph in their catalog brand color (the Mac's `CardFrame.agentIcon`).
+struct AgentIcon: View {
+    let providerID: String
+
+    var body: some View {
+        if providerID == "runner" {
+            Image(systemName: "play.rectangle").font(Theme.Font.label).foregroundStyle(Theme.inkMuted)
+        } else if providerID == "claude", let mark = Self.claudeMark {
+            Image(decorative: mark, scale: Self.markScale).resizable().scaledToFit()
+        } else {
+            Image(systemName: "chevron.left.forwardslash.chevron.right").font(Theme.Font.caption.weight(.semibold))
+                .foregroundStyle(AgentCatalog.provider(id: providerID)?.brandColor.map(Theme.color) ?? Theme.ink)
+        }
+    }
+
+    /// Drawn once, sharp up to the board's largest zoom on a 3x screen.
+    private static let markScale: CGFloat = 9
+    /// The Mac's ClaudeSymbol.svg path; that resource isn't in the phone's bundle.
+    private static let claudeMark: CGImage? = {
+        guard let brand = AgentCatalog.provider(id: "claude")?.brandColor else { return nil }
+        let color = String(format: "#%06X", brand)
+        let path = "m19.6 66.5 19.7-11 .3-1-.3-.5h-1l-3.3-.2-11.2-.3L14 53l-9.5-.5-2.4-.5L0 49l.2-1.5 2-1.3 2.9.2 6.3.5 9.5.6 6.9.4L38 49.1h1.6l.2-.7-.5-.4-.4-.4L29 41l-10.6-7-5.6-4.1-3-2-1.5-2-.6-4.2 2.7-3 3.7.3.9.2 3.7 2.9 8 6.1L37 36l1.5 1.2.6-.4.1-.3-.7-1.1L33 25l-6-10.4-2.7-4.3-.7-2.6c-.3-1-.4-2-.4-3l3-4.2L28 0l4.2.6L33.8 2l2.6 6 4.1 9.3L47 29.9l2 3.8 1 3.4.3 1h.7v-.5l.5-7.2 1-8.7 1-11.2.3-3.2 1.6-3.8 3-2L61 2.6l2 2.9-.3 1.8-1.1 7.7L59 27.1l-1.5 8.2h.9l1-1.1 4.1-5.4 6.9-8.6 3-3.5L77 13l2.3-1.8h4.3l3.1 4.7-1.4 4.9-4.4 5.6-3.7 4.7-5.3 7.1-3.2 5.7.3.4h.7l12-2.6 6.4-1.1 7.6-1.3 3.5 1.6.4 1.6-1.4 3.4-8.2 2-9.6 2-14.3 3.3-.2.1.2.3 6.4.6 2.8.2h6.8l12.6 1 3.3 2 1.9 2.7-.3 2-5.1 2.6-6.8-1.6-16-3.8-5.4-1.3h-.8v.4l4.6 4.5 8.3 7.5L89 80.1l.5 2.4-1.3 2-1.4-.2-9.2-7-3.6-3-8-6.8h-.5v.7l1.8 2.7 9.8 14.7.5 4.5-.7 1.4-2.6 1-2.7-.6-5.8-8-6-9-4.7-8.2-.5.4-2.9 30.2-1.3 1.5-3 1.2-2.5-2-1.4-3 1.4-6.2 1.6-8 1.3-6.4 1.2-7.9.7-2.6v-.2H49L43 72l-9 12.3-7.2 7.6-1.7.7-3-1.5.3-2.8L24 86l10-12.8 6-7.9 4-4.6-.1-.5h-.3L17.2 77.4l-4.7.6-2-2 .2-3 1-1 8-5.5Z"
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><path fill=\"\(color)\" d=\"\(path)\"/></svg>"
+        return (try? SVGDiagram(svg))?.image(size: CGSize(width: 14, height: 14), scale: markScale)
+    }()
+}
+
 /// A post-it; tapping it edits its text.
 struct PostItView: View {
     let note: PostIt
 
-    /// As the Mac's post-it card: a translucent title bar, the text at board size on the card,
+    /// As the Mac's post-it card: a solid title bar, the text in the board's hand at board size,
     /// cut off at its edges.
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6) {
-                Image(systemName: "note.text").foregroundStyle(Theme.inkMuted)
-                Text(note.name).foregroundStyle(Theme.ink).lineLimit(1)
-                Spacer(minLength: 0)
-            }
-            .font(Theme.Font.label)
-            .padding(.horizontal, 12).frame(height: 34)
-            .background(.ultraThinMaterial)
-            Text(LocalizedStringKey(note.text)).font(Theme.Font.body).foregroundStyle(Theme.ink)
+            CardHeader(name: note.name) { Image(systemName: "note.text").font(Theme.Font.label).foregroundStyle(Theme.inkMuted) }
+            PostItText(markdown: note.text)
                 .padding(EdgeInsets(top: 4, leading: 16, bottom: 16, trailing: 16))
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .background(Theme.surface)
@@ -374,22 +454,83 @@ struct PostItView: View {
     }
 }
 
+/// A post-it's markdown, line by line as the Mac's `MarkdownText` shows it: headings, lists, task
+/// boxes and simple tables in the hand font; inline styles through SwiftUI's markdown.
+/// shortcut: one line per block (no wrapped list items, quotes or code blocks); parse blocks if post-its need them.
+struct PostItText: View {
+    let markdown: String
+
+    var body: some View {
+        let lines = markdown.components(separatedBy: "\n")
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(Self.blocks(lines).enumerated()), id: \.offset) { _, block in
+                switch block {
+                case .table(let rows):
+                    Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 4) {
+                        ForEach(Array(rows.enumerated()), id: \.offset) { index, cells in
+                            GridRow { ForEach(Array(cells.enumerated()), id: \.offset) { _, cell in text(cell, bold: index == 0) } }
+                        }
+                    }
+                case .line(let line):
+                    row(line)
+                }
+            }
+        }
+    }
+
+    enum Block { case line(String), table([[String]]) }
+
+    /// Runs of `| a | b |` lines become one table; their `| --- |` rule is dropped.
+    static func blocks(_ lines: [String]) -> [Block] {
+        var blocks: [Block] = []
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("|") else { blocks.append(.line(line)); continue }
+            let cells = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "|")).components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+            if cells.allSatisfy({ !$0.isEmpty && $0.allSatisfy { "-:".contains($0) } }) { continue }
+            if case .table(let rows) = blocks.last { blocks[blocks.count - 1] = .table(rows + [cells]) } else { blocks.append(.table([cells])) }
+        }
+        return blocks
+    }
+
+    @ViewBuilder private func row(_ line: String) -> some View {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        let depth = CGFloat(line.prefix { $0 == " " }.count / 2) * 18
+        if let level = [3, 2, 1].first(where: { trimmed.hasPrefix(String(repeating: "#", count: $0) + " ") }) {
+            text(String(trimmed.dropFirst(level + 1)), size: [24, 20, 17][level - 1], bold: true)
+        } else if let marker = Self.marker(trimmed) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(marker.glyph).font(Theme.Font.hand(size: 15)).foregroundStyle(Theme.accentText)
+                text(marker.rest)
+            }
+            .padding(.leading, depth)
+        } else {
+            text(line)
+        }
+    }
+
+    /// A list item's box or bullet and its words.
+    static func marker(_ line: String) -> (glyph: String, rest: String)? {
+        for (prefix, glyph) in [("- [ ] ", "☐"), ("- [x] ", "☑"), ("- [X] ", "☑"), ("* [ ] ", "☐"), ("* [x] ", "☑"), ("- ", "•"), ("* ", "•")]
+        where line.hasPrefix(prefix) { return (glyph, String(line.dropFirst(prefix.count))) }
+        return nil
+    }
+
+    private func text(_ string: String, size: CGFloat = 15, bold: Bool = false) -> some View {
+        Text(LocalizedStringKey(string)).font(Theme.Font.hand(size: size, bold: bold))
+            .foregroundStyle(bold ? Theme.ink : Theme.ink.opacity(0.85))
+    }
+}
+
 /// A picture or a video, brought from the host when it first shows.
 struct MediaView: View {
     let link: HostLink
     let item: Media
 
-    /// As the Mac's image card: a translucent title bar over the sky, the picture filling the rest.
+    /// As the Mac's image card: a solid title bar, the picture filling the rest.
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                Image(systemName: item.isVideo ? "film" : "photo").foregroundStyle(Theme.inkMuted)
-                Text(item.name).foregroundStyle(Theme.ink).lineLimit(1)
-                Spacer(minLength: 0)
-            }
-            .font(Theme.Font.label)
-            .padding(.horizontal, 12).frame(height: 32)
-            .background(.ultraThinMaterial)
+            CardHeader(name: item.name) { Image(systemName: item.isVideo ? "film" : "photo").font(Theme.Font.label).foregroundStyle(Theme.inkMuted) }
             ZStack {
                 Theme.surfaceDeep
                 if let data = link.files[item.file] {
@@ -413,8 +554,8 @@ extension Card: Hashable {
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
 }
 
-/// A terminal card: a translucent header over the sky, the live screen under it, and the
-/// agent's open decision in a balloon above.
+/// A terminal card: a solid header, the live screen under it, and the agent's open decision in
+/// a balloon above. Held, it wears the accent ring, as a focused card on the Mac.
 struct CardView: View {
     let link: HostLink
     let card: Card
@@ -428,34 +569,23 @@ struct CardView: View {
         #endif
         content
             .overlay {
-                if lifted {
-                    // Marching ants while the card is held. The phase stays within one dash period (8 + 6):
-                    // Core Graphics walks the pattern up to it, and a clock-sized phase stalls every frame.
-                    TimelineView(.animation) { timeline in
-                        RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
-                            .strokeBorder(Theme.accent, style: StrokeStyle(lineWidth: 2, dash: [8, 6],
-                                dashPhase: -CGFloat((timeline.date.timeIntervalSinceReferenceDate * 28).truncatingRemainder(dividingBy: 14))))
-                    }
-                }
+                RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
+                    .strokeBorder(Theme.accent.opacity(lifted ? 1 : 0), lineWidth: 2)
+                    .animation(.spring, value: lifted)
             }
-            .scaleEffect(lifted ? 1.2 : 1)
-            .animation(.bouncy, value: lifted)
     }
 
     private var content: some View {
         let waiting = link.attention.contains { $0.id == card.id }
         return VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                Text(card.name).font(Theme.Font.label).foregroundStyle(Theme.ink).lineLimit(1)
-                Spacer(minLength: 0)
+            // The trailing slot is where the card's status pill goes.
+            CardHeader(name: card.name) { AgentIcon(providerID: card.providerID) } trailing: {
                 if waiting {
-                    Text("Needs you").font(Theme.Font.eyebrow).foregroundStyle(Theme.onAccent)
+                    Text("Needs you").font(Theme.Font.eyebrow).foregroundStyle(Theme.onYou)
                         .padding(.horizontal, 6).padding(.vertical, 3)
-                        .background(Theme.deep, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                        .background(Theme.you, in: RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous))
                 }
             }
-            .padding(.horizontal, 12).frame(height: 34)
-            .background(.ultraThinMaterial)
             // As the Mac's card: the terminal inset 12 points on the card's surface.
             MetalTerminal(session: link.session(card.id), live: live, zoom: zoom)
                 .allowsHitTesting(false)
@@ -465,9 +595,9 @@ struct CardView: View {
         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
         .overlay(alignment: .top) {
             if let decision = link.decisions.first(where: { $0.agent == card.id }) {
-                DecisionBalloon(link: link, decision: decision).offset(y: -12).alignmentGuide(.top) { $0[.bottom] }
+                DecisionBalloon(link: link, decision: decision).offset(y: -4).alignmentGuide(.top) { $0[.bottom] }
             } else if let asked = link.attention.first(where: { $0.id == card.id }), let questions = asked.questions, !questions.isEmpty {
-                QuestionBalloon(link: link, agent: card.id, questions: questions).offset(y: -12).alignmentGuide(.top) { $0[.bottom] }
+                QuestionBalloon(link: link, agent: card.id, questions: questions).offset(y: -4).alignmentGuide(.top) { $0[.bottom] }
             }
         }
     }
@@ -492,23 +622,48 @@ struct DecisionBalloon: View {
     }
 
     private var balloon: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(decision.ask.question).font(Theme.Font.heading).foregroundStyle(Theme.onAccent)
+        BalloonShape {
+            Text(decision.ask.question).font(Theme.Font.heading).foregroundStyle(Theme.ink)
             if !decision.framing.isEmpty {
-                Text(decision.framing).font(Theme.Font.caption).foregroundStyle(Theme.onAccent).lineLimit(3)
+                Text(decision.framing).font(Theme.Font.caption).foregroundStyle(Theme.inkMuted).lineLimit(3)
             }
             HStack(spacing: 6) {
                 ForEach(decision.answers, id: \.value) { answer($0.value == "useRecommended" || $0.value == "ok" ? $0.title : $0.value, $0.value) }
             }
         }
-        .padding(12)
-        .frame(maxWidth: 320, alignment: .leading)
-        .background(Theme.deep, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
     }
 
     private func answer(_ title: String, _ value: String) -> some View {
         Button(title) { link.send(BoardSay.answerDecision(decision.id, value)) }
-            .buttonStyle(SolidButton(fill: Theme.surface, text: Theme.deep))
+            .buttonStyle(SolidButton(fill: value == "useRecommended" ? Theme.surfaceDeep : Theme.accent,
+                                     text: value == "useRecommended" ? Theme.ink : Theme.onAccent))
+    }
+}
+
+/// The Mac's decision balloon on the board: a surface panel with dialog corners and a wedge,
+/// here pointing down at the card it sits over (the Mac's wedge takes its top band's accent-soft).
+struct BalloonShape<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 8) { content }
+                .padding(12)
+                .frame(maxWidth: 320, alignment: .leading)
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
+            Wedge().fill(Theme.surface).frame(width: 20, height: 12)
+        }
+    }
+
+    private struct Wedge: Shape {
+        func path(in rect: CGRect) -> Path {
+            Path { path in
+                path.move(to: rect.origin)
+                path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+                path.addLine(to: CGPoint(x: rect.midX, y: rect.maxY))
+                path.closeSubpath()
+            }
+        }
     }
 }
 
@@ -520,14 +675,11 @@ struct QuestionBalloon: View {
     @State private var reading = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(questions[0].question).font(Theme.Font.heading).foregroundStyle(Theme.onAccent)
+        BalloonShape {
+            Text(questions[0].question).font(Theme.Font.heading).foregroundStyle(Theme.ink)
             Text(questions.count == 1 ? "Tap to answer." : "And \(questions.count - 1) more. Tap to answer.")
-                .font(Theme.Font.caption).foregroundStyle(Theme.onAccent)
+                .font(Theme.Font.caption).foregroundStyle(Theme.inkMuted)
         }
-        .padding(12)
-        .frame(maxWidth: 320, alignment: .leading)
-        .background(Theme.deep, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
         .contentShape(Rectangle())
         .onTapGesture { reading = true }
         .sheet(isPresented: $reading) { QuestionSheet(link: link, agent: agent, questions: questions) }
@@ -587,7 +739,7 @@ struct QuestionSheet: View {
                         TextField("Your own answer", text: Binding(get: { written[index] ?? "" }, set: { written[index] = $0 }))
                             .font(Theme.Font.body)
                             .padding(10)
-                            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous).stroke(Theme.inkMuted.opacity(0.4)))
+                            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous).stroke(Theme.line.opacity(0.28)))
                     }
                 }
                 VStack(spacing: 10) {

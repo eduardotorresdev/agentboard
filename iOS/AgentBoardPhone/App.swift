@@ -10,7 +10,7 @@ struct PhoneApp: App {
             Group {
                 if account.token == nil { SignInView(account: account) } else { BrowseView(account: account) }
             }
-            .preferredColorScheme(.light)
+            .preferredColorScheme(.dark)
             #if DEBUG
             .onAppear { account.logKey() }
             #endif
@@ -42,7 +42,7 @@ struct SignInView: View {
             Text("Sign in").font(Theme.Font.headline).tracking(Theme.Font.headlineTracking).foregroundStyle(Theme.ink)
             if let code {
                 Text("Enter this code on GitHub, from any device.").font(Theme.Font.body).foregroundStyle(Theme.inkMuted)
-                Text(code.user_code).font(.system(size: 34, weight: .bold, design: .monospaced)).foregroundStyle(Theme.deep)
+                Text(code.user_code).font(Theme.Font.headline.monospaced()).foregroundStyle(Theme.deep)
                     .textSelection(.enabled)
                     .accessibilityIdentifier("userCode")
                 Button("Open GitHub") { if let url = URL(string: code.verification_uri) { openURL(url) } }
@@ -95,7 +95,7 @@ struct Fingerprint: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("THIS PHONE'S KEY").font(Theme.Font.eyebrow).tracking(0.8).foregroundStyle(Theme.inkMuted)
+            Text("THIS PHONE'S KEY").font(Theme.Font.eyebrow).tracking(Theme.Font.eyebrowTracking).foregroundStyle(Theme.inkMuted)
             Text(account.fingerprint).font(Theme.Font.mono).foregroundStyle(Theme.ink).textSelection(.enabled)
                 .accessibilityIdentifier("fingerprint")
         }
@@ -265,12 +265,12 @@ struct BrowseView: View {
                         .padding(.bottom, 6)
                     }
                     if let current {
-                        Text("PROJECTS").font(Theme.Font.eyebrow).tracking(0.8).foregroundStyle(Theme.inkMuted)
+                        Text("PROJECTS").font(Theme.Font.eyebrow).tracking(Theme.Font.eyebrowTracking).foregroundStyle(Theme.inkMuted)
                         ForEach(current.projects) { project in
                             let waiting = project.worktrees.reduce(0) { $0 + hosts.waiting(in: $1) }
                             NavigationLink(value: project) {
                                 ListRow(title: project.name, detail: project.worktrees.count == 1 ? "1 worktree" : "\(project.worktrees.count) worktrees",
-                                        state: waiting == 0 ? nil : ("\(waiting) waiting for you", Theme.deep), tile: true)
+                                        state: waiting == 0 ? nil : ("\(waiting) waiting for you", Theme.you), tile: true)
                             }
                         }
                         if current.projects.isEmpty {
@@ -349,9 +349,9 @@ struct BrowseView: View {
                         }
                         Spacer(minLength: 0)
                     }
-                    .foregroundStyle(Theme.onAccent)
+                    .foregroundStyle(Theme.onYou)
                     .padding(14)
-                    .background(Theme.deep, in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
+                    .background(Theme.you, in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .padding(.horizontal, 16)
@@ -398,18 +398,21 @@ struct BrowseView: View {
 struct Avatar: View {
     let organization: Organization
     let size: CGFloat
-    /// The Mac's palette (OrganizationAvatar); white initials pass AA on each.
-    static let palette = [Theme.accent, Theme.deep, Theme.ink, Theme.inkMuted]
+    /// The Mac's palette (OrganizationAvatar); each initial passes AA on its fill.
+    static let palette: [(fill: Color, ink: Color)] = [
+        (Theme.accent, Theme.onAccent), (Theme.deep, Theme.onDeep), (Theme.accentTint, Theme.deep), (Theme.ink, Theme.window),
+    ]
 
     var body: some View {
         if let data = organization.image, let image = UIImage(data: data) {
             Image(uiImage: image).resizable().scaledToFill().frame(width: size, height: size).clipShape(.circle)
         } else {
+            let colors = Self.palette[abs(organization.color) % Self.palette.count]
             Text(organization.name.first.map { String($0).uppercased() } ?? "?")
                 .font(.system(size: size * 0.48, weight: .bold, design: .rounded))
-                .foregroundStyle(Theme.onAccent)
+                .foregroundStyle(colors.ink)
                 .frame(width: size, height: size)
-                .background(Self.palette[abs(organization.color) % Self.palette.count], in: .circle)
+                .background(colors.fill, in: .circle)
         }
     }
 }
@@ -422,7 +425,7 @@ struct ProjectView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
-                Text("WORKTREES").font(Theme.Font.eyebrow).tracking(0.8).foregroundStyle(Theme.inkMuted)
+                Text("WORKTREES").font(Theme.Font.eyebrow).tracking(Theme.Font.eyebrowTracking).foregroundStyle(Theme.inkMuted)
                 ForEach(project.worktrees) { worktree in
                     let link = hosts.link(id: worktree.host)
                     let state = link.map { hosts.state($0.host) } ?? ("Offline", Theme.inkMuted)
@@ -489,7 +492,7 @@ struct ListRow: View {
                 .font(Theme.Font.caption)
             }
             Spacer()
-            Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.inkMuted)
+            Image(systemName: "chevron.right").font(Theme.Font.label).foregroundStyle(Theme.inkMuted)
         }
         .padding(14)
         .background(fill, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
@@ -540,14 +543,14 @@ struct WorktreesView: View {
                 case .connected:
                     let waiting = link.attention.compactMap { request in link.cards.first { $0.id == request.id } }
                     if !waiting.isEmpty {
-                        Text("NEEDS YOU").font(Theme.Font.eyebrow).tracking(0.8).foregroundStyle(Theme.deep)
+                        Text("NEEDS YOU").font(Theme.Font.eyebrow).tracking(Theme.Font.eyebrowTracking).foregroundStyle(Theme.you)
                         ForEach(waiting) { card in
                             NavigationLink(value: card) {
                                 ListRow(title: card.name, detail: (card.worktree as NSString).lastPathComponent, fill: Theme.accentSoft)
                             }
                         }
                     }
-                    Text("WORKTREES").font(Theme.Font.eyebrow).tracking(0.8).foregroundStyle(Theme.inkMuted).padding(.top, 8)
+                    Text("WORKTREES").font(Theme.Font.eyebrow).tracking(Theme.Font.eyebrowTracking).foregroundStyle(Theme.inkMuted).padding(.top, 8)
                     ForEach(worktrees) { worktree in
                         NavigationLink(value: worktree) {
                             ListRow(title: worktree.title, detail: worktree.project)
@@ -656,8 +659,10 @@ struct ProjectTile: View {
     let name: String
     static let size: CGFloat = 28
 
-    /// Blue and slate steps that carry white text at AA; never red, which means an error.
-    private static let palette: [Color] = [Theme.accent, Theme.deep, Theme.ink, Theme.inkMuted]
+    /// The Mac's palette (Sidebar's ProjectTile); each initial passes AA on its fill, never red, which means an error.
+    private static let palette: [(fill: Color, ink: Color)] = [
+        (Theme.accent, Theme.onAccent), (Theme.deep, Theme.onDeep), (Theme.accentTint, Theme.deep), (Theme.surfaceDeep, Theme.ink),
+    ]
 
     /// Stable across launches, unlike `hashValue`; the Mac's formula.
     static func colorIndex(for name: String) -> Int {
@@ -667,9 +672,9 @@ struct ProjectTile: View {
     var body: some View {
         Text(name.first(where: { $0.isLetter || $0.isNumber }).map { String($0).uppercased() } ?? "•")
             .font(Theme.Font.label)
-            .foregroundStyle(Theme.onAccent)
+            .foregroundStyle(Self.palette[Self.colorIndex(for: name)].ink)
             .frame(width: Self.size, height: Self.size)
-            .background(Self.palette[Self.colorIndex(for: name)], in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+            .background(Self.palette[Self.colorIndex(for: name)].fill, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
             .accessibilityHidden(true)
     }
 }

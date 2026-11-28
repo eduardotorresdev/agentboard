@@ -45,6 +45,7 @@ struct TerminalPage: View {
         VStack(spacing: 0) {
             MetalTerminal(session: link.session(card.id), showsCursor: true)
                 .padding(12)  // the Mac card's inset
+                .background(Theme.surface)  // the dark terminal theme's own background
                 .contentShape(Rectangle())
                 .onTapGesture { typing.toggle() }
                 .background(KeyCatcher(active: $typing) { text in
@@ -128,22 +129,25 @@ struct TerminalPage: View {
         .background(Theme.surface)
     }
 
+    private var empty: Bool { prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
     private var composer: some View {
         HStack(spacing: 8) {
             TextField("Message the agent", text: $prompt, axis: .vertical)
-                .font(Theme.Font.body)
+                .font(Theme.Font.body).foregroundStyle(Theme.ink)
                 .lineLimit(1...4)
                 .padding(.horizontal, 14).padding(.vertical, 10)
             Button {
                 link.send(BoardSay.prompt(card.id, prompt))
                 prompt = ""
-            } label: { Image(systemName: "arrow.up").font(Theme.Font.label) }
-                .buttonStyle(.glassProminent)
-                .disabled(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            } label: { Image(systemName: "arrow.up") }
+                .buttonStyle(SolidButton())
+                .disabled(empty)
+                .opacity(empty ? 0.5 : 1)
                 .accessibilityLabel("Send")
         }
         .padding(6)
-        .glassEffect(.regular, in: .capsule)
+        .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
         .padding(.horizontal, 12).padding(.bottom, 8)
     }
 }

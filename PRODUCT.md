@@ -6,7 +6,7 @@
 
 macos
 
-Native macOS app (SwiftUI, Swift Package Manager). Not one of the schema's standard values; no web, Windows, or mobile version is planned.
+Native macOS app (SwiftUI, Swift Package Manager), with an iPhone companion (`iOS/AgentBoardPhone`) that connects to the developer's own hosts to follow the same boards, answer agents and type into their terminals. Not one of the schema's standard values; no web or Windows version is planned.
 
 ## Users
 

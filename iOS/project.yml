@@ -12,6 +12,10 @@ targets:
     platform: iOS
     sources:
       - AgentBoardPhone
+      - path: ../Sources/AgentBoard/Resources/BoardHand-Regular.ttf
+        buildPhase: resources
+      - path: ../Sources/AgentBoard/Resources/BoardHand-Bold.ttf
+        buildPhase: resources
     dependencies:
       - package: AgentBoard
         product: TerminalCore
@@ -28,7 +32,7 @@ targets:
         SWIFT_VERSION: "5.0"
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
-        INFOPLIST_KEY_UIUserInterfaceStyle: Light
+        INFOPLIST_KEY_UIUserInterfaceStyle: Dark
         INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
         INFOPLIST_KEY_CFBundleDisplayName: AgentBoard
         # Ad-hoc signed: an unsigned simulator app can't keep Keychain items, so its key changed every launch.

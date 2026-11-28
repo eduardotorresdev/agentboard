@@ -86,8 +86,8 @@ private struct BlobFigure: View, Animatable {
                 .float2(Float(breath), Float(pose.wobble)),
                 .float4(t.chubby, t.tall, t.tilt, t.settle),
                 .float(t.phase),
-                .color(Theme.deep), .color(.white), .color(Theme.blueLight),
-                .float(sparkles ? 1 : 0), .color(Theme.accent)))
+                .color(Theme.accent), .color(Theme.onAccent), .color(Theme.blueLight),
+                .float(sparkles ? 1 : 0), .color(Theme.accentText)))
     }
 }
 

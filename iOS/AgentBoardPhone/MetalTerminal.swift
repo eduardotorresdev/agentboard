@@ -32,7 +32,7 @@ final class MetalTerminalView: UIView {
     private static let presenter = MTLCreateSystemDefaultDevice().flatMap { TerminalPresenter(device: $0) }
     private static var atlases: [Int: GlyphCache] = [:]
     static let fontSize: CGFloat = 12
-    private let theme = TerminalTheme.light
+    private let theme = TerminalTheme.dark
     private let metal = CAMetalLayer()
     private let cursor = CALayer()
     private(set) var session: AgentSession?

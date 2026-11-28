@@ -20,9 +20,9 @@ struct ElementTile: View {
             }
             .font(Theme.Font.label)
             .padding(.horizontal, 12).frame(height: 32)
-            .background(.ultraThinMaterial)
+            .background(Theme.surfaceDeep)
             ZStack {
-                Theme.surfaceDeep
+                Theme.surface
                 VStack(spacing: 8) {
                     Image(systemName: element.symbol).font(Theme.Font.title).foregroundStyle(Theme.inkMuted)
                     Text("Tap to watch and drive it").font(Theme.Font.label).foregroundStyle(Theme.inkMuted)
@@ -56,14 +56,16 @@ struct StreamPage: View {
             }
             HStack(spacing: 8) {
                 TextField("Type into it", text: $text)
-                    .textFieldStyle(.plain).font(Theme.Font.body)
+                    .textFieldStyle(.plain).font(Theme.Font.body).foregroundStyle(Theme.ink)
+                    .padding(.horizontal, 8)
                     .submitLabel(.send)
                     .onSubmit(send)
-                Button(action: send) { Image(systemName: "arrow.up").font(Theme.Font.label) }
-                    .buttonStyle(.borderedProminent).tint(Theme.accent)
+                Button(action: send) { Image(systemName: "arrow.up") }
+                    .buttonStyle(SolidButton())
+                    .accessibilityLabel("Send")
             }
-            .padding(12)
-            .glassEffect(.regular, in: .capsule)
+            .padding(6)
+            .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
             .padding(12)
         }
         .background(Theme.surface.ignoresSafeArea())

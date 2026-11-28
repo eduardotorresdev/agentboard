@@ -1,29 +1,31 @@
 # Design
 
-Source of truth for tokens: `Sources/AgentBoard/UI/Theme.swift`.
+Source of truth for tokens: `Sources/AgentBoard/UI/Theme.swift` (Mac) and `iOS/AgentBoardPhone/Theme.swift` (phone, same hex values, type a step larger). The binding rules live in `CLAUDE.md`; this is the summary.
 
-## Identity
+## Identity: Grafite
 
-- **Light mode only.** The app pins `.aqua` appearance and `.preferredColorScheme(.light)`; never design dark variants.
-- **Accent — violet `#6E56CF`:** actions, selection, focus, primary buttons (applied app-wide via `.tint`).
-- **Secondary — orange `#F76B15`:** a warm complement to violet for supporting highlights. Use sparingly; never on the same element as the accent.
-- **Canvas `#FBFAFF`:** white with a faint violet cast. Cards sit on it in pure white.
-- **Lines:** violet-tinted ink (`#2E1F6B`) at low opacity, used for shadows and the rare required divider.
+- **Dark only.** Near-black planes stacked by lightness: `window` (window, top bar) < `plane` (sidebar) < `canvas`/`sky` (canvas, faint 22pt dot grid in `dot`) < `surface` (cards, panels, dialogs, popovers) < `surfaceDeep` (controls, card headers, wells).
+- **Ink:** `ink`, `inkMuted`, `faint`.
+- **Accent — blue `#1F5BFF`:** primary actions, focus, selection, running (fill with white text). As text or a small mark on dark, `accentText`. `accentSoft` for selected rows; `deep` (pale blue) for strong emphasis.
+- **Amber `you`:** only for "waiting for you", with `onYou` text.
+- **Red `danger`:** only errors. No green or teal; the blue never drifts toward cyan.
 
 ## Surfaces
 
-- Main content is always a canvas. `canvas` mode: strong grid; `offCanvas`: faint grid (set in code).
-- First run (no projects): no sidebar, off-canvas grid, slowly wandering violet and orange background lights, three large start cards (Start from scratch, Clone a repository, Open a folder), each with one line on what it does.
-- Cards: 18pt radius, white, borderless, soft violet shadow, compact height (no empty filler); icon in a 64pt tinted badge, no stroke. Hover lifts with `.snappy`.
+- Editorial, contemporary magazine: sans type at normal sizes, hierarchy from weight and spacing; no serif headlines, columns or rules.
+- Soft continuous (squircle) corners from `Theme.Radius` (thumb 8, control 10, card 14, dialog 18), always `.continuous`, never pills.
+- Borderless: fill, contrast and spacing separate surfaces. No shadows on board elements; elsewhere at most `Theme.Shadow`.
+- Controls get a solid contrasting fill and a firm rounded shape; a toggle's fill is its state.
+- Lines between board elements are faint and thin, with small end dots; selection is a solid accent ring.
+- Post-its are written in the app's own hand font (BoardHand).
 
 ## Rules
 
-- Borderless by default; fill, spacing, and shadow separate surfaces.
-- No green or teal.
-- No gradients anywhere. Solid `Theme` colors only.
-- Ambient smoke/glow is allowed only when animated (slow drift and breathing, spring-based, `repeatForever`).
+- No gradients, no glass or material blurs.
+- Ambient smoke/glow is allowed only when animated (slow drift and breathing).
+- Text on any fill passes WCAG AA (`ThemeContrastTests` on both platforms).
 - The app name never appears inside the UI.
-- Copy explains options (one line per choice), never the product itself.
+- Copy explains options (one line per choice), never the product itself; it says "agent", not a provider name.
 
 ## Motion
 
