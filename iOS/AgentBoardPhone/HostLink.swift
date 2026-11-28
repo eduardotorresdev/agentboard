@@ -29,6 +29,12 @@ import UIKit
     private(set) var runners = RunnerReport()
     /// Each card's last session status as the core reported it, as the Mac's `AgentStore.statuses`.
     private(set) var statuses: [UUID: SessionStatus] = [:]
+    /// Unsent composer text by agent, kept while its page comes and goes.
+    var drafts: [UUID: ComposerDraft] = [:]
+    /// Why the agent's last prompt came back, shown until its draft changes.
+    var composerNotices: [UUID: String] = [:]
+    /// Messages waiting for the user to finish the line typed in the agent's terminal.
+    private(set) var heldMessages: [UUID: Int] = [:]
     /// The board above is the core's live one; false while it is the one saved last time
     /// (`BoardCache`), shown until the welcome replaces it. Actions wait for the link meanwhile.
     private(set) var live = false
@@ -398,6 +404,25 @@ import UIKit
                            start: card?.runner == nil))
     }
 
+    /// Sends the agent's draft as its prompt, as the Mac's composer serializes it; a prompt the
+    /// agent can't take comes back with `promptReturned`.
+    func prompt(_ id: UUID) {
+        guard let draft = drafts[id], !draft.isEmpty else { return }
+        send(BoardSay.prompt(id, draft.serialized.trimmingCharacters(in: .whitespacesAndNewlines)))
+        drafts[id] = nil
+        composerNotices[id] = nil
+    }
+
+    /// Every element on the agent's board but the agent itself, as the Mac's `mentionables`.
+    func mentionables(for id: UUID) -> [BoardMention] {
+        guard let worktree = cards.first(where: { $0.id == id })?.worktree else { return [] }
+        let cards = cards(in: worktree).map { BoardMention(name: $0.name, type: $0.runner == nil ? "agent" : "runner", id: $0.id) }
+        let notes = postIts.filter { $0.worktree == worktree }.map { BoardMention(name: $0.name, type: "postit", id: $0.id) }
+        let pictures = media.filter { $0.worktree == worktree }.map { BoardMention(name: $0.name, type: $0.isVideo ? "video" : "image", id: $0.id) }
+        let others = elements.filter { $0.worktree == worktree }.map { BoardMention(name: $0.name, type: $0.kind, id: $0.id) }
+        return (cards + notes + pictures + others).filter { $0.id != id }
+    }
+
     func type(_ bytes: [UInt8], to id: UUID) {
         guard !bytes.isEmpty else { return }
         sessions[id]?.send(bytes)
@@ -439,6 +464,7 @@ import UIKit
             sessions[id]?.onChange = nil
             sessions[id] = nil
             statuses[id] = nil
+            (drafts[id], composerNotices[id], heldMessages[id]) = (nil, nil, nil)
         case .connections(let lines): self.lines = lines
         case .attention(let list):
             attention = list
@@ -457,6 +483,11 @@ import UIKit
             tickets.removeValue(forKey: card)?.values.forEach { $0.resume(returning: answer) }
         case .created(let request, let path, let error):
             making.removeValue(forKey: request)?.resume(returning: (path, error))
+        case .held(let id, let count):
+            heldMessages[id] = count == 0 ? nil : count
+        case .promptReturned(let id, let text, let reason):
+            drafts[id, default: ComposerDraft()].restore(text)
+            composerNotices[id] = "Not sent: \(reason)."
         }
     }
 }

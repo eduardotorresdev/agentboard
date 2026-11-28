@@ -185,6 +185,10 @@ enum BoardUpdate: Decodable {
     case streamTicket(card: UUID, port: Int?, token: String?)
     /// The answer to a createProject or createWorktree: the new folder, or why not.
     case created(request: UUID, path: String?, error: String?)
+    /// How many messages wait for the user to finish the line typed in agent `id`'s terminal.
+    case held(id: UUID, count: Int)
+    /// A composer prompt agent `id` couldn't take: back to the composer with why.
+    case promptReturned(id: UUID, text: String, reason: String)
 }
 
 /// Board → core requests, written as Swift's synthesized Codable writes `BoardRequest`.
@@ -214,6 +218,9 @@ enum BoardSay {
     static func writePostIt(_ id: UUID, _ text: String) -> Data { json(["writePostIt": ["id": id.uuidString, "text": text]]) }
 
     static func prompt(_ id: UUID, _ text: String) -> Data { json(["prompt": ["id": id.uuidString, "text": text]]) }
+
+    /// Delivers the messages held while the user had text on the agent's terminal line.
+    static func deliverHeld(_ id: UUID) -> Data { json(["deliverHeld": ["_0": id.uuidString]]) }
 
     static func dismissAttention(_ id: UUID) -> Data { json(["dismissAttention": ["_0": id.uuidString]]) }
 

@@ -37,7 +37,8 @@ struct TerminalPage: View {
     let card: Card
     @Environment(\.dismiss) private var dismiss
     @State private var control = false
-    @State private var prompt = ""
+    /// Where the caret sits in the composer, for the `@` list.
+    @State private var selection: TextSelection?
     @State private var typing = false
 
     /// From the core's statuses, which `HostLink` observes: no session yet counts as stopped.
@@ -137,25 +138,76 @@ struct TerminalPage: View {
         .background(Theme.surface)
     }
 
-    private var empty: Bool { prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var draft: ComposerDraft { link.drafts[card.id] ?? ComposerDraft() }
+
+    private var cursor: String.Index {
+        if case .selection(let range)? = selection?.indices { return min(range.upperBound, draft.text.endIndex) }
+        return draft.text.endIndex
+    }
+
+    /// The elements the `@word` before the caret asks for; none outside one.
+    private var matches: [BoardMention] {
+        guard let query = draft.query(before: cursor) else { return [] }
+        return ComposerDraft.matches(query.word, in: link.mentionables(for: card.id))
+    }
+
+    private func pick(_ mention: BoardMention) {
+        var changed = draft
+        guard let caret = changed.pick(mention, before: cursor) else { return }
+        link.drafts[card.id] = changed
+        selection = TextSelection(insertionPoint: caret)
+    }
+
+    /// Typing changes the draft; Return while the `@` list shows picks its top row, as on the Mac.
+    private var text: Binding<String> {
+        Binding(get: { draft.text }, set: { typed in
+            let before = draft.text
+            link.composerNotices[card.id] = nil
+            if let top = matches.first, typed.count == before.count + 1,
+               case let changes = typed.difference(from: before), changes.count == 1,
+               case .insert(_, "\n", _)? = changes.first {
+                return pick(top)
+            }
+            var changed = draft
+            changed.text = typed
+            link.drafts[card.id] = changed
+        })
+    }
 
     private var composer: some View {
-        HStack(spacing: 8) {
-            TextField("Message the agent", text: $prompt, axis: .vertical)
-                .font(Theme.Font.body).foregroundStyle(Theme.ink)
-                .lineLimit(1...4)
-                .padding(.horizontal, 14).padding(.vertical, 10)
-            Button {
-                link.send(BoardSay.prompt(card.id, prompt))
-                prompt = ""
-            } label: { Image(systemName: "arrow.up") }
-                .buttonStyle(SolidButton())
-                .disabled(empty)
-                .opacity(empty ? 0.5 : 1)
-                .accessibilityLabel("Send")
+        let matches = matches
+        return VStack(alignment: .leading, spacing: 6) {
+            if !matches.isEmpty { MentionList(matches: matches, pick: pick).transition(.opacity) }
+            if let notice = link.composerNotices[card.id] {
+                Text(notice).font(Theme.Font.caption).foregroundStyle(Theme.ink).padding(.horizontal, 8)
+            }
+            if let held = link.heldMessages[card.id] {
+                Button(held == 1 ? "1 message waiting · Deliver now" : "\(held) messages waiting · Deliver now") {
+                    link.send(BoardSay.deliverHeld(card.id))
+                }
+                .buttonStyle(SolidButton(fill: Theme.accentSoft, text: Theme.ink))
+                .accessibilityHint("Messages wait while you have text typed in the terminal. Delivers them now; your typed text is submitted with the first one.")
+            }
+            HStack(spacing: 8) {
+                TextField("Write to the agent; @ mentions a card", text: text, selection: $selection, axis: .vertical)
+                    .font(Theme.Font.body).foregroundStyle(Theme.ink)
+                    .lineLimit(1...4)
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                Button {
+                    link.prompt(card.id)
+                    selection = nil
+                } label: { Image(systemName: "arrow.up") }
+                    .buttonStyle(SolidButton())
+                    .disabled(draft.isEmpty)
+                    .opacity(draft.isEmpty ? 0.5 : 1)
+                    .accessibilityLabel("Send")
+            }
+            .padding(6)
+            .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
         }
-        .padding(6)
-        .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+        .animation(.smooth, value: matches.isEmpty)
+        .animation(.smooth, value: link.heldMessages[card.id])
+        .animation(.smooth, value: link.composerNotices[card.id])
         .padding(.horizontal, 12).padding(.bottom, 8)
     }
 }
