@@ -63,6 +63,9 @@ struct Attention: Decodable, Identifiable, Equatable {
     let context: String?
     /// What the agent is asking with its question tool, while the core holds the call for an answer.
     var questions: [AgentQuestion]? = nil
+
+    /// Blocked on the user (a prompt, a permission, its questions), not only done with its turn.
+    var needsUser: Bool { reason != .turnEnded || questions?.isEmpty == false }
 }
 
 /// One question an agent asks (AskUserQuestion), as the core sends it.
@@ -111,19 +114,45 @@ struct Decision: Decodable, Identifiable, Equatable {
     let ask: Ask
     let state: State
     var cards: [Card] = []
+    /// The agent waits for the answer instead of carrying on with its own choice.
+    var blocking = false
+    /// Answered, and the answer still on its way to the agent (the core keeps it open until then).
+    var answered = false
 
-    init(id: UUID, agent: UUID, framing: String, ask: Ask, state: State, cards: [Card] = []) {
+    init(id: UUID, agent: UUID, framing: String, ask: Ask, state: State, cards: [Card] = [], blocking: Bool = false, answered: Bool = false) {
         (self.id, self.agent, self.framing, self.ask, self.state, self.cards) = (id, agent, framing, ask, state, cards)
+        (self.blocking, self.answered) = (blocking, answered)
     }
 
-    private enum CodingKeys: String, CodingKey { case id, agent, framing, ask, state, cards }
+    private enum CodingKeys: String, CodingKey { case id, agent, framing, ask, state, cards, blocking, answer }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.init(id: try c.decode(UUID.self, forKey: .id), agent: try c.decode(UUID.self, forKey: .agent),
                   framing: try c.decode(String.self, forKey: .framing), ask: try c.decode(Ask.self, forKey: .ask),
-                  state: try c.decode(State.self, forKey: .state), cards: try c.decodeIfPresent([Card].self, forKey: .cards) ?? [])
+                  state: try c.decode(State.self, forKey: .state), cards: try c.decodeIfPresent([Card].self, forKey: .cards) ?? [],
+                  blocking: try c.decodeIfPresent(Bool.self, forKey: .blocking) ?? false,
+                  answered: try c.contains(.answer) && !c.decodeNil(forKey: .answer))
     }
+}
+
+/// What the running runners serve and cost, and when each started (`RunnerReport`, `RunnerStats`).
+struct RunnerReport: Decodable, Equatable {
+    struct Stats: Decodable, Equatable {
+        struct Port: Decodable, Equatable {
+            let port: Int
+            /// Listens on every interface, so other devices reach it too.
+            let exposed: Bool
+        }
+        /// Percent of one core; nil until two samples exist.
+        var cpu: Double?
+        let memory: UInt64
+        let ports: [Port]
+    }
+    var stats: [UUID: Stats] = [:]
+    var starts: [UUID: Date] = [:]
+    /// The host's address on the local network, for ports other devices can reach.
+    var networkAddress: String?
 }
 
 struct BoardSnapshot: Decodable {
@@ -134,6 +163,7 @@ struct BoardSnapshot: Decodable {
     let attention: [Attention]?
     let decisions: [Decision]?
     let elements: [Element]?
+    let runners: RunnerReport?
 }
 
 enum BoardUpdate: Decodable {
@@ -150,6 +180,7 @@ enum BoardUpdate: Decodable {
     case imageUpdated(Media)
     case imageRemoved(UUID)
     case elements([Element])
+    case runners(RunnerReport)
     /// How to reach a card's stream; nil while no Mac board serves them.
     case streamTicket(card: UUID, port: Int?, token: String?)
     /// The answer to a createProject or createWorktree: the new folder, or why not.
@@ -205,6 +236,11 @@ enum BoardSay {
     static func restart(_ id: UUID) -> Data {
         json(["restart": ["id": id.uuidString]])
     }
+
+    static func startRunner(_ id: UUID) -> Data { json(["startRunner": ["_0": id.uuidString]]) }
+
+    /// Stops a runner and everything it started.
+    static func stopRunner(_ id: UUID) -> Data { json(["stopRunner": ["_0": id.uuidString]]) }
 
     /// A new repository named `name`, or a clone of `clone` (named after it when `name` is nil).
     static func createProject(_ request: UUID, name: String?, clone: String?) -> Data {

@@ -146,19 +146,16 @@ struct Fingerprint: View {
         loaded = true
     }
 
-    /// How many agents in a worktree wait for the user: in their terminal, or on a decision (as
-    /// the Mac's Needs you counts them).
+    /// How many entries of Needs you are in a worktree, as the Mac's Needs you counts them.
     func waiting(in worktree: Worktree) -> Int {
-        guard let link = link(id: worktree.host) else { return 0 }
-        let agents = Set(link.attention.map(\.id) + link.decisions.filter { $0.state != .closed }.map(\.agent))
-        return link.cards.filter { agents.contains($0.id) && $0.worktree == worktree.path }.count
+        link(id: worktree.host)?.needsYou.filter { $0.card.worktree == worktree.path }.count ?? 0
     }
 
-    /// Every agent waiting for the user now, on any host: in its terminal or on a decision.
+    /// Every agent in Needs you now, on any host: in its terminal or on a decision.
     var waitingAgents: [(link: HostLink, card: Card)] {
         links.values.flatMap { link in
-            let ids = Set(link.attention.map(\.id) + link.decisions.filter { $0.state != .closed }.map(\.agent))
-            return link.cards.filter { ids.contains($0.id) }.map { (link: link, card: $0) }
+            var seen = Set<UUID>()
+            return link.needsYou.filter { seen.insert($0.card.id).inserted }.map { (link: link, card: $0.card) }
         }
     }
 
@@ -541,12 +538,13 @@ struct WorktreesView: View {
                     Text(why).font(Theme.Font.body).foregroundStyle(Theme.danger)
                     Button("Try again") { link.connect(account: account) }.buttonStyle(SolidButton())
                 case .connected:
-                    let waiting = link.attention.compactMap { request in link.cards.first { $0.id == request.id } }
+                    let waiting = link.needsYou
                     if !waiting.isEmpty {
                         Text("NEEDS YOU").font(Theme.Font.eyebrow).tracking(Theme.Font.eyebrowTracking).foregroundStyle(Theme.you)
-                        ForEach(waiting) { card in
-                            NavigationLink(value: card) {
-                                ListRow(title: card.name, detail: (card.worktree as NSString).lastPathComponent, fill: Theme.accentSoft)
+                        ForEach(waiting) { item in
+                            let folder = (item.card.worktree as NSString).lastPathComponent
+                            NavigationLink(value: item.card) {
+                                ListRow(title: item.card.name, detail: item.decisions ? "Decision · \(folder)" : folder, fill: Theme.accentSoft)
                             }
                         }
                     }

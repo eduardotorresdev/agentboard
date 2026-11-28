@@ -576,16 +576,11 @@ struct CardView: View {
     }
 
     private var content: some View {
-        let waiting = link.attention.contains { $0.id == card.id }
-        return VStack(spacing: 0) {
-            // The trailing slot is where the card's status pill goes.
+        VStack(spacing: 0) {
             CardHeader(name: card.name) { AgentIcon(providerID: card.providerID) } trailing: {
-                if waiting {
-                    Text("Needs you").font(Theme.Font.eyebrow).foregroundStyle(Theme.onYou)
-                        .padding(.horizontal, 6).padding(.vertical, 3)
-                        .background(Theme.you, in: RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous))
-                }
+                CardStatusPill(status: link.status(of: card))
             }
+            if card.runner != nil { RunnerStrip(link: link, card: card).allowsHitTesting(false) }
             // As the Mac's card: the terminal inset 12 points on the card's surface.
             MetalTerminal(session: link.session(card.id), live: live, zoom: zoom)
                 .allowsHitTesting(false)

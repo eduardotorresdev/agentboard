@@ -39,10 +39,13 @@ struct TerminalPage: View {
     @State private var control = false
     @State private var prompt = ""
     @State private var typing = false
-    @State private var stopped = false
+
+    /// From the core's statuses, which `HostLink` observes: no session yet counts as stopped.
+    private var stopped: Bool { ![.running, .starting].contains(link.statuses[card.id]?.state ?? .stopped) }
 
     var body: some View {
         VStack(spacing: 0) {
+            if card.runner != nil { RunnerStrip(link: link, card: card) }
             MetalTerminal(session: link.session(card.id), showsCursor: true)
                 .padding(12)  // the Mac card's inset
                 .background(Theme.surface)  // the dark terminal theme's own background
@@ -59,24 +62,29 @@ struct TerminalPage: View {
         .background(Theme.canvas)
         .navigationTitle(card.name)
         .toolbar {
-            if stopped {
+            if card.runner != nil {
+                // As the Mac's runner title bar: start or stop, and restart.
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button { link.send(stopped ? BoardSay.startRunner(card.id) : BoardSay.stopRunner(card.id)) } label: {
+                        Image(systemName: stopped ? "play.fill" : "stop.fill")
+                    }
+                    .accessibilityLabel(stopped ? "Start" : "Stop")
+                    .accessibilityHint(stopped ? "Runs the command." : "Stops the command and everything it started.")
+                    Button { link.send(BoardSay.restart(card.id)) } label: { Image(systemName: "arrow.clockwise") }
+                        .accessibilityLabel("Restart")
+                        .accessibilityHint("Stops the command if it runs and starts it again.")
+                }
+            } else if stopped {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Start") { link.send(BoardSay.restart(card.id)) }
                         .accessibilityHint("Runs the agent's program again.")
                 }
             }
         }
-        // The session's state isn't observable; a glance each second is enough for one button.
+        .animation(.smooth, value: stopped)
         .onAppear { WaitingBanner.viewing = card.id }
         .onDisappear { if WaitingBanner.viewing == card.id { WaitingBanner.viewing = nil } }
-        .task {
-            link.open(card.id)
-            while !Task.isCancelled {
-                let now = ![.running, .starting].contains(link.session(card.id).state)
-                if now != stopped { withAnimation(.smooth) { stopped = now } }
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-            }
-        }
+        .task { link.open(card.id) }
         #if DEBUG
         // `-typeText <text>`: typed into the terminal once it showed (started first if stopped), then Enter.
         .task {

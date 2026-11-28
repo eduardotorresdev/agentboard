@@ -12,6 +12,8 @@ final class ThemeContrastTests: XCTestCase {
             ("window on deep", H.window, H.deep),
             ("deep on accentTint", H.deep, H.accentTint),
             ("ink on accentSoft", H.ink, H.accentSoft),
+            // The running pill and a runner's address chips.
+            ("accentText on accentSoft", H.accentText, H.accentSoft),
             ("onYou on you", H.onYou, H.you),
             ("window on danger", H.window, H.danger),
             // Avatar and project tile initials on their fills.

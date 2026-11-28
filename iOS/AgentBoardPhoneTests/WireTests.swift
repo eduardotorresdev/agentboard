@@ -282,4 +282,89 @@ final class WireTests: XCTestCase {
         XCTAssertEqual(choice.answers.map(\.value), ["A", "B", "useRecommended"])
         XCTAssertEqual(choice.answers.map(\.title), ["A. List", "B. Grid", "Use Recommended"])
     }
+
+    private static let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../core/fixtures/orchestration")
+
+    private func fixture(_ name: String) throws -> Data { try Data(contentsOf: Self.fixtures.appendingPathComponent(name + ".json")) }
+
+    func testRunnerRequestsAsSwiftEncodesThem() throws {
+        let id = try XCTUnwrap(UUID(uuidString: "00000002-ABCD-4EF0-8A1B-000000000002"))
+        for (name, sent) in [("startRunner", BoardSay.startRunner(id)), ("stopRunner", BoardSay.stopRunner(id))] {
+            let expected = try JSONSerialization.jsonObject(with: fixture("request_" + name)) as? [String: [String: String]]
+            XCTAssertEqual(try JSONSerialization.jsonObject(with: sent) as? [String: [String: String]], expected, name)
+        }
+    }
+
+    func testRunnerReportsDecodeFromTheCoresFixtures() throws {
+        let id = try XCTUnwrap(UUID(uuidString: "00000002-ABCD-4EF0-8A1B-000000000002"))
+        guard case .runners(let report) = try JSONDecoder().decode(BoardUpdate.self, from: fixture("event_runners")) else { return XCTFail() }
+        XCTAssertEqual(report.networkAddress, "192.168.1.20")
+        XCTAssertEqual(report.starts[id], Date(timeIntervalSinceReferenceDate: 784111222.5))
+        XCTAssertEqual(report.stats[id]?.cpu, 12.5)
+        XCTAssertEqual(report.stats[id]?.ports.map(\.port), [3000, 9229])
+        guard case .runners(let none) = try JSONDecoder().decode(BoardUpdate.self, from: fixture("event_runners_none")) else { return XCTFail() }
+        XCTAssertTrue(none.stats.isEmpty)
+        XCTAssertNil(none.networkAddress)
+        let state = try JSONDecoder().decode(BoardSnapshot.self, from: fixture("state"))
+        XCTAssertEqual(state.runners, report)
+        XCTAssertNotNil(try JSONDecoder().decode(BoardSnapshot.self, from: fixture("state_of_an_older_core")).runners)
+    }
+
+    /// The phone isn't the host: only ports open to other devices open, at the network address.
+    func testRunnerStripShowsWhatTheMacShows() throws {
+        let report = try JSONDecoder().decode(BoardSnapshot.self, from: fixture("state")).runners
+        let stats = try XCTUnwrap(report?.stats.values.first)
+        let chips = RunnerStrip.chips(stats.ports, network: report?.networkAddress)
+        XCTAssertEqual(chips.map(\.label), ["192.168.1.20:3000", "localhost:9229"])
+        XCTAssertEqual(chips.map(\.url?.absoluteString), ["http://192.168.1.20:3000", nil])
+        XCTAssertEqual(RunnerStrip.metrics(SessionStatus(state: .running, processID: nil, exitCode: nil), stats: stats).text, "12.5% CPU · 100 MB")
+        XCTAssertEqual(RunnerStrip.metrics(SessionStatus(state: .exited, processID: nil, exitCode: 2), stats: nil).text, "Exited with code 2")
+        XCTAssertTrue(RunnerStrip.metrics(SessionStatus(state: .exited, processID: nil, exitCode: 2), stats: nil).attention)
+        XCTAssertEqual(RunnerStrip.metrics(SessionStatus(state: .exited, processID: nil, exitCode: 0), stats: nil).text, "Finished")
+        XCTAssertEqual(RunnerStrip.metrics(nil, stats: nil).text, "Stopped")
+    }
+
+    func testDecisionsDecodeBlockingAndAnswered() throws {
+        guard case .decisions(let list) = try JSONDecoder().decode(BoardUpdate.self, from: fixture("event_decisions")) else { return XCTFail() }
+        XCTAssertEqual(list.map(\.blocking), [false, true, false])
+        XCTAssertEqual(list.map(\.answered), [false, true, true])
+    }
+
+    func testCardStatusesFollowTheMacs() {
+        XCTAssertEqual(CardStatus.agent(SessionStatus(state: .running, processID: nil, exitCode: nil), waiting: true), .waiting)
+        XCTAssertEqual(CardStatus.agent(SessionStatus(state: .exited, processID: nil, exitCode: 1), waiting: true), .crashed)
+        XCTAssertEqual(CardStatus.agent(SessionStatus(state: .exited, processID: nil, exitCode: 130), waiting: false), .stopped)
+        XCTAssertEqual(CardStatus.runner(nil, running: true), .running)
+        XCTAssertEqual(CardStatus.runner(SessionStatus(state: .stopped, processID: nil, exitCode: nil), running: true), .stopped)
+        XCTAssertNil(CardStatus.stopped.pill)
+    }
+
+    /// As the Mac's `NeedsYouItem.queue`: blocking decisions, then the terminal waits, then
+    /// provisional decisions; an agent that only ended its turn shows as its decisions alone.
+    @MainActor func testNeedsYouQueuesAsTheMacDoes() throws {
+        let link = HostLink(host: Host(id: UUID().uuidString, name: "h", platform: nil, public_key: "", online: true, addresses: nil))
+        let ids = (0..<4).map { _ in UUID() }
+        func card(_ id: UUID) -> [String: Any] {
+            ["id": id.uuidString, "worktree": "/w", "providerID": "claude", "name": "A", "frame": [[0, 0], [1, 1]]]
+        }
+        func decision(_ agent: UUID, blocking: Bool) -> [String: Any] {
+            ["id": UUID().uuidString, "agent": agent.uuidString, "framing": "f", "state": "open", "blocking": blocking,
+             "ask": ["validation": ["question": "Ship?"]]]
+        }
+        func say(_ object: [String: Any]) throws { link.serviced(try JSONSerialization.data(withJSONObject: object)) }
+        for id in ids { try say(["cardAdded": ["_0": card(id)]]) }
+        try say(["decisions": ["_0": [decision(ids[0], blocking: false), decision(ids[1], blocking: true)]]])
+        try say(["attention": ["_0": [["id": ids[0].uuidString, "reason": ["turnEnded": [String: Any]()], "since": 0],
+                                      ["id": ids[2].uuidString, "reason": ["waiting": [String: Any]()], "since": 0]]]])
+        XCTAssertEqual(link.needsYou.map(\.card.id), [ids[1], ids[2], ids[0]])
+        XCTAssertEqual(link.needsYou.map(\.decisions), [true, false, true])
+        XCTAssertEqual(link.status(of: try XCTUnwrap(link.cards.first { $0.id == ids[1] })), .stopped)  // no session yet
+    }
+
+    /// A worktree with only an element on its board isn't empty.
+    @MainActor func testElementsMakeAWorktree() throws {
+        let link = HostLink(host: Host(id: UUID().uuidString, name: "h", platform: nil, public_key: "", online: true, addresses: nil))
+        link.serviced(try fixture("event_elements"))
+        XCTAssertFalse(link.worktrees.isEmpty)
+    }
 }

@@ -95,6 +95,8 @@ pub struct Store {
     /// elements they have. A phone never does, and would leave a tool call unanswered.
     pub(crate) tool_boards: Vec<CoreBoard>,
     tool_calls: HashMap<Uuid, (CoreBoard, Reply)>,
+    /// The board serving card streams, and how to reach them.
+    streams: Option<(CoreBoard, i64, String)>,
     /// What the bus did since it was last asked (see `Turn::flush_bus`).
     bus_events: Arc<Mutex<Vec<BusEvent>>>,
 
@@ -277,6 +279,7 @@ impl Orchestrator {
             boards: Vec::new(),
             tool_boards: Vec::new(),
             tool_calls: HashMap::new(),
+            streams: None,
             bus_events,
             runner_stats: HashMap::new(),
             runner_samples: HashMap::new(),
@@ -1013,6 +1016,9 @@ impl CoreService for Orchestrator {
     fn board_disconnected(&mut self, server: &mut CoreServer<Self>, board: &CoreBoard) {
         self.store.boards.retain(|other| other != board);
         self.store.tool_boards.retain(|other| other != board);
+        if self.store.streams.as_ref().is_some_and(|(serving, _, _)| serving == board) {
+            self.store.streams = None;
+        }
         self.turn(server).questions_lost_their_board();
         let calls: Vec<Uuid> = self.store.tool_calls.iter().filter(|(_, pending)| &pending.0 == board).map(|(call, _)| *call).collect();
         for call in calls {
@@ -1257,6 +1263,12 @@ impl Turn<'_> {
             }
             BoardRequest::CreateWorktree { request, project, branch } => {
                 self.create(request, board, move |projects| crate::projects::create_worktree(projects, Path::new(&project), &branch));
+            }
+            BoardRequest::ServesStreams { port, token } => self.streams = Some((board.clone(), port, token)),
+            BoardRequest::StreamTicket { card } => {
+                // Only boards reach the core: a remote one through a channel its host trusted.
+                let (port, token) = self.streams.as_ref().map(|(_, port, token)| (*port, token.clone())).unzip();
+                board.send(&BoardEvent::StreamTicket { card, port, token }.encoded());
             }
         }
     }

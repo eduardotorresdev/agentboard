@@ -25,6 +25,10 @@ import UIKit
     private(set) var attention: [Attention] = []
     private(set) var decisions: [Decision] = []
     private(set) var elements: [Element] = []
+    /// What the running runners serve and cost; its stats change every second, so only runner cards read it.
+    private(set) var runners = RunnerReport()
+    /// Each card's last session status as the core reported it, as the Mac's `AgentStore.statuses`.
+    private(set) var statuses: [UUID: SessionStatus] = [:]
     @ObservationIgnored private var tickets: [UUID: [UUID: CheckedContinuation<(port: Int, token: String)?, Never>]] = [:]
     @ObservationIgnored private var making: [UUID: CheckedContinuation<(path: String?, error: String?), Never>] = [:]
     /// Pictures and videos brought from the host, by file name; nil while on their way or refused.
@@ -89,6 +93,9 @@ import UIKit
                 self.dropped("Reconnecting…")
             }
             if let state = client.serviceState { welcomed(state) }
+            statuses = client.known
+            client.onStatus = { [weak self] id, status in DispatchQueue.main.async { MainActor.assumeIsolated { self?.statuses[id] = status } } }
+            client.subscribeToStatuses()
             client.onService { [weak self] data in DispatchQueue.main.async { self?.serviced(data) } }
             phase = .connected
             // After a reconnect: the sessions shown before attach again, and get a fresh snapshot.
@@ -155,7 +162,10 @@ import UIKit
 
     // MARK: Board
 
-    var worktrees: [String] { Array(Set(cards.map(\.worktree) + postIts.map(\.worktree) + media.map(\.worktree))).sorted() }
+    /// Every worktree with something on its board: cards, post-its, pictures or other elements.
+    var worktrees: [String] {
+        Array(Set(cards.map(\.worktree) + postIts.map(\.worktree) + media.map(\.worktree) + elements.map(\.worktree))).sorted()
+    }
 
     func cards(in worktree: String) -> [Card] { cards.filter { $0.worktree == worktree } }
 
@@ -183,7 +193,7 @@ import UIKit
     /// Right of everything already in the worktree.
     private func freeSpot(in worktree: String) -> CGPoint {
         let frames = cards(in: worktree).map(\.frame) + postIts.filter { $0.worktree == worktree }.map(\.frame)
-            + media.filter { $0.worktree == worktree }.map(\.frame)
+            + media.filter { $0.worktree == worktree }.map(\.frame) + elements.filter { $0.worktree == worktree }.map(\.frame)
         let right = frames.map(\.maxX).max().map { $0 + 40 } ?? 0
         return CGPoint(x: right, y: frames.map(\.minY).min() ?? 0)
     }
@@ -293,6 +303,44 @@ import UIKit
         }
     }
 
+    // MARK: Status
+
+    /// The card's state, from the same feeds as the Mac's `AgentStore.cardStatus`.
+    func status(of card: Card) -> CardStatus {
+        card.runner != nil
+            ? CardStatus.runner(statuses[card.id], running: runners.starts[card.id] != nil)
+            : CardStatus.agent(statuses[card.id], waiting: attention.contains { $0.id == card.id && $0.needsUser }
+                // A provisional decision leaves the agent working; only a blocking one waits.
+                || decisions.contains { $0.agent == card.id && $0.blocking && $0.state == .open })
+    }
+
+    /// One entry of Needs you: an agent waiting in its terminal, or an agent's decisions.
+    struct Waiting: Identifiable {
+        let card: Card
+        let decisions: Bool
+        var id: String { "\(card.id)\(decisions)" }
+    }
+
+    /// What waits on the user, as the Mac's `NeedsYouItem.queue`: agents with a blocking decision
+    /// first, then agents waiting in their terminal, then agents with provisional decisions. An
+    /// agent that only ended its turn while its decisions wait shows as its decisions alone.
+    var needsYou: [Waiting] {
+        var blocking: [Waiting] = [], provisional: [Waiting] = [], asking = Set<UUID>()
+        for decision in decisions where !asking.contains(decision.agent) {
+            guard let card = cards.first(where: { $0.id == decision.agent }),
+                  decisions.contains(where: { $0.agent == decision.agent && $0.state == .open && !$0.answered }) else { continue }
+            asking.insert(card.id)
+            let blocks = decisions.contains { $0.agent == card.id && $0.blocking && $0.state == .open && !$0.answered }
+            if blocks { blocking.append(Waiting(card: card, decisions: true)) } else { provisional.append(Waiting(card: card, decisions: true)) }
+        }
+        let waiting = attention.compactMap { request -> Waiting? in
+            guard let card = cards.first(where: { $0.id == request.id }) else { return nil }
+            if asking.contains(request.id), case .turnEnded = request.reason, (request.questions ?? []).isEmpty { return nil }
+            return Waiting(card: card, decisions: false)
+        }
+        return blocking + waiting + provisional
+    }
+
     // MARK: Terminals
 
     /// The card's session, mirroring the core's; attached on first use.
@@ -312,7 +360,8 @@ import UIKit
     }
 
     /// The card opened full screen: an agent the core has no session for starts, as on the
-    /// Mac's board; runners stay as they are (starting one is the developer's call). The size
+    /// Mac's board (`AgentStore.begin`); runners stay as they are (starting one is the
+    /// developer's call; one the phone just added starts from `addRunner`). The size
     /// only matters for a session the core doesn't have yet.
     func open(_ id: UUID) {
         let card = cards.first { $0.id == id }
@@ -338,9 +387,11 @@ import UIKit
         attention = state.attention ?? []
         decisions = (state.decisions ?? []).filter { $0.state == .open }
         elements = state.elements ?? []
+        runners = state.runners ?? RunnerReport()
     }
 
-    private func serviced(_ data: Data) {
+    /// One service frame from the core (internal for the tests).
+    func serviced(_ data: Data) {
         guard let update = try? JSONDecoder().decode(BoardUpdate.self, from: data) else { return }
         let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         func keepRaw(_ id: UUID) { rawCards[id] = (object?.values.first as? [String: Any])?["_0"] as? [String: Any] }
@@ -356,6 +407,7 @@ import UIKit
             rawCards[id] = nil
             sessions[id]?.onChange = nil
             sessions[id] = nil
+            statuses[id] = nil
         case .connections(let lines): self.lines = lines
         case .attention(let list):
             attention = list
@@ -368,6 +420,7 @@ import UIKit
         case .imageAdded(let item), .imageUpdated(let item): upsert(item, in: &media)
         case .imageRemoved(let id): media.removeAll { $0.id == id }
         case .elements(let list): elements = list
+        case .runners(let report): runners = report
         case .streamTicket(let card, let port, let token):
             let answer = port.flatMap { port in token.map { (port: port, token: $0) } }
             tickets.removeValue(forKey: card)?.values.forEach { $0.resume(returning: answer) }

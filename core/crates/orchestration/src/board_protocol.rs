@@ -104,6 +104,11 @@ pub enum BoardRequest {
     },
     /// The same for a worktree on `branch` of the project at `project` (its folder).
     CreateWorktree { request: Uuid, project: String, branch: String },
+    /// This board serves card streams on the host's loopback (docs/streams.md); the core keeps
+    /// it in memory, while the board stays, to answer `streamTicket`.
+    ServesStreams { port: i64, token: String },
+    /// Asks how to reach a card's stream: answered to this board alone with `streamTicket`.
+    StreamTicket { card: Uuid },
 }
 
 /// Core → board.
@@ -146,6 +151,15 @@ pub enum BoardEvent {
     /// Every decision, oldest first, after any change. One that closed comes once more, as
     /// closed (with the agent's echo), then no more.
     Decisions(Unlabelled<Vec<Decision>>),
+    /// The answer to a `streamTicket` request: the loopback port to open with the channel's
+    /// `tcp:<port>` and the token to say first; none when no board serves streams.
+    StreamTicket {
+        card: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+    },
     /// The answer to `createProject` or `createWorktree`, to the board that asked: the folder
     /// made, or why not.
     Created {

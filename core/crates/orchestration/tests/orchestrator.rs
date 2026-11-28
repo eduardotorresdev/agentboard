@@ -951,6 +951,34 @@ fn browser_calls_go_to_the_board() {
     assert_eq!(core.call("nope", json!({}), a.id), ("Unknown tool “nope”.".to_string(), true));
 }
 
+/// A phone asks how to reach a card's stream: the answer goes to the asker alone, and says
+/// none while no board serves streams or once the one that did leaves (as the Swift core).
+#[test]
+fn boards_ask_the_core_for_a_stream_ticket() {
+    let core = Core::new();
+    let (mut mac, mut phone) = (Board::open(&core), Board::open(&core));
+    let card = Uuid::new();
+    let tickets = |events: &[BoardEvent]| -> Vec<(Option<i64>, Option<String>)> {
+        events.iter().filter_map(|event| if let BoardEvent::StreamTicket { card: asked, port, token } = event { (*asked == card).then(|| (*port, token.clone())) } else { None }).collect()
+    };
+    phone.send(BoardRequest::StreamTicket { card });
+    phone.wait("no ticket", |events| tickets(events).len() == 1);
+    assert_eq!(tickets(&phone.events)[0], (None, None));
+
+    mac.send(BoardRequest::ServesStreams { port: 52731, token: "secret".into() });
+    phone.send(BoardRequest::StreamTicket { card });
+    phone.wait("the ticket", |events| tickets(events).len() == 2);
+    assert_eq!(tickets(&phone.events)[1], (Some(52731), Some("secret".into())));
+    mac.read(Duration::from_millis(200));
+    assert!(tickets(&mac.events).is_empty());
+
+    mac.disconnect();
+    std::thread::sleep(Duration::from_millis(300));
+    phone.send(BoardRequest::StreamTicket { card });
+    phone.wait("no ticket again", |events| tickets(events).len() == 3);
+    assert_eq!(tickets(&phone.events)[2], (None, None));
+}
+
 /// What agents read about the tools: the server's instructions and every tool's name.
 #[test]
 fn the_tools_are_listed_with_their_instructions() {
