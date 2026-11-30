@@ -755,7 +755,6 @@
 "Add Post-it" = "Adicionar post-it";
 "Next Organization" = "Próxima organização";
 "Processor the board uses, without its agents; 100% is one core." = "Processador que o board usa, sem os agentes; 100% é um núcleo.";
-"Memory the board uses, without its agents." = "Memória que o board usa, sem os agentes.";
 
 /* Event sources */
 "Add event source" = "Adicionar fonte de eventos";
@@ -811,3 +810,9 @@
 "Group color" = "Cor do grupo";
 "Ungroup" = "Desagrupar";
 "Dissolves the group; the pictures stay where they are." = "Desfaz o grupo; as imagens ficam onde estão.";
+"Memory the board uses, without its agents. Click to see each project and worktree." = "Memória que o board usa, sem os agentes. Clique para ver cada projeto e worktree.";
+"This board" = "Este board";
+"The app and its core, without the agents." = "O app e seu núcleo, sem os agentes.";
+"Stops every agent, runner and terminal of this project." = "Para todos os agentes, runners e terminais deste projeto.";
+"Stops this worktree's agents, runners and terminals to free their memory." = "Para os agentes, runners e terminais deste worktree para liberar a memória.";
+"No agents, runners or terminals running on this Mac." = "Nenhum agente, runner ou terminal rodando neste Mac.";

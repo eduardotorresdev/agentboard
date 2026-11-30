@@ -8,6 +8,7 @@ import SwiftUI
 /// and what is left of the agents' plan.
 struct SidebarFooter: View {
     let hosts: HostStores
+    let projects: ProjectStore
     let board: BoardController
     let organization: UUID
 
@@ -17,7 +18,7 @@ struct SidebarFooter: View {
                 CaffeinateButton()
                 ZenButton(board: board).frame(width: 86)
             }
-            AppGauges()
+            AppGauges(agents: hosts.local, projects: projects)
             HostsControl(hosts: hosts)
             AgentUsageBlock(organization: organization)
         }
@@ -90,7 +91,10 @@ private struct ZenButton: View {
 /// What the board itself uses on this Mac, the app and its core together (not the agents they
 /// run): processor and memory, each over the last minute of samples.
 private struct AppGauges: View {
+    let agents: AgentStore
+    let projects: ProjectStore
     @State private var samples: [RunnerStats] = []
+    @State private var showsMemory = false
     /// About a minute, at one sample every two seconds.
     static let history = 30
 
@@ -101,10 +105,16 @@ private struct AppGauges: View {
                      points: samples.map { $0.cpu ?? 0 })
                 .help(L("Processor the board uses, without its agents; 100% is one core."))
                 .accessibilityLabel(L("CPU"))
-            AppGauge(symbol: "memorychip", value: last.map { ByteCountFormatter.string(fromByteCount: Int64($0.memory), countStyle: .memory) },
-                     points: samples.map { Double($0.memory) })
-                .help(L("Memory the board uses, without its agents."))
-                .accessibilityLabel(L("Memory"))
+            Button { showsMemory.toggle() } label: {
+                AppGauge(symbol: "memorychip", value: last.map { ByteCountFormatter.string(fromByteCount: Int64($0.memory), countStyle: .memory) },
+                         points: samples.map { Double($0.memory) })
+            }
+            .buttonStyle(.plain)
+            .help(L("Memory the board uses, without its agents. Click to see each project and worktree."))
+            .accessibilityLabel(L("Memory"))
+            .popover(isPresented: $showsMemory, arrowEdge: .trailing) {
+                MemoryBreakdown(agents: agents, projects: projects, board: last?.memory ?? 0)
+            }
         }
         .task {
             var previous: ProcessInspector.Sample?
@@ -122,6 +132,156 @@ private struct AppGauges: View {
                 try? await Task.sleep(for: .seconds(2))
             }
         }
+    }
+}
+
+/// Memory like a disk's storage chart: one bar split between the board and each project, then
+/// each project's worktrees, measured over their running cards (agents, runners, terminals) and
+/// everything those started. Stopping a worktree or project frees its share. This Mac only.
+private struct MemoryBreakdown: View {
+    let agents: AgentStore
+    let projects: ProjectStore
+    let board: UInt64
+    /// Each running card's memory, by card.
+    @State private var usage: [UUID: UInt64] = [:]
+
+    struct Leaf: Identifiable {
+        let id: String
+        let name: String
+        var bytes: UInt64 = 0
+        var cards: [UUID] = []
+    }
+
+    struct Group: Identifiable {
+        let id: String
+        var bytes: UInt64 = 0
+        var worktrees: [Leaf] = []
+        var cards: [UUID] { worktrees.flatMap(\.cards) }
+    }
+
+    /// Projects, largest first, each with its worktrees, largest first.
+    private var groups: [Group] {
+        var leaves: [String: Leaf] = [:]
+        for record in agents.agents {
+            guard let bytes = usage[record.id] else { continue }
+            leaves[record.worktree, default: Leaf(id: record.worktree, name: projects.displayName(ofPath: record.worktree))].bytes += bytes
+            leaves[record.worktree]?.cards.append(record.id)
+        }
+        var groups: [String: Group] = [:]
+        for leaf in leaves.values {
+            let place = projects.place(ofPath: leaf.id)
+            let name = place.project ?? place.worktree
+            groups[name, default: Group(id: name)].bytes += leaf.bytes
+            groups[name]?.worktrees.append(leaf)
+        }
+        return groups.values
+            .map { group in var group = group; group.worktrees.sort { $0.bytes > $1.bytes }; return group }
+            .sorted { $0.bytes > $1.bytes }
+    }
+
+    /// Projects take the palette in turn; the board itself stays faint.
+    private static let palette = [Theme.accent, Theme.you, Theme.deep, Theme.accentText, Theme.inkMuted]
+
+    var body: some View {
+        let groups = groups
+        let total = groups.reduce(board) { $0 + $1.bytes }
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text(L("Memory")).font(Theme.Font.title).foregroundStyle(Theme.ink)
+                Spacer()
+                Text(Self.size(total)).font(Theme.Font.label.monospacedDigit()).foregroundStyle(Theme.inkMuted)
+                    .contentTransition(.numericText())
+            }
+            bar(groups, total: total)
+            VStack(alignment: .leading, spacing: 10) {
+                row(L("This board"), bytes: board, color: Theme.faint, help: L("The app and its core, without the agents."))
+                ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
+                    VStack(alignment: .leading, spacing: 6) {
+                        row(group.id, bytes: group.bytes, color: Self.palette[index % Self.palette.count],
+                            help: L("Stops every agent, runner and terminal of this project."), cards: group.cards)
+                        ForEach(group.worktrees) { leaf in
+                            row(leaf.name, bytes: leaf.bytes, color: nil,
+                                help: L("Stops this worktree's agents, runners and terminals to free their memory."), cards: leaf.cards)
+                                .padding(.leading, 18)
+                        }
+                    }
+                }
+            }
+            if groups.isEmpty {
+                Text(L("No agents, runners or terminals running on this Mac."))
+                    .font(Theme.Font.caption).foregroundStyle(Theme.inkMuted)
+            }
+        }
+        .padding(16)
+        .frame(width: 340)
+        .background(Theme.surface)
+        .task {
+            while !Task.isCancelled {
+                let roots = agents.statuses.compactMapValues(\.processID)
+                let samples = await Task.detached(priority: .utility) { ProcessInspector.sample(roots, previous: [:]) }.value
+                withAnimation(.smooth(duration: 0.4)) { usage = samples.mapValues(\.stats.memory) }
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+    }
+
+    private func bar(_ groups: [Group], total: UInt64) -> some View {
+        let parts = [(id: "", bytes: board, color: Theme.faint)]
+            + groups.enumerated().map { (id: $1.id, bytes: $1.bytes, color: Self.palette[$0 % Self.palette.count]) }
+        return GeometryReader { proxy in
+            let width = proxy.size.width - CGFloat(parts.count - 1) * 2
+            HStack(spacing: 2) {
+                ForEach(parts, id: \.id) { part in
+                    Rectangle().fill(part.color)
+                        .frame(width: total == 0 ? 0 : max(2, width * CGFloat(part.bytes) / CGFloat(total)))
+                }
+            }
+        }
+        .frame(height: 12)
+        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous))
+        .accessibilityHidden(true)
+    }
+
+    private func row(_ name: String, bytes: UInt64, color: Color?, help: String, cards: [UUID] = []) -> some View {
+        HStack(spacing: 8) {
+            if let color {
+                RoundedRectangle(cornerRadius: 3, style: .continuous).fill(color).frame(width: 10, height: 10)
+            }
+            Text(name).font(color == nil ? Theme.Font.caption : Theme.Font.label)
+                .foregroundStyle(color == nil ? Theme.inkMuted : Theme.ink).lineLimit(1).truncationMode(.middle)
+            Spacer(minLength: 8)
+            Text(Self.size(bytes)).font(Theme.Font.caption.weight(.semibold).monospacedDigit()).foregroundStyle(Theme.ink)
+                .contentTransition(.numericText())
+            if !cards.isEmpty {
+                Button { stop(cards) } label: {
+                    Image(systemName: "stop.fill").font(Theme.Font.caption).foregroundStyle(Theme.ink)
+                        .frame(width: 24, height: 20)
+                        .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help(help)
+                .accessibilityLabel(L("Stop"))
+            }
+        }
+        .help(cards.isEmpty ? help : "")
+        .accessibilityElement(children: .combine)
+    }
+
+    /// Runners stop through the core, so they show as stopped; agents and terminals end their session.
+    private func stop(_ cards: [UUID]) {
+        for id in cards {
+            if agents.agents.first(where: { $0.id == id })?.runner != nil {
+                agents.stopRunner(id)
+            } else if let session = agents.sessions[id] {
+                session.stop()
+            } else if let pid = agents.statuses[id]?.processID {
+                kill(-pid, SIGTERM)
+            }
+        }
+    }
+
+    private static func size(_ bytes: UInt64) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .memory)
     }
 }
 
