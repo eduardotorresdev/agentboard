@@ -103,17 +103,17 @@ private struct AppGauges: View {
         HStack(spacing: 8) {
             AppGauge(symbol: "cpu", value: last?.cpu.map { ($0 / 100).formatted(.percent.precision(.fractionLength(0))) },
                      points: samples.map { $0.cpu ?? 0 })
-                .help(L("Processor the board uses, without its agents; 100% is one core."))
+                .help(L("Processor the board and everything it started use; 100% is one core."))
                 .accessibilityLabel(L("CPU"))
             Button { showsMemory.toggle() } label: {
                 AppGauge(symbol: "memorychip", value: last.map { ByteCountFormatter.string(fromByteCount: Int64($0.memory), countStyle: .memory) },
                          points: samples.map { Double($0.memory) })
             }
             .buttonStyle(.plain)
-            .help(L("Memory the board uses, without its agents. Click to see each project and worktree."))
+            .help(L("Memory the board and everything it started use. Click to see each project and worktree."))
             .accessibilityLabel(L("Memory"))
             .popover(isPresented: $showsMemory, arrowEdge: .trailing) {
-                MemoryBreakdown(agents: agents, projects: projects, board: last?.memory ?? 0)
+                MemoryBreakdown(agents: agents, projects: projects, total: last?.memory ?? 0)
             }
         }
         .task {
@@ -121,7 +121,7 @@ private struct AppGauges: View {
             let core = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("AgentBoardCore")
             while !Task.isCancelled {
                 let sample = await Task.detached { [previous] in
-                    let pids = [getpid()] + (core.map(ProcessInspector.processes(running:)) ?? [])
+                    let pids = ProcessInspector.trees(of: [getpid()] + (core.map(ProcessInspector.processes(running:)) ?? []))
                     return ProcessInspector.sample(processes: pids, previous: previous)
                 }.value
                 previous = sample
@@ -141,7 +141,8 @@ private struct AppGauges: View {
 private struct MemoryBreakdown: View {
     let agents: AgentStore
     let projects: ProjectStore
-    let board: UInt64
+    /// The app, its core and every process below them.
+    let total: UInt64
     /// Each running card's memory, by card.
     @State private var usage: [UUID: UInt64] = [:]
 
@@ -184,7 +185,11 @@ private struct MemoryBreakdown: View {
 
     var body: some View {
         let groups = groups
-        let total = groups.reduce(board) { $0 + $1.bytes }
+        let cards = groups.reduce(0) { $0 + $1.bytes }
+        // The rest: the app drawing every worktree (remote ones cost only this), and the core.
+        // The two samples are taken apart, so the cards may briefly exceed the total.
+        let total = max(total, cards)
+        let board = total - cards
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text(L("Memory")).font(Theme.Font.title).foregroundStyle(Theme.ink)
@@ -192,14 +197,15 @@ private struct MemoryBreakdown: View {
                 Text(Self.size(total)).font(Theme.Font.label.monospacedDigit()).foregroundStyle(Theme.inkMuted)
                     .contentTransition(.numericText())
             }
-            bar(groups, total: total)
+            bar(groups, board: board, total: total)
             VStack(alignment: .leading, spacing: 10) {
-                row(L("This board"), bytes: board, color: Theme.faint, help: L("The app and its core, without the agents."))
+                row(L("This board"), bytes: board, color: Theme.faint, help: L("The app and its core, drawing every worktree, remote ones included."))
                 ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
                     VStack(alignment: .leading, spacing: 6) {
                         row(group.id, bytes: group.bytes, color: Self.palette[index % Self.palette.count],
                             help: L("Stops every agent, runner and terminal of this project."), cards: group.cards)
-                        ForEach(group.worktrees) { leaf in
+                        // A lone worktree is the project itself.
+                        ForEach(group.worktrees.count > 1 ? group.worktrees : []) { leaf in
                             row(leaf.name, bytes: leaf.bytes, color: nil,
                                 help: L("Stops this worktree's agents, runners and terminals to free their memory."), cards: leaf.cards)
                                 .padding(.leading, 18)
@@ -225,7 +231,7 @@ private struct MemoryBreakdown: View {
         }
     }
 
-    private func bar(_ groups: [Group], total: UInt64) -> some View {
+    private func bar(_ groups: [Group], board: UInt64, total: UInt64) -> some View {
         let parts = [(id: "", bytes: board, color: Theme.faint)]
             + groups.enumerated().map { (id: $1.id, bytes: $1.bytes, color: Self.palette[$0 % Self.palette.count]) }
         return GeometryReader { proxy in

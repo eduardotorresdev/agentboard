@@ -38,8 +38,10 @@ public enum ProcessInspector {
         let children = childrenByParent()
         let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         var result: [UUID: Sample] = [:]
+        // A card started under another card counts only toward its own root, never twice.
+        let rootSet = Set(roots.values)
         for (id, root) in roots {
-            let tree = descendants(of: root, children: children)
+            let tree = descendants(of: root, children: children, stoppingAt: rootSet)
             var cpuTime: UInt64 = 0
             var memory: UInt64 = 0
             var ports = Set<ListeningPort>()
@@ -95,15 +97,22 @@ public enum ProcessInspector {
         #endif
     }
 
-    /// `root` and every process below it.
-    static func descendants(of root: pid_t, children: [pid_t: [pid_t]]) -> [pid_t] {
+    /// `root` and every process below it, leaving out the subtrees of `stoppingAt`'s other roots.
+    static func descendants(of root: pid_t, children: [pid_t: [pid_t]], stoppingAt others: Set<pid_t> = []) -> [pid_t] {
         var result = [root]
         var index = 0
         while index < result.count {
-            result += children[result[index]] ?? []
+            result += (children[result[index]] ?? []).filter { !others.contains($0) }
             index += 1
         }
         return result
+    }
+
+    /// `roots` and every process below them, each once.
+    public static func trees(of roots: [pid_t]) -> [pid_t] {
+        let children = childrenByParent()
+        var seen = Set<pid_t>()
+        return roots.flatMap { descendants(of: $0, children: children) }.filter { seen.insert($0).inserted }
     }
 
     /// The user's processes by parent, from one sysctl call.
