@@ -292,6 +292,8 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
     private var ropeLink: CADisplayLink?
     private var ropeClock: CFTimeInterval?
     private var linkScale: CGFloat = 2
+    /// Lines drawn at rest, with the hover and scale they were drawn with: skipped until their rope moves.
+    private var stillLinks: [UUID: (hovered: Bool, scale: CGFloat)] = [:]
     /// Cards whose terminal must be redrawn on the next display refresh.
     private var dirty: Set<UUID> = []
     /// Sessions told they are on screen.
@@ -1001,6 +1003,7 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
         for (id, rope) in ropes where !ids.contains(id) { parkedRopes[id] = rope }
         ropes = ropes.filter { ids.contains($0.key) }
         routes = routes.filter { ids.contains($0.key) }
+        stillLinks = stillLinks.filter { ids.contains($0.key) && links[$0.key] != nil }
         if let hoveredLink, !ids.contains(hoveredLink) { self.hoveredLink = nil }
         for connection in connections {
             guard let (a, b) = anchors(of: connection, in: frames) else { continue }
@@ -1063,9 +1066,13 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         for (id, rope) in ropes {
+            let hovered = id == hoveredLink
+            // A settled rope's route doesn't change: don't rebuild it every frame.
+            if rope.isSettled, routes[id] != nil, let still = stillLinks[id], still.hovered == hovered, still.scale == linkScale { continue }
             let route = rope.route
             routes[id] = route
-            links[id]?.update(route: route, hovered: id == hoveredLink, scale: linkScale)
+            links[id]?.update(route: route, hovered: hovered, scale: linkScale)
+            stillLinks[id] = rope.isSettled ? (hovered, linkScale) : nil
         }
         linkPreview.contentsScale = linkScale
         if let previewRope, let linkDrag {

@@ -130,6 +130,34 @@ struct Fingerprint: View {
 
     func link(id: String) -> HostLink? { links[id.lowercased()] }
 
+    /// The background time iOS lends so the channels outlive a short trip to another app.
+    @ObservationIgnored private var lent: UIBackgroundTaskIdentifier = .invalid
+
+    /// Off to another app: the channels stay open while iOS lets the app run (about 30 s),
+    /// and close quietly when it stops.
+    func background() {
+        links.values.forEach { $0.background() }
+        guard lent == .invalid else { return }
+        lent = UIApplication.shared.beginBackgroundTask(withName: "Host channels") { [weak self] in
+            MainActor.assumeIsolated {
+                self?.links.values.forEach { $0.expire() }
+                self?.endLent()
+            }
+        }
+    }
+
+    /// Back: open channels are kept, closed ones open again behind what the screens show.
+    func foreground() {
+        endLent()
+        links.values.forEach { $0.resume() }
+    }
+
+    private func endLent() {
+        guard lent != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(lent)
+        lent = .invalid
+    }
+
     /// Every host on the account, the online ones connecting.
     func load(account: Account) async {
         do {
@@ -139,7 +167,9 @@ struct Fingerprint: View {
             #endif
             withAnimation(.smooth) { list = hosts.sorted { ($0.online ? 0 : 1, $0.name) < ($1.online ? 0 : 1, $1.name) }; error = nil }
             // A link made from the cache holds the host's old addresses and key: made again from the fresh one.
-            for host in hosts where links[host.id.lowercased()]?.host != host { links[host.id.lowercased()] = nil }
+            for host in hosts where links[host.id.lowercased()].map({ $0.host != host }) == true {
+                links.removeValue(forKey: host.id.lowercased())?.disconnect()
+            }
             for host in hosts where host.online { link(host).connect(account: account) }
         } catch let failure as AccountServer.ServerError where failure.status == 401 {
             #if DEBUG
@@ -292,8 +322,10 @@ struct BrowseView: View {
                 }
             }
             .refreshable { await reload() }
-            // Back from the background: channels that died while the app slept open again.
-            .onChange(of: scenePhase) { _, phase in if phase == .active { hosts.links.values.forEach { $0.resume() } } }
+            // Inactive (a notification pulled down, the app switcher) changes nothing.
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .background { hosts.background() } else if phase == .active { hosts.foreground() }
+            }
             .task { await reload() }
             .task(id: phases) { await browse() }
             .navigationDestination(for: Route.self) { _ in HostsView(account: account, hosts: hosts, organization: current?.organization.id) }

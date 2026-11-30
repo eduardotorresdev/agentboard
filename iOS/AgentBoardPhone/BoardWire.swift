@@ -14,6 +14,8 @@ struct Card: Codable, Identifiable, Equatable {
     var name: String
     var frame: CGRect
     let runner: Runner?
+    /// Coordinates the agents connected to it: their finished turns go to it, not to Needs you.
+    var orchestrates: Bool? = nil
 }
 
 /// An element only a Mac board runs (a browser, a simulator, a file tree), as `ElementInfo` says.
@@ -36,6 +38,8 @@ struct Line: Codable, Identifiable, Equatable {
     /// The card sides the line was drawn between, when it was drawn by hand.
     var aSide: Side?
     var bSide: Side?
+
+    func joins(_ x: UUID, _ y: UUID) -> Bool { (a == x && b == y) || (a == y && b == x) }
 }
 
 struct PostIt: Codable, Identifiable, Equatable {
@@ -53,6 +57,10 @@ struct Media: Codable, Identifiable, Equatable {
     var name: String
     var frame: CGRect
     var file: String
+    /// The picture's size in pixels, which the core needs back in an `updateImage`.
+    var pixelSize: CGSize? = nil
+    /// Seconds of video.
+    var duration: Double? = nil
     var isVideo: Bool { ["mp4", "mov", "m4v"].contains((file as NSString).pathExtension.lowercased()) }
 }
 
@@ -241,6 +249,13 @@ enum BoardUpdate: Decodable {
     case promptReturned(id: UUID, text: String, reason: String)
 }
 
+/// `BoardEvent.message`: a message travelled along a line.
+enum BoardHeard {
+    private struct Event: Decodable { struct Body: Decodable { let _0: Message }; let message: Body }
+
+    static func message(_ data: Data) -> Message? { (try? JSONDecoder().decode(Event.self, from: data))?.message._0 }
+}
+
 /// Board → core requests, written as Swift's synthesized Codable writes `BoardRequest`.
 enum BoardSay {
     static func open(_ id: UUID, cols: Int, rows: Int, start: Bool = false) -> Data {
@@ -320,7 +335,36 @@ enum BoardSay {
     static func move(_ raw: [String: Any], to frame: CGRect) -> Data {
         var card = raw
         card["frame"] = rect(frame)
-        return json(["updateCard": ["_0": card]])
+        return updateCard(card)
+    }
+
+    /// The whole card record, as the core sent it with the user's change: the core replaces it.
+    static func updateCard(_ raw: [String: Any]) -> Data { json(["updateCard": ["_0": raw]]) }
+
+    /// Its name or frame changed; the core keeps its text, and its writer (`editorName`, required).
+    static func updatePostIt(_ note: PostIt) -> Data {
+        var record = object(note)
+        record["editorName"] = ""
+        return json(["updatePostIt": ["_0": record]])
+    }
+
+    static func removePostIt(_ id: UUID) -> Data { json(["removePostIt": ["_0": id.uuidString]]) }
+
+    /// Its name or frame changed; the core keeps its picture (`pixelSize` is required, not read).
+    static func updateImage(_ item: Media) -> Data {
+        var record = object(item)
+        if item.pixelSize == nil { record["pixelSize"] = [item.frame.width, item.frame.height] }
+        return json(["updateImage": ["_0": record]])
+    }
+
+    static func removeImage(_ id: UUID) -> Data { json(["removeImage": ["_0": id.uuidString]]) }
+
+    static func connect(_ line: Line) -> Data { json(["connect": ["_0": object(line)]]) }
+
+    static func disconnect(_ id: UUID) -> Data { json(["disconnect": ["_0": id.uuidString]]) }
+
+    private static func object(_ value: some Encodable) -> [String: Any] {
+        (try? JSONEncoder().encode(value)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
     }
 
     static func rect(_ r: CGRect) -> [[Double]] { [[r.origin.x, r.origin.y], [r.width, r.height]] }

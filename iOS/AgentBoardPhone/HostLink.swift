@@ -61,6 +61,10 @@ import UIKit
     /// The cards' sessions, mirroring the core's as the Mac's do (`AgentSession.host(on:id:)`).
     @ObservationIgnored private var sessions: [UUID: AgentSession] = [:]
     @ObservationIgnored private var client: CoreClient?
+    /// How the channel lives through the app going away and back (internal for the tests).
+    @ObservationIgnored private(set) var lifecycle = LinkLifecycle()
+    /// Shows the failure once a quiet reconnect outlasts `LinkLifecycle.grace`.
+    @ObservationIgnored private var grace: Task<Void, Never>?
     private var account: Account?
     private var fetching: Set<String> = []
     private var opening = false
@@ -96,7 +100,8 @@ import UIKit
             phase = .failed("This host has no valid identity.")
             return
         }
-        phase = .connecting
+        // A reconnect behind a board shown connected keeps showing it so.
+        if !lifecycle.shown { phase = .connecting }
         let board = HostChannel.Board(key: account.boardKey, name: UIDevice.current.name)
         let addresses = host.addresses ?? []
         opening = true
@@ -108,39 +113,73 @@ import UIKit
         }
     }
 
-    /// Coming back to the foreground: the channel may have died while the app slept.
+    /// Going to the background: the channel stays open while iOS lends the app time.
+    func background() { _ = lifecycle.background() }
+
+    /// iOS stops lending background time: the channel closes quietly, and opens again on return.
+    func expire() {
+        guard lifecycle.expired() == .close, let client else { return }
+        client.disconnect()
+        dropped("Lost the connection to the host.")
+    }
+
+    /// Coming back to the foreground: a channel still open is kept; one that died while the
+    /// app slept opens again behind the board it shows.
     func resume() {
         guard let account else { return }
         if case .pending = phase { return }
-        connect(account: account)
+        if lifecycle.foreground(alive: client != nil || opening, at: Date()) == .reconnect { reconnect(account) }
+    }
+
+    /// Opens the channel again; while the board still shows it connected, the failure only
+    /// shows once the grace passed without a channel.
+    private func reconnect(_ account: Account, after delay: UInt64 = 0) {
+        if lifecycle.shown, grace == nil {
+            grace = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(LinkLifecycle.grace * 1_000_000_000))
+                guard !Task.isCancelled, let self else { return }
+                self.grace = nil
+                if self.client == nil, !self.lifecycle.asleep, self.lifecycle.check(at: Date()) == .showFailure { self.showFailure("The host didn't answer.") }
+            }
+        }
+        guard delay > 0 else { return connect(account: account) }
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delay)
+            guard let self, self.client == nil, UIApplication.shared.applicationState == .active else { return }
+            self.connect(account: account)
+        }
     }
 
     private func opened(_ opened: HostChannel.Opened, path: HostChannel.Path?) async {
         switch opened {
         case .pending(let trusted):
             opening = false
+            lifecycle.lost()
             phase = .pending(trusted: trusted)
         case .failed:
             opening = false
             dropped("The host didn't answer.")
         case .channel(let fd):
-            self.path = path
+            if self.path != path { self.path = path }
             let result = await Task.detached { CoreClient.open(on: fd) }.value
             opening = false
             guard case .success(let client) = result else { return dropped("The host's core didn't answer.") }
             self.client = client
+            lifecycle.opened()
+            grace?.cancel()
+            grace = nil
             client.onDisconnect = { [weak self, weak client] in
                 guard let self, self.client === client else { return }
-                self.dropped("Reconnecting…")
+                self.dropped("Lost the connection to the host.")
             }
             if let state = client.serviceState { welcomed(state) }
-            statuses = client.known
+            if statuses != client.known { statuses = client.known }
             client.onStatus = { [weak self] id, status in DispatchQueue.main.async { MainActor.assumeIsolated { self?.statuses[id] = status } } }
             client.subscribeToStatuses()
             client.onHost = { [weak self] stats in DispatchQueue.main.async { MainActor.assumeIsolated { self?.hostStats = stats } } }
             client.subscribeToHost()
             client.onService { [weak self] data in DispatchQueue.main.async { self?.serviced(data) } }
-            phase = .connected
+            if phase != .connected { phase = .connected }
             // After a reconnect: the sessions shown before attach again, and get a fresh snapshot.
             for (id, session) in sessions { attach(id, session, on: client) }
         }
@@ -187,10 +226,18 @@ import UIKit
         tickets = [:]
         making.values.forEach { $0.resume(returning: (nil, why)) }
         making = [:]
-        phase = .failed(why)
         live = false
-        hostStats = nil
         fetching.removeAll()
+        switch lifecycle.dropped(at: Date()) {
+        case .reconnect: if let account { reconnect(account, after: 1_000_000_000) }
+        case .showFailure: showFailure(why)
+        case .keep, .close: break
+        }
+    }
+
+    private func showFailure(_ why: String) {
+        phase = .failed(why)
+        hostStats = nil
         // Tries again in a moment, while anyone still holds this link.
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -202,6 +249,7 @@ import UIKit
 
     func disconnect() {
         account = nil
+        lifecycle.lost()
         client?.disconnect()
     }
 
@@ -610,6 +658,65 @@ import UIKit
             drafts[id, default: ComposerDraft()].restore(text)
             composerNotices[id] = "Not sent: \(reason)."
         }
+    }
+}
+
+/// What a host link does as the app goes to the background and comes back, and when a drop
+/// shows. A link the user saw connected reconnects behind the board it shows; its failure only
+/// shows once `grace` passed without a channel.
+struct LinkLifecycle: Equatable {
+    enum Action: Equatable {
+        /// Nothing changes, on screen or on the wire.
+        case keep
+        /// Opens the channel again; a board shown connected stays so meanwhile.
+        case reconnect
+        /// Closes the channel: iOS stopped lending the app background time.
+        case close
+        /// The channel is down and the user sees it.
+        case showFailure
+    }
+
+    static let grace: TimeInterval = 8
+    /// In the background: channels stay open, and one that drops waits for the return.
+    private(set) var asleep = false
+    /// The user sees the link connected: it was, and any drop since is within the grace.
+    private(set) var shown = false
+    /// When the quiet reconnect began; nil while the channel is up or its failure shows.
+    private(set) var downSince: Date?
+
+    mutating func opened() { (shown, downSince) = (true, nil) }
+
+    /// Trust withdrawn or the link let go: whatever happens next shows as it is.
+    mutating func lost() { (shown, downSince) = (false, nil) }
+
+    mutating func background() -> Action {
+        asleep = true
+        return .keep
+    }
+
+    func expired() -> Action { asleep ? .close : .keep }
+
+    mutating func foreground(alive: Bool, at now: Date) -> Action {
+        asleep = false
+        if alive { return .keep }
+        // The grace counts from the return, not from a drop while the app slept.
+        if shown { downSince = now }
+        return .reconnect
+    }
+
+    mutating func dropped(at now: Date) -> Action {
+        guard shown else { return .showFailure }
+        if asleep { return .keep }
+        if downSince == nil { downSince = now }
+        return check(at: now)
+    }
+
+    /// Still within the grace: try again; past it: the failure shows.
+    mutating func check(at now: Date) -> Action {
+        guard let since = downSince else { return shown ? .keep : .showFailure }
+        guard now.timeIntervalSince(since) >= Self.grace else { return .reconnect }
+        lost()
+        return .showFailure
     }
 }
 

@@ -200,3 +200,67 @@ final class FakeHost: @unchecked Sendable {
         func close() { connection.cancel() }
     }
 }
+
+/// How a host link lives through trips to other apps, without sockets.
+final class LinkLifecycleTests: XCTestCase {
+    private let start = Date(timeIntervalSinceReferenceDate: 0)
+
+    private func connected() -> LinkLifecycle {
+        var lifecycle = LinkLifecycle()
+        lifecycle.opened()
+        return lifecycle
+    }
+
+    func testAChannelThatSurvivedTheTripIsKept() {
+        var lifecycle = connected()
+        XCTAssertEqual(lifecycle.background(), .keep)
+        XCTAssertEqual(lifecycle.foreground(alive: true, at: start), .keep)
+        XCTAssertTrue(lifecycle.shown)
+        XCTAssertNil(lifecycle.downSince)
+    }
+
+    func testOnlyAnExpiredBackgroundTaskClosesTheChannel() {
+        var lifecycle = connected()
+        XCTAssertEqual(lifecycle.expired(), .keep)
+        _ = lifecycle.background()
+        XCTAssertEqual(lifecycle.expired(), .close)
+    }
+
+    func testADropWhileAsleepWaitsForTheReturnAndReconnectsQuietly() {
+        var lifecycle = connected()
+        _ = lifecycle.background()
+        XCTAssertEqual(lifecycle.dropped(at: start), .keep)
+        XCTAssertTrue(lifecycle.shown)
+        // Minutes later: the grace counts from the return.
+        let back = start.addingTimeInterval(300)
+        XCTAssertEqual(lifecycle.foreground(alive: false, at: back), .reconnect)
+        XCTAssertTrue(lifecycle.shown)
+        XCTAssertEqual(lifecycle.check(at: back.addingTimeInterval(LinkLifecycle.grace - 1)), .reconnect)
+        lifecycle.opened()
+        XCTAssertTrue(lifecycle.shown)
+        XCTAssertNil(lifecycle.downSince)
+    }
+
+    func testAReconnectThatOutlastsTheGraceShowsTheFailure() {
+        var lifecycle = connected()
+        XCTAssertEqual(lifecycle.dropped(at: start), .reconnect)
+        XCTAssertEqual(lifecycle.dropped(at: start.addingTimeInterval(3)), .reconnect)
+        XCTAssertEqual(lifecycle.dropped(at: start.addingTimeInterval(LinkLifecycle.grace)), .showFailure)
+        XCTAssertFalse(lifecycle.shown)
+        // From then on, drops show as they are.
+        XCTAssertEqual(lifecycle.dropped(at: start.addingTimeInterval(20)), .showFailure)
+    }
+
+    func testALinkNeverConnectedShowsItsFailureAtOnce() {
+        var lifecycle = LinkLifecycle()
+        XCTAssertEqual(lifecycle.dropped(at: start), .showFailure)
+        XCTAssertEqual(lifecycle.foreground(alive: false, at: start), .reconnect)
+        XCTAssertNil(lifecycle.downSince)
+    }
+
+    func testTrustWithdrawnShowsAtOnce() {
+        var lifecycle = connected()
+        lifecycle.lost()
+        XCTAssertEqual(lifecycle.dropped(at: start), .showFailure)
+    }
+}

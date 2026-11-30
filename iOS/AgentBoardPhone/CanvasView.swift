@@ -20,7 +20,8 @@ struct VideoCard: View {
 
 /// A worktree's board, as the Mac lays it out: cards at their frames, lines between them, on
 /// the sky. Pan with one finger, pinch to zoom around the fingers, tap a card to open it. Hold a
-/// card to lift it: it follows that finger while the other fingers keep panning and zooming.
+/// card, post-it or picture to lift it: it follows that finger while the other fingers keep
+/// panning and zooming; let go without moving it for its actions. Tap a line to remove it.
 struct CanvasView: View {
     let link: HostLink
     let worktree: Worktree
@@ -30,7 +31,7 @@ struct CanvasView: View {
     @State private var rasterZoom: CGFloat?
     @State private var dragging: (id: UUID, frame: CGRect)?
     /// The lifted card and where it was held, in board points from its corner.
-    @State private var lifted: (id: UUID, grab: CGPoint)?
+    @State private var lifted: (id: UUID, grab: CGPoint, from: CGRect)?
     @State private var opened: Card?
     @State private var watching: Element?
     @State private var adding: Adding?
@@ -39,6 +40,40 @@ struct CanvasView: View {
     @State private var text = ""
     /// Zen mode, as on the Mac: only the canvas, its tools and Needs you. Not kept across launches.
     @State private var zen = false
+    /// The element held and let go of in place, whose actions show.
+    @State private var acting: ItemActions.Item?
+    /// What the actions sheet asked for, done once it is gone.
+    @State private var chosen: (id: UUID, choice: ItemActions.Choice)?
+    @State private var renaming: UUID?
+    @State private var name = ""
+    @State private var deleting: UUID?
+    /// The element a new line starts from, while the user picks the other end.
+    @State private var connecting: UUID?
+    @State private var unlinking: Line?
+
+    /// Tap bands and message pulses over the lines; apart from `body` so it type-checks in time.
+    @ViewBuilder private func lineTargets(_ hung: [(line: Line, points: [CGPoint])], scale: CGFloat) -> some View {
+            // A finger-wide band along each line, under the cards: tapping it asks to remove it.
+            ForEach(hung, id: \.line.id) { line, points in
+                Color.clear
+                    .contentShape(Self.band(points, width: 28 / scale))
+                    .onTapGesture { if connecting == nil { unlinking = line } }
+                    .accessibilityElement()
+                    .accessibilityLabel("Line between \(link.elementName(line.a)) and \(link.elementName(line.b))")
+                    .accessibilityAction(named: "Disconnect") { unlinking = line }
+            }
+            ForEach(LinePulses.shared.live) { pulse in
+                if let hit = hung.first(where: { $0.line.joins(pulse.from, pulse.to) }) {
+                    PulseTrail(points: hit.line.a == pulse.from ? hit.points : hit.points.reversed())
+                }
+            }
+    }
+
+    private static func band(_ points: [CGPoint], width: CGFloat) -> Path {
+        var path = Path()
+        path.addLines(points)
+        return path.strokedPath(StrokeStyle(lineWidth: width, lineCap: .round))
+    }
 
     enum Adding: Identifiable { case postIt, runner; var id: Self { self } }
 
@@ -67,8 +102,9 @@ struct CanvasView: View {
             #endif
             // What the screen shows, in board points: only cards there draw live.
             let visible = CGRect(x: origin.x / scale, y: origin.y / scale, width: geometry.size.width / scale, height: geometry.size.height / scale)
-            let frame = { (card: Card) in dragging?.id == card.id ? dragging!.frame : card.frame }
-            let frameOf = { (id: UUID) -> CGRect? in cards.first { $0.id == id }.map(frame) ?? others[id] }
+            let current = { (id: UUID, rect: CGRect) in dragging?.id == id ? dragging!.frame : rect }
+            let frame = { (card: Card) in current(card.id, card.frame) }
+            let frameOf = { (id: UUID) -> CGRect? in (cards.first { $0.id == id }?.frame ?? others[id]).map { current(id, $0) } }
             let place = { (rect: CGRect) in rect.offsetBy(dx: -board.minX, dy: -board.minY) }
 
             ZStack(alignment: .topLeading) {
@@ -77,10 +113,11 @@ struct CanvasView: View {
                 // The board, laid out once in its own points; panning and zooming only move and
                 // scale it as a whole.
                 ZStack(alignment: .topLeading) {
-                    let ropes = link.lines.compactMap { line -> [CGPoint]? in
+                    let hung = link.lines.compactMap { line -> (line: Line, points: [CGPoint])? in
                         guard let a = frameOf(line.a), let b = frameOf(line.b) else { return nil }
-                        return Ropes.points(line, place(a), place(b))
+                        return (line, Ropes.points(line, place(a), place(b)))
                     }
+                    let ropes = hung.map(\.points)
                     // As the Mac's lines: faint, dashed, a dot where each meets its card. Board
                     // points: they thicken with zoom.
                     Path { path in
@@ -93,27 +130,28 @@ struct CanvasView: View {
                         }
                     }
                     .fill(Theme.faint)
+                    lineTargets(hung, scale: scale)
                     ForEach(notes) { note in
-                        let rect = place(note.frame)
-                        PostItView(note: note).frame(width: rect.width, height: rect.height).offset(x: rect.minX, y: rect.minY)
-                            .onTapGesture { text = note.text; editing = note }
+                        held(PostItView(note: note), note.id, at: place(current(note.id, note.frame)))
+                            .onTapGesture { tap(note.id, otherwise: { edit(note) }) }
                     }
                     ForEach(media) { item in
-                        let rect = place(item.frame)
-                        MediaView(link: link, item: item).frame(width: rect.width, height: rect.height).offset(x: rect.minX, y: rect.minY)
+                        held(MediaView(link: link, item: item), item.id, at: place(current(item.id, item.frame)))
+                            // Alongside a video's own controls.
+                            .simultaneousGesture(TapGesture().onEnded { tap(item.id, otherwise: {}) })
                     }
                     ForEach(streamed) { element in
-                        let rect = place(element.frame)
-                        ElementTile(element: element).frame(width: rect.width, height: rect.height).offset(x: rect.minX, y: rect.minY)
-                            .onTapGesture { watching = element }
+                        held(ElementTile(element: element), element.id, at: place(element.frame))
+                            .onTapGesture { tap(element.id, otherwise: { watching = element }) }
                     }
                     ForEach(cards) { card in
                         let rect = place(frame(card))
                         CardView(link: link, card: card, live: visible.intersects(frame(card)), zoom: rasterZoom ?? scale,
-                                 lifted: lifted?.id == card.id, place: worktree.place)
+                                 lifted: lifted?.id == card.id || connecting == card.id, place: worktree.place)
                         .frame(width: rect.width, height: rect.height)
                         .offset(x: rect.minX, y: rect.minY)
-                        .onTapGesture { opened = card }
+                        .onTapGesture { tap(card.id, otherwise: { opened = card }) }
+                        .accessibilityAction(named: "Actions") { acting = .init(id: card.id) }
                     }
                 }
                 .frame(width: board.width, height: board.height, alignment: .topLeading)
@@ -126,9 +164,14 @@ struct CanvasView: View {
             .gesture(BoardTouches(
                 lift: { point in
                     let at = CGPoint(x: (point.x + origin.x) / scale, y: (point.y + origin.y) / scale)
-                    guard let card = cards.last(where: { $0.frame.contains(at) }) else { return false }
-                    lifted = (card.id, CGPoint(x: at.x - card.frame.minX, y: at.y - card.frame.minY))
-                    dragging = (card.id, card.frame)
+                    // Drawn bottom to top; the Mac's browsers and simulators stay where the Mac puts them.
+                    var layers: [(id: UUID, frame: CGRect, movable: Bool)] = notes.map { ($0.id, $0.frame, true) }
+                    layers += media.map { ($0.id, $0.frame, true) }
+                    layers += streamed.map { ($0.id, $0.frame, false) }
+                    layers += cards.map { ($0.id, $0.frame, true) }
+                    guard connecting == nil, let top = layers.last(where: { $0.frame.contains(at) }), top.movable else { return false }
+                    lifted = (top.id, CGPoint(x: at.x - top.frame.minX, y: at.y - top.frame.minY), top.frame)
+                    dragging = (top.id, top.frame)
                     return true
                 },
                 move: { previous, current, held in
@@ -156,13 +199,17 @@ struct CanvasView: View {
                         offset = CGSize(width: focus.midX * next - geometry.size.width / 2 - newOrigin.x,
                                         height: focus.midY * next - geometry.size.height / 2 - newOrigin.y)
                     }
-                    if let held, let lifted, var moved = cards.first(where: { $0.id == lifted.id })?.frame {
+                    if let held, let lifted, var moved = dragging?.frame {
                         moved.origin = CGPoint(x: (held.x + newOrigin.x) / next - lifted.grab.x, y: (held.y + newOrigin.y) / next - lifted.grab.y)
                         dragging = (lifted.id, moved)
                     }
                 },
                 end: {
-                    if let dragging { link.move(dragging.id, to: dragging.frame) }
+                    if let dragging, let lifted {
+                        // Let go where it was lifted: its actions, as the Mac's right click.
+                        let shift = hypot(dragging.frame.minX - lifted.from.minX, dragging.frame.minY - lifted.from.minY) * (zoom == 0 ? fit : zoom)
+                        if shift < 8 { acting = .init(id: lifted.id) } else { link.place(dragging.id, at: dragging.frame) }
+                    }
                     dragging = nil
                     withAnimation(.spring) { lifted = nil }
                     // Glyphs are drawn again for the new size once the fingers lift, never during it.
@@ -174,6 +221,21 @@ struct CanvasView: View {
                 if cards.isEmpty, others.isEmpty {
                     SkyBlobEmptyState()
                 }
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if let connecting {
+                HStack(spacing: 12) {
+                    Text("Tap what to connect \(link.elementName(connecting)) to.")
+                        .font(Theme.Font.label).foregroundStyle(Theme.ink)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("Cancel") { withAnimation(.snappy) { self.connecting = nil } }
+                        .buttonStyle(SolidButton(fill: Theme.surfaceDeep, text: Theme.ink))
+                }
+                .padding(12)
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
+                .padding(16)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .overlay(alignment: .topTrailing) {
@@ -292,6 +354,27 @@ struct CanvasView: View {
             }
             ToolbarItem(placement: .topBarTrailing) { addMenu }
         }
+        .sheet(item: $acting, onDismiss: act) { item in
+            ItemActions(link: link, id: item.id) { chosen = (item.id, $0) }
+        }
+        .alert("Rename", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+            TextField("Name", text: $name)
+            Button("Rename") { if let renaming { link.rename(renaming, to: name) } }
+            Button("Cancel", role: .cancel) {}
+        }
+        .alert("Delete \(deleting.map(link.elementName) ?? "")?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
+            Button("Delete", role: .destructive) { if let deleting { link.remove(deleting) } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This can't be undone.")
+        }
+        .alert("Disconnect \(unlinking.map { link.elementName($0.a) } ?? "") and \(unlinking.map { link.elementName($0.b) } ?? "")?",
+               isPresented: Binding(get: { unlinking != nil }, set: { if !$0 { unlinking = nil } })) {
+            Button("Disconnect", role: .destructive) { if let unlinking { link.removeLine(unlinking.id) } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("They stop reaching each other along this line.")
+        }
         .alert(adding == .runner ? "New runner" : "New post-it", isPresented: Binding(get: { adding != nil }, set: { if !$0 { adding = nil } })) {
             TextField(adding == .runner ? "Command, e.g. npm run dev" : "Text", text: $draft)
             Button("Add") {
@@ -300,6 +383,36 @@ struct CanvasView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(adding == .runner ? "Runs in the worktree's folder. Leave empty for a shell." : "Shows on this worktree's board.")
+        }
+    }
+
+    /// A post-it, picture or stream on the board: its ring while held or drawing a line, its actions for VoiceOver.
+    private func held(_ view: some View, _ id: UUID, at rect: CGRect) -> some View {
+        view.focusRing(lifted?.id == id || connecting == id)
+            .frame(width: rect.width, height: rect.height).offset(x: rect.minX, y: rect.minY)
+            .accessibilityAction(named: "Actions") { acting = .init(id: id) }
+    }
+
+    private func edit(_ note: PostIt) {
+        text = note.text
+        editing = note
+    }
+
+    /// A tap picks the other end of the line being drawn, or does what it otherwise does.
+    private func tap(_ id: UUID, otherwise: () -> Void) {
+        guard let from = connecting else { return otherwise() }
+        link.drawLine(from: from, to: id)
+        withAnimation(.snappy) { connecting = nil }
+    }
+
+    /// What the actions sheet asked for, once it is gone: a prompt can't show over it.
+    private func act() {
+        guard let id = chosen?.id, let choice = chosen?.choice else { return }
+        chosen = nil
+        switch choice {
+        case .rename: name = link.elementName(id); renaming = id
+        case .connect: withAnimation(.snappy) { connecting = id }
+        case .delete: deleting = id
         }
     }
 
