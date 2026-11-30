@@ -120,8 +120,10 @@ private struct AppGauges: View {
             var previous: ProcessInspector.Sample?
             let core = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("AgentBoardCore")
             while !Task.isCancelled {
+                // Sessions outlive a core handoff and end up under launchd, so each card is a root too.
+                let cards = Array(agents.statuses.compactMapValues(\.processID).values)
                 let sample = await Task.detached { [previous] in
-                    let pids = ProcessInspector.trees(of: [getpid()] + (core.map(ProcessInspector.processes(running:)) ?? []))
+                    let pids = ProcessInspector.trees(of: [getpid()] + (core.map(ProcessInspector.processes(running:)) ?? []) + cards)
                     return ProcessInspector.sample(processes: pids, previous: previous)
                 }.value
                 previous = sample
