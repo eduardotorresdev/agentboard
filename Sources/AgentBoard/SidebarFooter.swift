@@ -147,6 +147,9 @@ private struct MemoryBreakdown: View {
     let total: UInt64
     /// Each running card's memory, by card.
     @State private var usage: [UUID: UInt64] = [:]
+    /// Projects and worktrees opened to their details; everything starts closed.
+    @State private var expanded: Set<String> = []
+    @State private var listHeight: CGFloat = 0
 
     struct Leaf: Identifiable {
         let id: String
@@ -201,26 +204,40 @@ private struct MemoryBreakdown: View {
                     .contentTransition(.numericText())
             }
             bar(groups, board: board, total: total)
-            VStack(alignment: .leading, spacing: 10) {
-                row(L("This board"), bytes: board, of: shown, color: Theme.faint, help: L("The app and its core, drawing every worktree, remote ones included."))
-                ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
-                    VStack(alignment: .leading, spacing: 6) {
-                        row(group.id, bytes: group.bytes, of: shown, color: Self.palette[index % Self.palette.count],
-                            help: L("Stops every agent, runner and terminal of this project."), cards: group.cards)
-                        // A lone worktree is the project itself: its cards sit right under it.
-                        if group.worktrees.count == 1 {
-                            cardRows(group.worktrees[0].cards, indent: 18, of: shown)
-                        } else {
-                            ForEach(group.worktrees) { leaf in
-                                row(leaf.name, bytes: leaf.bytes, of: shown, color: nil,
-                                    help: L("Stops this worktree's agents, runners and terminals to free their memory."), cards: leaf.cards)
-                                    .padding(.leading, 18)
-                                cardRows(leaf.cards, indent: 36, of: shown)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    row(L("This board"), bytes: board, of: shown, color: Theme.faint, help: L("The app and its core, drawing every worktree, remote ones included."))
+                        .padding(.leading, 18)  // lines up with the chevroned rows
+                    ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
+                        VStack(alignment: .leading, spacing: 6) {
+                            disclosure(group.id) {
+                                row(group.id, bytes: group.bytes, of: shown, color: Self.palette[index % Self.palette.count],
+                                    help: L("Stops every agent, runner and terminal of this project."), cards: group.cards)
+                            }
+                            if expanded.contains(group.id) {
+                                // A lone worktree is the project itself: its cards sit right under it.
+                                if group.worktrees.count == 1 {
+                                    cardRows(group.worktrees[0].cards, indent: 36, of: shown)
+                                } else {
+                                    ForEach(group.worktrees) { leaf in
+                                        disclosure(leaf.id) {
+                                            row(leaf.name, bytes: leaf.bytes, of: shown, color: nil,
+                                                help: L("Stops this worktree's agents, runners and terminals to free their memory."), cards: leaf.cards)
+                                        }
+                                        .padding(.leading, 18)
+                                        if expanded.contains(leaf.id) {
+                                            cardRows(leaf.cards, indent: 54, of: shown)
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
+                .onGeometryChange(for: CGFloat.self, of: \.size.height) { listHeight = $0 }
             }
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(height: min(listHeight, 420))
             if groups.isEmpty {
                 Text(L("No agents, runners or terminals running on this Mac."))
                     .font(Theme.Font.caption).foregroundStyle(Theme.inkMuted)
@@ -236,6 +253,24 @@ private struct MemoryBreakdown: View {
                 withAnimation(.smooth(duration: 0.4)) { usage = samples.mapValues(\.stats.memory) }
                 try? await Task.sleep(for: .seconds(2))
             }
+        }
+    }
+
+    /// A chevron that opens or closes `key`'s details, before its row.
+    private func disclosure(_ key: String, @ViewBuilder row: () -> some View) -> some View {
+        let open = expanded.contains(key)
+        return HStack(spacing: 4) {
+            Button {
+                withAnimation(.snappy) { if open { expanded.remove(key) } else { expanded.insert(key) } }
+            } label: {
+                Image(systemName: "chevron.right").font(Theme.Font.caption).foregroundStyle(Theme.inkMuted)
+                    .rotationEffect(.degrees(open ? 90 : 0))
+                    .frame(width: 14, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(open ? L("Hide details") : L("Show details"))
+            row()
         }
     }
 

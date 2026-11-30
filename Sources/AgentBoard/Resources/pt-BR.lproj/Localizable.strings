@@ -817,3 +817,5 @@
 "Stops this worktree's agents, runners and terminals to free their memory." = "Para os agentes, runners e terminais deste worktree para liberar a memória.";
 "No agents, runners or terminals running on this Mac." = "Nenhum agente, runner ou terminal rodando neste Mac.";
 "Stops this card and everything it started to free its memory." = "Para este card e tudo que ele iniciou para liberar a memória.";
+"Hide details" = "Ocultar detalhes";
+"Show details" = "Mostrar detalhes";
