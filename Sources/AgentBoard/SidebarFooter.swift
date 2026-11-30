@@ -192,6 +192,7 @@ private struct MemoryBreakdown: View {
         // The two samples are taken apart, so the cards may briefly exceed the total.
         let total = max(total, cards)
         let board = total - cards
+        let shown = total
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text(L("Memory")).font(Theme.Font.title).foregroundStyle(Theme.ink)
@@ -201,16 +202,21 @@ private struct MemoryBreakdown: View {
             }
             bar(groups, board: board, total: total)
             VStack(alignment: .leading, spacing: 10) {
-                row(L("This board"), bytes: board, color: Theme.faint, help: L("The app and its core, drawing every worktree, remote ones included."))
+                row(L("This board"), bytes: board, of: shown, color: Theme.faint, help: L("The app and its core, drawing every worktree, remote ones included."))
                 ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
                     VStack(alignment: .leading, spacing: 6) {
-                        row(group.id, bytes: group.bytes, color: Self.palette[index % Self.palette.count],
+                        row(group.id, bytes: group.bytes, of: shown, color: Self.palette[index % Self.palette.count],
                             help: L("Stops every agent, runner and terminal of this project."), cards: group.cards)
-                        // A lone worktree is the project itself.
-                        ForEach(group.worktrees.count > 1 ? group.worktrees : []) { leaf in
-                            row(leaf.name, bytes: leaf.bytes, color: nil,
-                                help: L("Stops this worktree's agents, runners and terminals to free their memory."), cards: leaf.cards)
-                                .padding(.leading, 18)
+                        // A lone worktree is the project itself: its cards sit right under it.
+                        if group.worktrees.count == 1 {
+                            cardRows(group.worktrees[0].cards, indent: 18, of: shown)
+                        } else {
+                            ForEach(group.worktrees) { leaf in
+                                row(leaf.name, bytes: leaf.bytes, of: shown, color: nil,
+                                    help: L("Stops this worktree's agents, runners and terminals to free their memory."), cards: leaf.cards)
+                                    .padding(.leading, 18)
+                                cardRows(leaf.cards, indent: 36, of: shown)
+                            }
                         }
                     }
                 }
@@ -221,7 +227,7 @@ private struct MemoryBreakdown: View {
             }
         }
         .padding(16)
-        .frame(width: 340)
+        .frame(width: 400)
         .background(Theme.surface)
         .task {
             while !Task.isCancelled {
@@ -230,6 +236,18 @@ private struct MemoryBreakdown: View {
                 withAnimation(.smooth(duration: 0.4)) { usage = samples.mapValues(\.stats.memory) }
                 try? await Task.sleep(for: .seconds(2))
             }
+        }
+    }
+
+    /// Each card with its own processes, largest first.
+    private func cardRows(_ cards: [UUID], indent: CGFloat, of total: UInt64) -> some View {
+        let records = cards.compactMap { id in agents.agents.first { $0.id == id } }
+            .sorted { (usage[$0.id] ?? 0) > (usage[$1.id] ?? 0) }
+        return ForEach(records, id: \.id) { record in
+            row(record.name, bytes: usage[record.id] ?? 0, of: total, color: nil,
+                help: L("Stops this card and everything it started to free its memory."), cards: [record.id])
+                .opacity(0.8)
+                .padding(.leading, indent)
         }
     }
 
@@ -250,7 +268,7 @@ private struct MemoryBreakdown: View {
         .accessibilityHidden(true)
     }
 
-    private func row(_ name: String, bytes: UInt64, color: Color?, help: String, cards: [UUID] = []) -> some View {
+    private func row(_ name: String, bytes: UInt64, of total: UInt64, color: Color?, help: String, cards: [UUID] = []) -> some View {
         HStack(spacing: 8) {
             if let color {
                 RoundedRectangle(cornerRadius: 3, style: .continuous).fill(color).frame(width: 10, height: 10)
@@ -258,7 +276,12 @@ private struct MemoryBreakdown: View {
             Text(name).font(color == nil ? Theme.Font.caption : Theme.Font.label)
                 .foregroundStyle(color == nil ? Theme.inkMuted : Theme.ink).lineLimit(1).truncationMode(.middle)
             Spacer(minLength: 8)
+            Text(total == 0 ? "–" : (Double(bytes) / Double(total)).formatted(.percent.precision(.fractionLength(0))))
+                .font(Theme.Font.caption.monospacedDigit()).foregroundStyle(Theme.inkMuted)
+                .frame(width: 36, alignment: .trailing)
+                .contentTransition(.numericText())
             Text(Self.size(bytes)).font(Theme.Font.caption.weight(.semibold).monospacedDigit()).foregroundStyle(Theme.ink)
+                .frame(width: 64, alignment: .trailing)
                 .contentTransition(.numericText())
             if !cards.isEmpty {
                 Button { stop(cards) } label: {
