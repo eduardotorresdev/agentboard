@@ -25,12 +25,10 @@ impl<'a> ToolProvider<Turn<'a>> for ProjectRelay {
             ),
             ToolDefinition::with_schema(
                 "chat_send",
-                "Writes to a chat card connected to you, where the user reads it formatted as markdown (headings, lists, code, links). When a message comes from a chat, answer it with this, not in your terminal. Be brief: at most 1500 characters a call and 4000 a message; the user reads it at a glance. Stream a longer answer: send the first part at once with `more`, then add the rest with `continues` (the id the first call returned), so the user sees it as it comes. `chat` names the card, needed only when more than one is connected to you.",
+                "Writes to a chat card connected to you, where the user reads it formatted as markdown (headings, lists, code, links). When a message comes from a chat, answer it with this, not in your terminal. Be brief: at most 2000 characters; the user reads it at a glance. `chat` names the card, needed only when more than one is connected to you.",
                 json!({"type": "object", "properties": {
                     "text": {"type": "string", "description": "The message, in markdown."},
                     "chat": {"type": "string", "description": "Name or id of the chat card."},
-                    "continues": {"type": "string", "description": "Id of your message to add this text to."},
-                    "more": {"type": "boolean", "description": "True when more of this message follows."},
                 }, "required": ["text"]}),
             ),
         ]
