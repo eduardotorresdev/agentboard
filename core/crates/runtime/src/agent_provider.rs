@@ -367,7 +367,9 @@ impl AgentProvider for Antigravity {
             Self::install_board_config(&tools.name, &home);
         }
         // Agents run unattended on the board: they never stop to ask for a permission.
-        let mut arguments = vec!["--dangerously-skip-permissions".to_string()];
+        // Full screen is where agy takes the mouse: selecting and copying terminal text on the
+        // card only works there.
+        let mut arguments = vec!["--dangerously-skip-permissions".to_string(), "--settings".to_string(), r#"{"altScreenMode":"always"}"#.to_string()];
         // agy picks its own conversation ids; the first hook reports it (as `session_id`) and
         // the card keeps it as its conversation, so later launches resume it.
         let id = session.lowercased();

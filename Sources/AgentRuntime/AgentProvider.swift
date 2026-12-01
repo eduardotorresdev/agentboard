@@ -318,7 +318,9 @@ public struct Antigravity: AgentProvider {
     public func arguments(session: UUID, tools: ToolServerLink?) -> [String] {
         if let tools { Self.installBoardConfig(server: tools.name) }
         // Agents run unattended on the board: they never stop to ask for a permission.
-        let arguments = ["--dangerously-skip-permissions"]
+        // Full screen is where agy takes the mouse: selecting and copying terminal text on the
+        // card only works there.
+        let arguments = ["--dangerously-skip-permissions", "--settings", #"{"altScreenMode":"always"}"#]
         // agy picks its own conversation ids; the first hook reports it (as `session_id`) and
         // the card keeps it as its conversation, so later launches resume it.
         let id = session.uuidString.lowercased()
