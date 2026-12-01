@@ -517,6 +517,8 @@ final class ComposerTextView: NSTextView, NSTextViewDelegate {
     /// Back in the field with the `@@` chip in it: the mode's list comes back.
     override func becomeFirstResponder() -> Bool {
         guard super.becomeFirstResponder() else { return false }
+        // An agent can have two composers (its card's and a chat card's): Send and focus go to the one in use.
+        ComposerDrafts.views[agent] = self
         if chipRange != nil { DispatchQueue.main.async { [weak self] in self?.updatePicker() } }
         return true
     }

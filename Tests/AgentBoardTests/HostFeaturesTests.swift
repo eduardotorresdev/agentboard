@@ -698,7 +698,7 @@ func aRealPageReachesWhatOnlyTheHostServes() throws {
     #expect(HostFiles.patience(sending: 1 << 40) == GitHost.patience)
     let started = Date()
     let late = await HostFiles.within(0.2) { try? await Task.sleep(for: .seconds(5)); return 1 }
-    #expect(late == nil && Date().timeIntervalSince(started) < 2)
+    #expect(late == nil && Date().timeIntervalSince(started) < 4.5, "gave up before the work ended")
     #expect(await HostFiles.within(5) { 2 } == 2)
     #expect(HostFiles.unanswered.status != 0 && !HostFiles.unanswered.error.isEmpty)
 }

@@ -10,6 +10,7 @@ struct AgentBoardApp: App {
     @State private var browsers: BrowserStore
     @State private var simulators: SimulatorStore
     @State private var fileTrees: FileTreeStore
+    @State private var chats: ChatStore
 
     init() {
         let store = ProjectStore()
@@ -24,6 +25,9 @@ struct AgentBoardApp: App {
         let fileTrees = FileTreeStore(database: store.database)
         fileTrees.attach(to: agents)
         _fileTrees = State(initialValue: fileTrees)
+        let chats = ChatStore(database: store.database)
+        chats.attach(to: agents)
+        _chats = State(initialValue: chats)
         let hosts = HostStores(local: agents, account: AccountStore(database: store.database))
         let links = AgentLinks(database: store.database, projects: store)
         links.store = { [unowned hosts] in hosts[$0] }
@@ -36,6 +40,7 @@ struct AgentBoardApp: App {
                 browsers.attach(to: $0)
                 simulators.attach(to: $0)
                 fileTrees.attach(to: $0)
+                chats.attach(to: $0)
             }
         }
         hosts.syncHome = FileManager.default.homeDirectoryForCurrentUser
@@ -56,7 +61,7 @@ struct AgentBoardApp: App {
 
     var body: some Scene {
         WindowGroup("AgentBoard") {
-            ContentView(store: store, hosts: hosts, browsers: browsers, simulators: simulators, fileTrees: fileTrees)
+            ContentView(store: store, hosts: hosts, browsers: browsers, simulators: simulators, fileTrees: fileTrees, chats: chats)
                 .preferredColorScheme(.dark)
                 .tint(Theme.accent)
         }

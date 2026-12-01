@@ -7,7 +7,7 @@ import Foundation
 /// to the cards that hold them.
 struct CanvasTemplate: Identifiable, Codable, Equatable {
     struct Card: Codable, Equatable {
-        enum Kind: String, Codable { case agent, runner, postIt, browser, simulator, fileTree }
+        enum Kind: String, Codable { case agent, runner, postIt, browser, simulator, fileTree, chat }
 
         var kind: Kind
         var name: String
@@ -72,6 +72,7 @@ struct CanvasTemplate: Identifiable, Codable, Equatable {
             ("globe", count(.browser), L("1 browser"), L("\(count(.browser)) browsers")),
             ("iphone", count(.simulator), L("1 simulator"), L("\(count(.simulator)) simulators")),
             ("folder", count(.fileTree), L("1 file tree"), L("\(count(.fileTree)) file trees")),
+            ("bubble.left.and.bubble.right", count(.chat), L("1 chat"), L("\(count(.chat)) chats")),
         ]
         return parts.filter { $0.1 > 0 }.map { ($0.0, $0.1, $0.1 == 1 ? $0.2 : $0.3) }
     }

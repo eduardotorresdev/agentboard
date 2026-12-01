@@ -1002,7 +1002,7 @@ fn the_tools_are_listed_with_their_instructions() {
                     image_create image_read image_replace image_resize image_remove video_create video_read video_replace video_resize video_remove browser_open browser_list browser_navigate browser_snapshot \
                     browser_screenshot browser_click browser_type browser_press browser_scroll browser_evaluate browser_console browser_wait simulator_open simulator_list \
                     simulator_snapshot simulator_screenshot simulator_tap simulator_swipe simulator_type simulator_press simulator_wait simulator_close project_list project_create \
-                    worktree_set_title host_list worktree_create worktree_remove agent_start agent_close terminal_open postit_remove element_connect browser_close \
+                    worktree_set_title host_list worktree_create worktree_remove agent_start agent_close agent_clear agent_compact terminal_open postit_remove element_connect browser_close \
                     element_layout element_move group_create group_edit group_remove \
                     decision_guide decision_open decision_echo decision_withdraw";
     assert_eq!(names, expected.split_whitespace().collect::<Vec<_>>());
@@ -1280,6 +1280,11 @@ fn agents_add_and_close_cards() {
     let (opened, _) = core.call("terminal_open", json!({}), a.id);
     assert_eq!(opened, "Opened terminal “terminal”, connected to you.");
     assert!(core.card("terminal").unwrap().runner.unwrap().command.is_empty());
+
+    let (compacted, failed) = core.call("agent_compact", json!({"agent": "Helper"}), a.id);
+    assert!(!failed && compacted.starts_with("Sent /compact"), "{compacted}");
+    core.shows(helper.id, "/compact");
+    assert!(core.call("agent_clear", json!({"agent": "nobody"}), a.id).1);
 
     let (several, failed) = core.call("agent_close", json!({}), a.id);
     assert!(failed && several.contains("Bob") && several.contains("Helper"), "{several}");

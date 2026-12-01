@@ -20,6 +20,15 @@ final class CardTools: ToolProvider {
         ["type": "string", "description": "Which connected \(word), by name or id (as list_peers shows it). Needed only when several are connected."]
     }
 
+    private static func selfOr(_ what: String) -> [String: Any] {
+        ["type": "string", "description": "Which connected \(what), by name or id (as list_peers shows it). Leave out for yourself."]
+    }
+
+    /// The provider's own command to wipe or compact its conversation; Codex calls a fresh one `/new`.
+    static func contextCommand(provider: String, clear: Bool) -> String {
+        clear ? (provider == "codex" ? "/new" : "/clear") : "/compact"
+    }
+
     func tools(for caller: UUID) -> [ToolDefinition] {
         let agents = store.providers.map { "\($0.id) (\($0.title))" }.joined(separator: ", ")
         return [
@@ -35,6 +44,14 @@ final class CardTools: ToolProvider {
                 name: "agent_close",
                 description: "Ends an agent connected to you and removes its card from the board. Whatever it was doing stops; close only agents you no longer need.",
                 inputSchema: Self.schema(["agent": Self.which("agent")])),
+            ToolDefinition(
+                name: "agent_clear",
+                description: "Starts a fresh conversation for an agent connected to you, or for yourself: its context is wiped, as if the user typed the agent's clear command. It runs once the agent can take input.",
+                inputSchema: Self.schema(["agent": Self.selfOr("agent to clear")])),
+            ToolDefinition(
+                name: "agent_compact",
+                description: "Compacts the conversation of an agent connected to you, or your own: its context is summarized to free room, as if the user typed the agent's compact command. It runs once the agent can take input.",
+                inputSchema: Self.schema(["agent": Self.selfOr("agent to compact")])),
             ToolDefinition(
                 name: "terminal_open",
                 description: "Adds a plain terminal (the user's login shell, no command) as a runner card next to you, connected to you. Type into it with runner_input, read it with runner_logs, remove it with runner_close.",
@@ -82,6 +99,30 @@ final class CardTools: ToolProvider {
             return .text("Started agent “\(record.name)”\(worktree == me.worktree ? "" : " in \(worktree)"), connected to you. Tell it what to do with send_message.")
         case "agent_close":
             return await store.close(.agent, "agent", arguments["agent"], for: caller)
+        case "agent_clear", "agent_compact":
+            let address = (arguments["agent"] as? String)?.trimmingCharacters(in: .whitespaces) ?? ""
+            let me = store.record(caller).flatMap { $0.runner == nil ? $0 : nil }
+            let target: (id: UUID, name: String)
+            if let me, address.isEmpty || address == me.name || address == me.id.uuidString {
+                target = (me.id, me.name)
+            } else if address.isEmpty, me == nil {
+                return .error("Only agents on the board have a conversation to clear; give `agent`.")
+            } else {
+                let found = store.bus.peers(of: caller, kind: .agent)
+                let names = found.map(\.name).joined(separator: ", ")
+                guard !found.isEmpty else { return .error("No agent is connected to you.") }
+                guard let element = address.isEmpty ? (found.count == 1 ? found.first : nil) : findElement(address, among: found) else {
+                    return .error(address.isEmpty ? "Several are connected; say which: \(names)." : "No agent named “\(address)” is connected to you. Connected: \(names).")
+                }
+                target = (element.id, element.name)
+            }
+            guard let endpoint = store.agentEndpoints[target.id] else { return .error("“\(target.name)” isn't running.") }
+            if let reason = endpoint.programReason { return .error("“\(target.name)” can't take it now: \(reason).") }
+            let clear = name == "agent_clear"
+            let command = Self.contextCommand(provider: store.record(target.id)?.providerID ?? "", clear: clear)
+            endpoint.prompt(command)
+            let whom = target.id == caller ? "your" : "“\(target.name)”'s"
+            return .text("Sent \(command): \(whom) conversation will be \(clear ? "cleared" : "compacted") once it can take input.")
         case "postit_remove":
             return await store.close(.postIt, "post-it", arguments["postit"], for: caller)
         default:

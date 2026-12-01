@@ -81,6 +81,7 @@ final class BoardController {
     func togglePostItBold() { view?.postItEditor?.toggleBold() }
     func togglePostItUnderline() { view?.postItEditor?.toggleUnderline() }
     func addFileTree() { view?.addFileTree() }
+    func addChat() { view?.addChat() }
     func addImages() { view?.addImages() }
     func addVideos() { view?.addVideos() }
     /// The dialog that asks what a new runner runs is open.
@@ -145,12 +146,13 @@ struct Board: NSViewRepresentable {
     let browsers: BrowserStore
     let simulators: SimulatorStore
     let fileTrees: FileTreeStore
+    let chats: ChatStore
     let worktree: String
     var place = ProjectStore.Place(worktree: "")
     let controller: BoardController
 
     func makeNSView(context: Context) -> BoardView {
-        let view = BoardView(store: store, browsers: browsers, simulators: simulators, fileTrees: fileTrees)
+        let view = BoardView(store: store, browsers: browsers, simulators: simulators, fileTrees: fileTrees, chats: chats)
         controller.view = view
         view.controller = controller
         return view
@@ -198,6 +200,9 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
     fileprivate var touchCapture: UUID?
     fileprivate let fileTrees: FileTreeStore
     fileprivate var fileTreeCards: [UUID: FileTreeCardLayer] = [:]
+    fileprivate let chats: ChatStore
+    fileprivate var chatCards: [UUID: FileTreeCardLayer] = [:]
+    fileprivate var chatViews: [UUID: (host: FileTreeHost, content: NSView)] = [:]
     /// Cards standing for linked agents of other worktrees and hosts (see `AgentLinks`).
     fileprivate var relayCards: [UUID: FileTreeCardLayer] = [:]
     /// The SwiftUI files and file of each file tree card, over its content, and the bar that
@@ -385,11 +390,12 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
         var group: [UUID: CGRect]?
     }
 
-    init(store: AgentStore, browsers: BrowserStore, simulators: SimulatorStore, fileTrees: FileTreeStore) {
+    init(store: AgentStore, browsers: BrowserStore, simulators: SimulatorStore, fileTrees: FileTreeStore, chats: ChatStore) {
         self.store = store
         self.browsers = browsers
         self.simulators = simulators
         self.fileTrees = fileTrees
+        self.chats = chats
         presenter = MTLCreateSystemDefaultDevice().flatMap { TerminalPresenter(device: $0) }
         surface = presenter.map { SharedSurface(device: $0.device) }
         super.init(frame: .zero)
@@ -679,6 +685,14 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
         syncLayers()
     }
 
+    func addChat() {
+        let record = chats.add(to: worktree, on: store.host?.id, at: newCardOrigin(for: ChatStore.size))
+        appearing.insert(record.id)
+        bringIntoView(record.frame)
+        focusedID = record.id
+        syncLayers()
+    }
+
     func addFileTree() {
         let record = fileTrees.add(to: worktree, on: store.host?.id, at: newCardOrigin(for: FileTreeRecord.size))
         appearing.insert(record.id)
@@ -819,6 +833,7 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
         syncBrowsers(onScreen: onScreen, scale: renderScale)
         syncSimulators(onScreen: onScreen, scale: renderScale)
         syncFileTrees(scale: renderScale)
+        syncChats(scale: renderScale)
         syncEventSources(scale: renderScale)
         syncRelays(scale: renderScale)
         syncLinks(scale: renderScale)
@@ -971,14 +986,14 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
         store.agents(in: worktree).map { ($0.id, $0.frame) } + store.postIts(in: worktree).map { ($0.id, $0.frame) }
             + store.images(in: worktree).map { ($0.id, $0.frame) }
             + browsers.browsers(in: worktree, on: store.host?.id).map { ($0.id, $0.frame) } + localSimulators.map { ($0.id, $0.frame) }
-            + fileTrees.trees(in: worktree, on: store.host?.id).map { ($0.id, $0.frame) } + relays.map { ($0.id, $0.frame) }
+            + panels.map { ($0.id, $0.frame) } + relays.map { ($0.id, $0.frame) }
             + store.eventSources(in: worktree).map { ($0.id, $0.frame) }
     }
 
     /// The lines of this worktree, between any of its cards.
     private var worktreeConnections: [Connection] {
         store.connections(in: worktree, elements: Set(browsers.browsers(in: worktree, on: store.host?.id).map(\.id))
-            .union(localSimulators.map(\.id)).union(fileTrees.trees(in: worktree, on: store.host?.id).map(\.id)).union(relays.map(\.id))
+            .union(localSimulators.map(\.id)).union(panels.map(\.id)).union(relays.map(\.id))
             .union(eventPorts.keys).union(store.eventSources(in: worktree).map(\.id)))
     }
 
@@ -1419,7 +1434,12 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
     /// The topmost file tree card under a world point; their files float above every other card.
     fileprivate func fileTree(at point: CGPoint) -> FileTreeRecord? {
         guard eventSource(at: point) == nil else { return nil }
-        return fileTrees.trees(in: worktree, on: store.host?.id).last { $0.frame.contains(point) }
+        return panels.last { $0.frame.contains(point) }
+    }
+
+    /// File tree and chat cards: the same shape, hit-tested and moved alike.
+    private var panels: [FileTreeRecord] {
+        fileTrees.trees(in: worktree, on: store.host?.id) + chats.chats(in: worktree, on: store.host?.id)
     }
 
     /// The topmost post-it under a world point, unless a browser card covers it.
@@ -1447,7 +1467,8 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
     }
 
     private func frame(of id: UUID) -> CGRect? {
-        record(id)?.frame ?? store.postIt(id)?.frame ?? store.image(id)?.frame ?? browsers.record(id)?.frame ?? simulators.record(id)?.frame ?? fileTrees.record(id)?.frame
+        if let chat = chats.record(id) { return chat.frame }
+        return record(id)?.frame ?? store.postIt(id)?.frame ?? store.image(id)?.frame ?? browsers.record(id)?.frame ?? simulators.record(id)?.frame ?? fileTrees.record(id)?.frame
             ?? store.agentLinks?.relay(id)?.frame ?? store.eventSource(id)?.frame ?? eventPorts[id]
     }
 
@@ -2009,6 +2030,8 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
                 simulators.remove(id)
             } else if fileTrees.record(id) != nil {
                 fileTrees.remove(id)
+            } else if chats.record(id) != nil {
+                chats.remove(id)
             } else if store.eventSource(id) != nil {
                 store.removeEventSource(id)
             } else if let links = store.agentLinks, let link = links.links.first(where: { $0.ends.contains { $0.relay == id } }) {
@@ -2230,6 +2253,7 @@ extension BoardView {
         }
         cards += localSimulators.map { ($0.id, Card(kind: .simulator, name: $0.name, frame: $0.frame, device: $0.deviceType)) }
         cards += fileTrees.trees(in: worktree, on: host).map { ($0.id, Card(kind: .fileTree, name: $0.name, frame: $0.frame)) }
+        cards += chats.chats(in: worktree, on: host).map { ($0.id, Card(kind: .chat, name: $0.name, frame: $0.frame)) }
         return CanvasTemplate(cards: cards.map(\.1), lines: CanvasTemplate.lines(worktreeConnections, among: cards.map(\.0)))
     }
 
@@ -2267,6 +2291,10 @@ extension BoardView {
             case .fileTree:
                 let record = fileTrees.add(to: worktree, on: host, at: card.frame.origin)
                 fileTrees.setFrame(card.frame, for: record.id, persist: true)
+                return record.id
+            case .chat:
+                let record = chats.add(to: worktree, on: host, at: card.frame.origin)
+                chats.setFrame(card.frame, for: record.id, persist: true)
                 return record.id
             }
         }
@@ -2531,6 +2559,8 @@ extension BoardView {
             store.setImageFrame(frame, for: id, persist: persist)
         } else if fileTrees.record(id) != nil {
             fileTrees.setFrame(frame, for: id, persist: persist)
+        } else if chats.record(id) != nil {
+            chats.setFrame(frame, for: id, persist: persist)
         } else if store.eventSource(id) != nil {
             store.setEventSourceFrame(frame, for: id, persist: persist)
         } else if browsers.record(id) != nil {
@@ -3607,11 +3637,12 @@ extension BoardView {
 
     fileprivate func fileTreeMouseDown(_ record: FileTreeRecord, at location: CGPoint, point: CGPoint) {
         focusedID = record.id
-        fileTrees.raise(record.id)
+        let isChat = chats.record(record.id) != nil
+        if isChat { chats.raise(record.id) } else { fileTrees.raise(record.id) }
         let frame = record.frame
         let handle = CardMetrics.resizeHandle / zoom
         if CardMetrics.close(of: frame).target(zoom: zoom).contains(location) {
-            fileTrees.remove(record.id)
+            if isChat { chats.remove(record.id) } else { fileTrees.remove(record.id) }
             focusedID = nil
             hoveredClose = nil
         } else if location.x > frame.maxX - handle && location.y > frame.maxY - handle {
@@ -3619,6 +3650,58 @@ extension BoardView {
         } else {
             // The title bar and the card's margins move it.
             interaction = Interaction(id: record.id, kind: .move, start: point, frame: frame)
+        }
+    }
+}
+
+// MARK: Chats
+
+extension BoardView {
+    /// Chat cards sit with the file trees: the card's chrome, with the SwiftUI conversation over its content.
+    fileprivate func syncChats(scale: CGFloat) {
+        let records = chats.chats(in: worktree, on: store.host?.id)
+        let ids = Set(records.map(\.id))
+        for (id, card) in chatCards where !ids.contains(id) {
+            card.removeFromSuperlayer()
+            chatCards[id] = nil
+        }
+        for (id, views) in chatViews where !ids.contains(id) {
+            views.content.removeFromSuperview()
+            chatViews[id] = nil
+        }
+        let below = CGFloat(store.agents(in: worktree).count + store.postIts(in: worktree).count + store.images(in: worktree).count
+            + browsers.browsers(in: worktree, on: store.host?.id).count + localSimulators.count
+            + fileTrees.trees(in: worktree, on: store.host?.id).count)
+        for (index, record) in records.enumerated() {
+            let card = chatCards[record.id] ?? {
+                let card = FileTreeCardLayer()
+                chatCards[record.id] = card
+                cardsLayer.addSublayer(card)
+                if appearing.remove(record.id) != nil { card.animateAppearance() }
+                return card
+            }()
+            card.zPosition = below + CGFloat(index)
+            card.update(frame: record.frame, name: record.name, focused: highlighted(record.id), closeHovered: hoveredClose == record.id,
+                        scale: scale, icon: .symbol("bubble.left.and.bubble.right", color: Theme.Hex.inkMuted))
+            let lit: Int? = if let linkDrag {
+                linkDrag.from == record.id ? linkDrag.side.rawValue : linkDrag.target == record.id ? linkDrag.targetSide?.rawValue : nil
+            } else {
+                record.id == hoveredCard ? hoveredHandle : nil
+            }
+            card.updateHandles(visible: linkDrag != nil || record.id == hoveredCard, hovered: lit, linkTarget: linkDrag?.target == record.id)
+
+            let views = chatViews[record.id] ?? {
+                let host = FileTreeHost()
+                let content = NSHostingView(rootView: Zoomed(host: host) { ChatView(chats: chats, id: record.id) })
+                let views = (host: host, content: content as NSView)
+                chatViews[record.id] = views
+                return views
+            }()
+            if views.content.superview == nil { addSubview(views.content) }
+            let content = CardMetrics.content(of: record.frame)
+            if views.host.size != content.size { views.host.size = content.size }
+            if views.host.zoom != zoom { views.host.zoom = zoom }
+            views.content.frame = screen(content)
         }
     }
 }

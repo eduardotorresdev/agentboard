@@ -696,14 +696,14 @@ impl BoardView<'_> {
         }
     }
 
-    fn unavailable_reason(&self, id: Uuid) -> Option<String> {
+    pub(crate) fn unavailable_reason(&self, id: Uuid) -> Option<String> {
         let queued = self.agent_endpoints.get(&id).map_or(0, |endpoint| endpoint.outbox.len());
         self.program_reason(id).map(str::to_string).or_else(|| (queued >= AgentEndpoint::MAX_QUEUED).then(|| format!("it already has {} messages waiting", AgentEndpoint::MAX_QUEUED)))
     }
 
     /// What the user wrote in the card's composer, typed in as their own prompt. One it can't
     /// take goes back to the board, which puts it back in the composer.
-    fn prompt(&mut self, id: Uuid, text: &str) {
+    pub(crate) fn prompt(&mut self, id: Uuid, text: &str) {
         let text = text.trim();
         let Some(queued) = self.agent_endpoints.get(&id).map(|endpoint| endpoint.outbox.len()) else { return };
         if text.is_empty() {

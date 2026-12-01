@@ -819,3 +819,12 @@
 "Stops this card and everything it started to free its memory." = "Para este card e tudo que ele iniciou para liberar a memória.";
 "Hide details" = "Ocultar detalhes";
 "Show details" = "Mostrar detalhes";
+
+/* Chat cards */
+"Chat" = "Bate-papo";
+"Add chat" = "Adicionar bate-papo";
+"Talk to the agents you connect, one tab each, with pictures and links." = "Converse com os agentes que você conectar, uma aba para cada, com imagens e links.";
+"Connect agents to this card to talk to them here." = "Conecte agentes a este cartão para conversar com eles aqui.";
+"Shows this agent's conversation and sends to it." = "Mostra a conversa deste agente e envia para ele.";
+"1 chat" = "1 bate-papo";
+"%lld chats" = "%lld bate-papos";

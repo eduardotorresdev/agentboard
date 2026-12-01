@@ -56,6 +56,7 @@ extension SearchEntry {
                 ElementKind.browser.rawValue: (L("Browser"), "globe"),
                 ElementKind.simulator.rawValue: (L("Simulator"), "iphone"),
                 ElementKind.fileTree.rawValue: (L("File tree"), "folder"),
+                ElementKind.chat.rawValue: (L("Chat"), "bubble.left.and.bubble.right"),
             ]
             for element in agents.elements() where element.organization == nil || element.organization == organization {
                 guard let (kind, symbol) = kinds[element.kind] else { continue }

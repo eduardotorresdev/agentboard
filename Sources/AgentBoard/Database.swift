@@ -104,6 +104,15 @@ final class Database {
                 width REAL NOT NULL, height REAL NOT NULL,
                 organization TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS chats (
+                id TEXT PRIMARY KEY,
+                worktree TEXT NOT NULL,
+                name TEXT NOT NULL,
+                x REAL NOT NULL, y REAL NOT NULL,
+                width REAL NOT NULL, height REAL NOT NULL,
+                organization TEXT NOT NULL,
+                host TEXT
+            );
             CREATE TABLE IF NOT EXISTS host_pins (
                 host TEXT PRIMARY KEY,
                 key TEXT NOT NULL,
@@ -446,8 +455,9 @@ final class Database {
     }
 
     /// File tree cards from before the cores kept them (see `FileTreeStore.migrate`).
-    func fileTrees() throws -> [StoredFileTree] {
-        let stmt = try prepare("SELECT id, worktree, name, x, y, width, height, organization, host FROM file_trees ORDER BY rowid")
+    /// Chat cards share the file tree's shape, in the `chats` table.
+    func fileTrees(table: String = "file_trees") throws -> [StoredFileTree] {
+        let stmt = try prepare("SELECT id, worktree, name, x, y, width, height, organization, host FROM \(table) ORDER BY rowid")
         defer { sqlite3_finalize(stmt) }
         var result: [StoredFileTree] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
@@ -464,9 +474,9 @@ final class Database {
         return result
     }
 
-    func saveFileTree(_ stored: StoredFileTree) throws {
+    func saveFileTree(_ stored: StoredFileTree, table: String = "file_trees") throws {
         let tree = stored.record
-        let stmt = try prepare("INSERT OR REPLACE INTO file_trees (id, worktree, name, x, y, width, height, organization, host) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        let stmt = try prepare("INSERT OR REPLACE INTO \(table) (id, worktree, name, x, y, width, height, organization, host) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
         defer { sqlite3_finalize(stmt) }
         bind(stmt, 1, tree.id.uuidString)
         bind(stmt, 2, tree.worktree)
@@ -479,8 +489,8 @@ final class Database {
         guard sqlite3_step(stmt) == SQLITE_DONE else { throw error() }
     }
 
-    func deleteFileTree(id: UUID) throws {
-        let stmt = try prepare("DELETE FROM file_trees WHERE id = ?")
+    func deleteFileTree(id: UUID, table: String = "file_trees") throws {
+        let stmt = try prepare("DELETE FROM \(table) WHERE id = ?")
         defer { sqlite3_finalize(stmt) }
         bind(stmt, 1, id.uuidString)
         guard sqlite3_step(stmt) == SQLITE_DONE else { throw error() }

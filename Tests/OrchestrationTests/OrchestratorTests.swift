@@ -171,6 +171,11 @@ struct OrchestratorTests {
         #expect(opened.text == "Opened terminal “terminal”, connected to you.")
         #expect(await core.card(named: "terminal")?.runner?.isShell == true)
 
+        let compacted = try await call("agent_compact", ["agent": "Helper"], as: a.id, on: core)
+        #expect(!compacted.isError && compacted.text.hasPrefix("Sent /compact"), "\(compacted.text)")
+        try await waitUntil { core.screen(helper.id).contains("/compact") }
+        #expect(try await call("agent_clear", ["agent": "nobody"], as: a.id, on: core).isError)
+
         let closed = try await call("agent_close", as: a.id, on: core)
         #expect(closed.text == "Removed “Helper” (agent).")
         #expect(await core.card(named: "Helper") == nil)

@@ -11,7 +11,7 @@ struct ImageMarksTests {
         defer { try? FileManager.default.removeItem(at: folder) }
         let store = AgentStore(database: folder.appendingPathComponent("cards.sqlite"), connect: { .failure(.noCore) })
         let board = BoardView(store: store, browsers: BrowserStore(database: nil), simulators: SimulatorStore(database: nil),
-                              fileTrees: FileTreeStore(database: nil))
+                              fileTrees: FileTreeStore(database: nil), chats: ChatStore(database: nil))
         let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1600, height: 1000), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         defer { window.close() }

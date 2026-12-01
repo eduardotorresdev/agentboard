@@ -11,6 +11,7 @@ public struct ElementKind: RawRepresentable, Hashable, Sendable {
     public static let simulator = ElementKind(rawValue: "simulator")
     public static let postIt = ElementKind(rawValue: "postit")
     public static let fileTree = ElementKind(rawValue: "filetree")
+    public static let chat = ElementKind(rawValue: "chat")
     public static let image = ElementKind(rawValue: "image")
     public static let video = ElementKind(rawValue: "video")
     /// One channel of an event source (a local webhook).

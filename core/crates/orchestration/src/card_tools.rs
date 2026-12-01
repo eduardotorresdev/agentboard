@@ -17,6 +17,19 @@ fn which(word: &str) -> Value {
     json!({"type": "string", "description": format!("Which connected {word}, by name or id (as list_peers shows it). Needed only when several are connected.")})
 }
 
+fn self_or(what: &str) -> Value {
+    json!({"type": "string", "description": format!("Which connected {what}, by name or id (as list_peers shows it). Leave out for yourself.")})
+}
+
+/// The provider's own command to wipe or compact its conversation; Codex calls a fresh one `/new`.
+fn context_command(provider: &str, clear: bool) -> &'static str {
+    match (provider, clear) {
+        ("codex", true) => "/new",
+        (_, true) => "/clear",
+        (_, false) => "/compact",
+    }
+}
+
 impl<'a> ToolProvider<Turn<'a>> for CardTools {
     fn tools(&self, turn: &mut Turn<'a>, _caller: Uuid) -> Vec<ToolDefinition> {
         let ids: Vec<&str> = turn.providers.iter().map(|provider| provider.id()).collect();
@@ -38,6 +51,16 @@ impl<'a> ToolProvider<Turn<'a>> for CardTools {
                 "agent_close",
                 "Ends an agent connected to you and removes its card from the board. Whatever it was doing stops; close only agents you no longer need.",
                 schema(json!({"agent": which("agent")}), &[]),
+            ),
+            ToolDefinition::with_schema(
+                "agent_clear",
+                "Starts a fresh conversation for an agent connected to you, or for yourself: its context is wiped, as if the user typed the agent's clear command. It runs once the agent can take input.",
+                schema(json!({"agent": self_or("agent to clear")}), &[]),
+            ),
+            ToolDefinition::with_schema(
+                "agent_compact",
+                "Compacts the conversation of an agent connected to you, or your own: its context is summarized to free room, as if the user typed the agent's compact command. It runs once the agent can take input.",
+                schema(json!({"agent": self_or("agent to compact")}), &[]),
             ),
             ToolDefinition::with_schema(
                 "terminal_open",
@@ -85,6 +108,28 @@ fn answer(turn: &mut Turn, name: &str, arguments: &Map<String, Value>, caller: U
             let element = connected(turn, &ElementKind::agent(), "agent", arguments.get("agent"), caller)?;
             turn.remove(element.id, None);
             Ok(format!("Ended {} and removed its card.", element.name))
+        }
+        "agent_clear" | "agent_compact" => {
+            let given = arguments.get("agent").and_then(Value::as_str).map(|address| address.trim_matches(is_inline_space)).filter(|address| !address.is_empty());
+            let me = turn.record(caller).filter(|me| me.runner.is_none()).map(|me| (me.id, me.name.clone()));
+            let (id, card_name) = match (given, me) {
+                (None, Some(me)) => me,
+                (Some(address), Some(me)) if address == me.1 || address == me.0.to_string() => me,
+                (None, None) => return Err("Only agents on the board have a conversation to clear; give `agent`.".to_string()),
+                _ => {
+                    let element = connected(turn, &ElementKind::agent(), "agent", arguments.get("agent"), caller)?;
+                    (element.id, element.name)
+                }
+            };
+            let provider = turn.record(id).map(|record| record.provider_id.clone()).unwrap_or_default();
+            if let Some(reason) = turn.board.unavailable_reason(id) {
+                return Err(format!("{} can't take it now: {reason}.", BoardName::quoted(&card_name)));
+            }
+            let clear = name == "agent_clear";
+            let command = context_command(&provider, clear);
+            turn.board.prompt(id, command);
+            let whom = if id == caller { "your".to_string() } else { format!("{}'s", BoardName::quoted(&card_name)) };
+            Ok(format!("Sent {command}: {whom} conversation will be {} once it can take input.", if clear { "cleared" } else { "compacted" }))
         }
         "element_connect" => {
             let (a, b) = (on_board(turn, arguments.get("a"), caller)?, on_board(turn, arguments.get("b"), caller)?);

@@ -20,7 +20,8 @@ signal(SIGPIPE, SIG_IGN)
 
 func emit(_ object: [String: Any]) {
     guard let data = try? JSONSerialization.data(withJSONObject: object) else { return }
-    FileHandle.standardOutput.write(data + Data("\n".utf8))
+    // The throwing write: the board closing the pipe first would make `write(_:)` raise and abort.
+    try? FileHandle.standardOutput.write(contentsOf: data + Data("\n".utf8))
 }
 
 struct Failure: Error {

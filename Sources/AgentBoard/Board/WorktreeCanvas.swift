@@ -8,6 +8,7 @@ struct WorktreeCanvas: View {
     let browsers: BrowserStore
     let simulators: SimulatorStore
     let fileTrees: FileTreeStore
+    let chats: ChatStore
     let worktree: Worktree
     let board: BoardController
     /// The user's own board shows its title where a worktree shows its branch, and has no files to browse.
@@ -23,7 +24,7 @@ struct WorktreeCanvas: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             SkyCanvas()
-            Board(store: agents, browsers: browsers, simulators: simulators, fileTrees: fileTrees, worktree: worktree.path, place: place, controller: board)
+            Board(store: agents, browsers: browsers, simulators: simulators, fileTrees: fileTrees, chats: chats, worktree: worktree.path, place: place, controller: board)
             if let notice {
                 EmptyCanvas(symbol: "exclamationmark.triangle", title: L("Your agents can't be shown"), message: notice) { EmptyView() }
                     .padding(.leading, board.leadingInset)
@@ -132,6 +133,7 @@ struct WorktreeCanvas: View {
             && browsers.browsers(in: worktree.path, on: worktree.host).isEmpty
             && simulators.simulators(in: worktree.path, on: worktree.host).isEmpty
             && fileTrees.trees(in: worktree.path, on: worktree.host).isEmpty
+            && chats.chats(in: worktree.path, on: worktree.host).isEmpty
     }
 }
 
@@ -177,6 +179,11 @@ private struct CanvasToolbar: View {
                 .fixedSize()
                 .accessibilityLabel(L("Add event source"))
                 .help(L("A local webhook: programs on this Mac post events to it, and its channels wake the agents you draw lines to."))
+            Button { board.addChat() } label: { Image(systemName: "bubble.left.and.bubble.right") }
+                .buttonStyle(ToolbarButtonStyle(icon: true))
+                .fixedSize()
+                .accessibilityLabel(L("Add chat"))
+                .help(L("Talk to the agents you connect, one tab each, with pictures and links."))
             if hasFiles {
                 Button { board.addFileTree() } label: { Image(systemName: "folder") }
                     .buttonStyle(ToolbarButtonStyle(icon: true))

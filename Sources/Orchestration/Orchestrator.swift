@@ -820,7 +820,7 @@ final class AgentEndpoint: MessageEndpoint {
     var board: String? { store?.record(id).map { boardKey($0.worktree, $0.organizationID) } }
 
     /// Why its program can't take a prompt, or nil.
-    private var programReason: String? {
+    var programReason: String? {
         switch store?.session(id)?.state {
         case .running: nil
         case .starting: "it is still starting"

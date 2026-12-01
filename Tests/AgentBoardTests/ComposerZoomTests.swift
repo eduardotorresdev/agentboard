@@ -25,7 +25,7 @@ struct ComposerZoomTests {
             let store = AgentStore(database: folder.appendingPathComponent("cards.sqlite"),
                                    connect: { Thread.sleep(forTimeInterval: 120); return .failure(.noCore) })
             let board = BoardView(store: store, browsers: BrowserStore(database: nil), simulators: SimulatorStore(database: nil),
-                                  fileTrees: FileTreeStore(database: nil))
+                                  fileTrees: FileTreeStore(database: nil), chats: ChatStore(database: nil))
             window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1600, height: 1000), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.contentView = board
