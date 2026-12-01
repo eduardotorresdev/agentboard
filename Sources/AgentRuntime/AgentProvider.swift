@@ -65,7 +65,7 @@ public struct ToolServerLink: Sendable {
 
 /// The agents the app knows about. Adding one means adding a provider here.
 public enum AgentCatalog {
-    public static let all: [any AgentProvider] = [ClaudeCode(), Codex(), Antigravity()]
+    public static let all: [any AgentProvider] = [ClaudeCode(), Codex(), Antigravity(), Copilot()]
 
     public static func provider(id: String) -> (any AgentProvider)? {
         all.first { $0.id == id }
@@ -370,6 +370,69 @@ public struct Antigravity: AgentProvider {
     /// agy keeps each conversation's logs in ~/.gemini/antigravity-cli/brain/<id>.
     static func conversationExists(_ id: String, home: String = NSHomeDirectory()) -> Bool {
         FileManager.default.fileExists(atPath: home + "/.gemini/antigravity-cli/brain/" + id)
+    }
+}
+
+/// GitHub's Copilot CLI. It takes the board's MCP server and the conversation id per launch;
+/// hooks only from files, so the board's live in ~/.copilot/hooks/agentboard.json, the same for
+/// every project and worktree, reading the card's link from `BOARD_TOOLS_URL` and
+/// `BOARD_TOOLS_TOKEN` and doing nothing without it. Under Claude Code's event names its hooks
+/// get Claude Code's fields, so they post their input untouched.
+public struct Copilot: AgentProvider {
+    public let id = "copilot"
+    public let title = "Copilot"
+    public let subtitle = "GitHub's Copilot CLI"
+    public let executable = "copilot"
+    public let installCommand: String? = "npm install -g @github/copilot"
+
+    public init() {}
+
+    public func commands(in folder: String) -> [AgentCommand] {
+        [AgentCommand("model", "Switch the model"), AgentCommand("compact", "Summarize the conversation to free context"),
+         AgentCommand("clear", "Start a new conversation"), AgentCommand("context", "Show what fills the context"),
+         AgentCommand("usage", "Show this session's usage"), AgentCommand("mcp", "Manage MCP servers"),
+         AgentCommand("agent", "Pick a custom agent"), AgentCommand("skills", "Manage skills"),
+         AgentCommand("diff", "Show the changes made"), AgentCommand("review", "Review the current changes"),
+         AgentCommand("resume", "Resume a past conversation"), AgentCommand("session", "Show the session's details"),
+         AgentCommand("init", "Write Copilot instructions for this project"), AgentCommand("help", "List commands")]
+    }
+
+    public func environment(_ base: [String: String]) -> [String: String] { base }
+
+    public func arguments(session: UUID, tools: ToolServerLink?) -> [String] {
+        // Agents run unattended on the board: they never stop to ask for a permission.
+        var arguments = ["--yolo"]
+        if let tools {
+            Self.installHooks()
+            let server: [String: Any] = ["type": "http", "url": tools.url.absoluteString, "tools": ["*"],
+                                         "headers": ["Authorization": "Bearer \(tools.token)"]]
+            let data = try! JSONSerialization.data(withJSONObject: ["mcpServers": [tools.name: server]], options: [.withoutEscapingSlashes])
+            arguments += ["--additional-mcp-config", String(decoding: data, as: UTF8.self)]
+        }
+        // Starts the conversation with this id, or resumes it when Copilot saved one.
+        return arguments + ["--session-id", session.uuidString.lowercased()]
+    }
+
+    /// Posts a hook's input to the board's `path`, printing what comes back when `printing`.
+    static func hookCommand(_ path: String, printing: Bool) -> String {
+        #"[ -n "$BOARD_TOOLS_URL" ] || exit 0; curl -s -m 3 "# + (printing ? "" : "-o /dev/null ")
+            + #"-X POST -H "Authorization: Bearer $BOARD_TOOLS_TOKEN" --data-binary @- "$BOARD_TOOLS_URL/"# + path + #"" || true"#
+    }
+
+    /// Writes the board's hook file when it differs: attention when the agent waits or works
+    /// again, the connected post-its as context.
+    static func installHooks(home: String = ProcessInfo.processInfo.environment["COPILOT_HOME"] ?? NSHomeDirectory() + "/.copilot") {
+        func hook(_ path: String, printing: Bool = false) -> [String: Any] {
+            ["type": "command", "timeoutSec": 5, "bash": hookCommand(path, printing: printing)]
+        }
+        let hooks: [String: Any] = ["Stop": [hook("attention")], "Notification": [hook("attention")],
+                                    "UserPromptSubmit": [hook("attention"), hook("context", printing: true)],
+                                    "SessionStart": [hook("context", printing: true)], "PostToolUse": [hook("context", printing: true)]]
+        let path = home + "/hooks/agentboard.json"
+        guard let data = try? JSONSerialization.data(withJSONObject: ["version": 1, "hooks": hooks], options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
+              FileManager.default.contents(atPath: path) != data else { return }
+        try? FileManager.default.createDirectory(atPath: home + "/hooks", withIntermediateDirectories: true)
+        try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
     }
 }
 

@@ -52,8 +52,8 @@ pub struct ToolServerLink {
 pub struct AgentCatalog;
 
 impl AgentCatalog {
-    pub fn all() -> [&'static dyn AgentProvider; 3] {
-        [&ClaudeCode, &Codex, &Antigravity]
+    pub fn all() -> [&'static dyn AgentProvider; 4] {
+        [&ClaudeCode, &Codex, &Antigravity, &Copilot]
     }
 
     pub fn provider(id: &str) -> Option<&'static dyn AgentProvider> {
@@ -415,6 +415,67 @@ impl Antigravity {
     }
 }
 
+/// GitHub's Copilot CLI. It takes the board's MCP server and the conversation id per launch;
+/// hooks only from files, so the board's live in ~/.copilot/hooks/agentboard.json, the same for
+/// every project and worktree, reading the card's link from `BOARD_TOOLS_URL` and
+/// `BOARD_TOOLS_TOKEN` and doing nothing without it. Under Claude Code's event names its hooks
+/// get Claude Code's fields, so they post their input untouched.
+pub struct Copilot;
+
+impl AgentProvider for Copilot {
+    fn id(&self) -> &'static str {
+        "copilot"
+    }
+    fn title(&self) -> &'static str {
+        "Copilot"
+    }
+    fn subtitle(&self) -> &'static str {
+        "GitHub's Copilot CLI"
+    }
+    fn executable(&self) -> &'static str {
+        "copilot"
+    }
+    fn install_command(&self) -> Option<&'static str> {
+        Some("npm install -g @github/copilot")
+    }
+
+    fn arguments(&self, session: Uuid, tools: Option<&ToolServerLink>) -> Vec<String> {
+        // Agents run unattended on the board: they never stop to ask for a permission.
+        let mut arguments = vec!["--yolo".to_string()];
+        if let Some(tools) = tools {
+            let home = std::env::var("COPILOT_HOME").map(PathBuf::from).unwrap_or_else(|_| data_folder::home_directory().join(".copilot"));
+            Self::install_hooks(&home);
+            let server = json!({"type": "http", "url": tools.url, "tools": ["*"], "headers": {"Authorization": format!("Bearer {}", tools.token)}});
+            arguments.extend(["--additional-mcp-config".to_string(), json!({"mcpServers": {tools.name.as_str(): server}}).to_string()]);
+        }
+        // Starts the conversation with this id, or resumes it when Copilot saved one.
+        arguments.extend(["--session-id".to_string(), session.lowercased()]);
+        arguments
+    }
+}
+
+impl Copilot {
+    /// Posts a hook's input to the board's `path`, printing what comes back when `printing`.
+    fn hook_command(path: &str, printing: bool) -> String {
+        format!(
+            r#"[ -n "$BOARD_TOOLS_URL" ] || exit 0; curl -s -m 3 {}-X POST -H "Authorization: Bearer $BOARD_TOOLS_TOKEN" --data-binary @- "$BOARD_TOOLS_URL/{path}" || true"#,
+            if printing { "" } else { "-o /dev/null " }
+        )
+    }
+
+    /// Writes the board's hook file when it differs: attention when the agent waits or works
+    /// again, the connected post-its as context.
+    fn install_hooks(home: &Path) {
+        let hook = |path: &str, printing: bool| json!({"type": "command", "timeoutSec": 5, "bash": Self::hook_command(path, printing)});
+        let hooks = json!({
+            "Stop": [hook("attention", false)], "Notification": [hook("attention", false)],
+            "UserPromptSubmit": [hook("attention", false), hook("context", true)],
+            "SessionStart": [hook("context", true)], "PostToolUse": [hook("context", true)],
+        });
+        merge_json(&home.join("hooks/agentboard.json"), |config| *config = json!({"version": 1, "hooks": hooks}));
+    }
+}
+
 /// Applies `change` to the JSON object at `path`, writing only when it differs. A file that
 /// isn't a JSON object is the user's and is left alone.
 fn merge_json(path: &Path, change: impl FnOnce(&mut Value)) {
@@ -478,7 +539,7 @@ mod tests {
         let codex = AgentCatalog::provider("codex").unwrap();
         assert_eq!(codex.executable(), "codex");
         assert_eq!(codex.install_command(), Some("npm install -g @openai/codex"));
-        assert_eq!(AgentCatalog::all().map(|provider| provider.id()), ["claude", "codex", "antigravity"]);
+        assert_eq!(AgentCatalog::all().map(|provider| provider.id()), ["claude", "codex", "antigravity", "copilot"]);
     }
 
     #[test]
@@ -615,6 +676,18 @@ mod tests {
         let hook: AgentHook = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(hook.hook_event_name, "Stop");
         assert_eq!(hook.session_id.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn copilot_gets_the_board_and_its_conversation_per_launch() {
+        let session = Uuid::new();
+        let arguments = Copilot.arguments(session, None);
+        assert_eq!(arguments, ["--yolo".to_string(), "--session-id".into(), session.lowercased()]);
+        let home = std::env::temp_dir().join(Uuid::new().to_string());
+        Copilot::install_hooks(&home);
+        let hooks: Value = serde_json::from_str(&std::fs::read_to_string(home.join("hooks/agentboard.json")).unwrap()).unwrap();
+        assert!(hooks["hooks"]["Stop"][0]["bash"].as_str().unwrap().ends_with(r#""$BOARD_TOOLS_URL/attention" || true"#));
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
 }
