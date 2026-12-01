@@ -1297,6 +1297,8 @@ impl Turn<'_> {
                 "Browsers and simulators live"
             } else if name.starts_with("simulator_") {
                 "Simulators run"
+            } else if name.starts_with("chat_") {
+                "Chats live"
             } else {
                 "Browsers run"
             };

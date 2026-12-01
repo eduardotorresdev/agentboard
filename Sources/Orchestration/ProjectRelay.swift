@@ -1,7 +1,7 @@
 import Connections
 import Foundation
 
-/// The project tools, listed by the core and run by a board: projects live in the board's
+/// The project tools and `chat_send`, listed by the core and run by a board: projects live in the board's
 /// sidebar (see `Orchestrator.relay`). With no board open, a call says so.
 @MainActor
 final class ProjectRelay: ToolProvider {
@@ -28,6 +28,13 @@ final class ProjectRelay: ToolProvider {
                     "path": ["type": "string", "description": "Absolute folder instead of `name`."],
                     "clone": ["type": "string", "description": "Repository URL to clone."],
                 ] as [String: Any], "required": [String]()]),
+            ToolDefinition(
+                name: "chat_send",
+                description: "Writes to a chat card connected to you, where the user reads it formatted as markdown (headings, lists, code, links). When a message comes from a chat, answer it with this, not in your terminal; keep it short and readable. `chat` names the card, needed only when more than one is connected to you.",
+                inputSchema: ["type": "object", "properties": [
+                    "text": ["type": "string", "description": "The message, in markdown."],
+                    "chat": ["type": "string", "description": "Name or id of the chat card."],
+                ] as [String: Any], "required": ["text"]]),
         ]
     }
 

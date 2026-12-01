@@ -113,6 +113,8 @@ final class AgentStore {
     @ObservationIgnored private var replacedCore = false
     /// Runs the browser tools agents call through the core.
     @ObservationIgnored var browserTools: BrowserTools?
+    /// Runs `chat_` tools: chat cards live on this Mac's board.
+    @ObservationIgnored var chatTools: ((String, [String: Any], UUID) -> ToolResult)?
     /// Runs the simulator tools agents call through the core.
     @ObservationIgnored var simulatorTools: SimulatorTools?
     @ObservationIgnored var projectTools: ProjectTools?
@@ -474,7 +476,8 @@ final class AgentStore {
         case .toolCall(let call, let name, let arguments, let caller):
             let parsed = (try? JSONSerialization.jsonObject(with: arguments)) as? [String: Any] ?? [:]
             Task {
-                let result: ToolResult? = name.hasPrefix("board_") ? await removalCall(name, parsed)
+                let result: ToolResult? = name.hasPrefix("chat_") ? chatTools?(name, parsed, caller)
+                    : name.hasPrefix("board_") ? await removalCall(name, parsed)
                     : name.hasPrefix("project_") || name.hasPrefix("worktree_") || name.hasPrefix("host_")
                     ? await projectTools?.call(name, arguments: parsed, caller: caller)
                     : name.hasPrefix("simulator_") ? await simulatorTools?.call(name, arguments: parsed, caller: caller)

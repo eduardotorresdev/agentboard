@@ -174,14 +174,6 @@ enum ComposerDrafts {
     /// Posted with the agent's id as object when its composer grows or shrinks a line.
     static let linesChanged = Notification.Name("ComposerLinesChanged")
 
-    /// Attaches files to the agent's composer as if they were dropped on it.
-    static func attach(_ urls: [URL], to id: UUID) {
-        let board = NSPasteboard(name: .init("AgentBoardComposerAttach"))
-        board.clearContents()
-        board.writeObjects(urls as [NSURL])
-        _ = views[id]?.attach(from: board)
-    }
-
     /// Puts the cursor in the agent's composer; false when it has none on screen.
     @discardableResult
     static func focus(_ id: UUID) -> Bool {
@@ -554,7 +546,7 @@ final class ComposerTextView: NSTextView, NSTextViewDelegate {
 
     /// Copied or dropped files (or a picture with no text) go in as their paths on the agent's
     /// machine, copied to its host first, instead of the bare file name a text view would paste.
-    fileprivate func attach(from pasteboard: NSPasteboard) -> Bool {
+    private func attach(from pasteboard: NSPasteboard) -> Bool {
         guard let store, Self.takesAttachment(from: pasteboard) else { return false }
         let sources = AgentStore.attachments(on: pasteboard)
         Task { @MainActor [weak self, agent] in

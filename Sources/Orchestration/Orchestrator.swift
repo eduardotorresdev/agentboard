@@ -515,7 +515,7 @@ public final class Orchestrator: CoreService {
     func relay(_ name: String, arguments: [String: Any], caller: UUID) async -> ToolResult {
         guard let board = boards.first(where: toolBoards.contains) else {
             let place = name.hasPrefix("project_") || name.hasPrefix("worktree_") || name.hasPrefix("host_") ? "Projects live"
-                : name.hasPrefix("simulator_") ? "Simulators run" : name == "board_move" ? "Browsers and simulators live" : name.hasPrefix("board_") ? "The user confirms removals" : "Browsers run"
+                : name.hasPrefix("simulator_") ? "Simulators run" : name.hasPrefix("chat_") ? "Chats live" : name == "board_move" ? "Browsers and simulators live" : name.hasPrefix("board_") ? "The user confirms removals" : "Browsers run"
             return .error("\(place) in the board, which isn't open right now. Ask the user to open it, then try again.")
         }
         let data = (try? JSONSerialization.data(withJSONObject: arguments)) ?? Data("{}".utf8)

@@ -3,65 +3,29 @@ import Orchestration
 import SwiftUI
 
 /// A chat card's content, laid out like a messaging app: who you talk to on top, the
-/// conversation as bubbles, and the agent's composer with an attach button below.
+/// conversation as bubbles, and a field with an attach button below. Agents answer with
+/// `chat_send`, so only what they mean for the user shows here.
 struct ChatView: View {
     let chats: ChatStore
     let id: UUID
     @State private var selected: UUID?
-    @State private var messages: [ChatMessage] = []
-    /// Bumped when a composer grows or shrinks, to read its height again.
-    @State private var composerLines = 0
+    @State private var draft = ""
+    @State private var notice: String?
+    @FocusState private var focused: Bool
 
     var body: some View {
         let agents = chats.connectedAgents(of: id)
-        let current = agents.first { $0.id == selected } ?? agents.first
-        let _ = composerLines
         VStack(spacing: 0) {
-            if agents.isEmpty {
+            if let current = agents.first(where: { $0.id == selected }) ?? agents.first {
+                header(current, agents: agents)
+                conversation(with: current.id)
+                composer(to: current.id)
+            } else {
                 Text(L("Connect agents to this card to talk to them here."))
                     .font(Theme.Font.caption).foregroundStyle(Theme.inkMuted)
                     .padding(.horizontal, 12).padding(.vertical, 6)
                     .background(Theme.surfaceDeep, in: Capsule())
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let current {
-                header(current, agents: agents)
-                conversation
-                if let store = chats.agentStore(of: id) {
-                    HStack(alignment: .bottom, spacing: 6) {
-                        Button { attach(to: current.id) } label: {
-                            Image(systemName: "paperclip").font(Theme.Font.label).foregroundStyle(Theme.ink)
-                                .frame(width: 32, height: 32)
-                                .background(Theme.surfaceDeep, in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .help(L("Attaches pictures, videos or other files to the message."))
-                        .accessibilityLabel(L("Attach"))
-                        AgentComposer(store: store, id: current.id)
-                            .frame(height: CardMetrics.composerHeight(of: current.id))
-                    }
-                    .padding(10)
-                }
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: ComposerDrafts.linesChanged)) { _ in composerLines += 1 }
-        .task(id: current.map { [$0.id, $0.conversation] }) {
-            messages = []
-            guard let current, let store = chats.agentStore(of: id) else { return }
-            var file: URL?, remote: String?
-            while !Task.isCancelled {
-                let agent = current
-                var read: [ChatMessage]?
-                if store.host != nil {
-                    if let tail = await ChatTranscript.remoteTail(of: agent, known: remote, on: store) {
-                        remote = tail.path
-                        read = await Task.detached { ChatTranscript.messages(tail.text) }.value
-                    }
-                } else {
-                    file = await Task.detached { file ?? ChatTranscript.file(of: agent) }.value
-                    if let url = file { read = await Task.detached { ChatTranscript.messages(ChatTranscript.tail(of: url)) }.value }
-                }
-                if let read, read != messages { withAnimation(.smooth) { messages = read } }
-                try? await Task.sleep(for: .seconds(1.5))
             }
         }
     }
@@ -70,7 +34,12 @@ struct ChatView: View {
     private func header(_ current: AgentRecord, agents: [AgentRecord]) -> some View {
         HStack(spacing: 8) {
             Avatar(provider: current.providerID)
-            Text(current.name).font(Theme.Font.heading).foregroundStyle(Theme.ink).lineLimit(1)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(current.name).font(Theme.Font.heading).foregroundStyle(Theme.ink).lineLimit(1)
+                if chats.waiting.contains([id, current.id]) {
+                    Text(L("typing…")).font(Theme.Font.caption).foregroundStyle(Theme.accentText)
+                }
+            }
             Spacer(minLength: 8)
             if agents.count > 1 { tabs(agents, current: current.id) }
         }
@@ -78,15 +47,7 @@ struct ChatView: View {
         .background(Theme.surfaceDeep)
     }
 
-    private func attach(to agent: UUID) {
-        let panel = NSOpenPanel()
-        panel.allowsMultipleSelection = true
-        panel.canChooseDirectories = false
-        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
-        ComposerDrafts.attach(panel.urls, to: agent)
-    }
-
-    private func tabs(_ agents: [AgentRecord], current: UUID?) -> some View {
+    private func tabs(_ agents: [AgentRecord], current: UUID) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
                 ForEach(agents) { agent in
@@ -98,35 +59,108 @@ struct ChatView: View {
                             .background(on ? Theme.accent : Theme.surface, in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    .help(L("Shows this agent's conversation and sends to it."))
+                    .help(L("Shows the conversation with this agent and sends to it."))
                 }
             }
         }
-        .frame(height: 26).fixedSize(horizontal: false, vertical: true)
+        .frame(height: 26)
     }
 
-    private var conversation: some View {
-        ScrollViewReader { reader in
+    private func conversation(with agent: UUID) -> some View {
+        let messages = (chats.messages[id] ?? []).filter { $0.agent == agent }
+        let typing = chats.waiting.contains([id, agent])
+        return ScrollViewReader { reader in
             ScrollView {
                 LazyVStack(spacing: 0) {
-                    ForEach(Array(messages.enumerated()), id: \.offset) { index, message in
+                    ForEach(Array(messages.enumerated()), id: \.element.id) { index, message in
                         let previous = index > 0 ? messages[index - 1] : nil
                         let next = index + 1 < messages.count ? messages[index + 1] : nil
-                        if let time = message.time, previous?.time.map({ Calendar.current.isDate($0, inSameDayAs: time) }) != true {
-                            DayChip(date: time).padding(.vertical, 8)
+                        if previous.map({ Calendar.current.isDate($0.time, inSameDayAs: message.time) }) != true {
+                            DayChip(date: message.time).padding(.vertical, 8)
                         }
-                        Bubble(message: message, tail: next?.role != message.role)
-                            .padding(.top, previous?.role == message.role ? 2 : 8)
-                            .id(index)
+                        Bubble(message: message, tail: next?.mine != message.mine)
+                            .padding(.top, previous?.mine == message.mine ? 2 : 8)
                     }
+                    if typing { TypingBubble().padding(.top, 8) }
+                    Color.clear.frame(height: 1).id("end")
                 }
                 .padding(.horizontal, 12).padding(.vertical, 8)
             }
-            .onChange(of: messages.count, initial: true) { _, count in
-                if count > 0 { reader.scrollTo(count - 1, anchor: .bottom) }
+            .onChange(of: messages.count + (typing ? 1 : 0), initial: true) { _, _ in
+                withAnimation(.smooth) { reader.scrollTo("end", anchor: .bottom) }
             }
         }
         .frame(maxHeight: .infinity)
+    }
+
+    private func composer(to agent: UUID) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let notice {
+                Text(notice).font(Theme.Font.caption).foregroundStyle(Theme.danger).lineLimit(2)
+            }
+            HStack(alignment: .bottom, spacing: 6) {
+                Button { attach(to: agent) } label: { Round(symbol: "paperclip", on: false) }
+                    .buttonStyle(.plain)
+                    .help(L("Attaches pictures, videos or other files to the message."))
+                    .accessibilityLabel(L("Attach"))
+                TextField(L("Message"), text: $draft, axis: .vertical)
+                    .textFieldStyle(.plain).font(Theme.Font.body).foregroundStyle(Theme.ink)
+                    .lineLimit(1...8)
+                    .focused($focused)
+                    .onSubmit { send(to: agent) }
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
+                    .onChange(of: draft) { notice = nil }
+                let empty = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                Button { send(to: agent) } label: { Round(symbol: "arrow.up", on: !empty) }
+                    .buttonStyle(.plain).disabled(empty)
+                    .help(L("Sends the message to the agent."))
+                    .accessibilityLabel(L("Send"))
+            }
+        }
+        .padding(10)
+        .dropDestination(for: URL.self) { urls, _ in
+            add(urls, for: agent)
+            return true
+        }
+    }
+
+    private func send(to agent: UUID) {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        if let reason = chats.send(text, from: id, to: agent) { return notice = reason }
+        draft = ""
+        focused = true
+    }
+
+    private func attach(to agent: UUID) {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        guard panel.runModal() == .OK else { return }
+        add(panel.urls, for: agent)
+    }
+
+    /// Files go in as their paths on the agent's machine, copied to its host first.
+    private func add(_ urls: [URL], for agent: UUID) {
+        guard let store = chats.agentStore(of: id), !urls.isEmpty else { return }
+        Task {
+            let paths = await store.attachmentPaths(urls.map(ImageSource.file), for: agent)
+            guard !paths.isEmpty else { return }
+            draft += (draft.isEmpty || draft.hasSuffix(" ") ? "" : " ") + AgentStore.typed(paths)
+        }
+    }
+}
+
+/// A round button face: filled with the accent when it can act.
+private struct Round: View {
+    let symbol: String
+    let on: Bool
+
+    var body: some View {
+        Image(systemName: symbol).font(Theme.Font.label).foregroundStyle(on ? Theme.onAccent : Theme.ink)
+            .frame(width: 34, height: 34)
+            .background(on ? Theme.accent : Theme.surfaceDeep, in: Circle())
     }
 }
 
@@ -163,6 +197,25 @@ private struct DayChip: View {
     }
 }
 
+/// Three dots pulsing in an agent bubble while it hasn't answered yet.
+private struct TypingBubble: View {
+    @State private var on = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(0..<3) { index in
+                Circle().fill(Theme.inkMuted).frame(width: 6, height: 6)
+                    .opacity(on ? 1 : 0.3)
+                    .animation(.smooth(duration: 0.6).repeatForever().delay(Double(index) * 0.2), value: on)
+            }
+        }
+        .padding(.horizontal, 14).frame(height: 32)
+        .background(Theme.surfaceDeep, in: Capsule())
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onAppear { on = true }
+    }
+}
+
 /// One message: the user's on the right in accent, the agent's on the left on the well; the
 /// last of a run points at its side, and the time sits in its corner.
 private struct Bubble: View {
@@ -170,15 +223,12 @@ private struct Bubble: View {
     let tail: Bool
 
     var body: some View {
-        let mine = message.role == .user
+        let mine = message.mine
         let round = Theme.Radius.dialog, point = tail ? Theme.Radius.thumb / 2 : Theme.Radius.dialog
         VStack(alignment: .trailing, spacing: 3) {
             VStack(alignment: .leading, spacing: 6) {
-                Text(Self.rendered(message.text)).font(Theme.Font.body)
-                    .foregroundStyle(mine ? Theme.onAccent : Theme.ink)
-                    .tint(mine ? Theme.onAccent : Theme.accentText)
-                    .textSelection(.enabled)
-                ForEach(ChatTranscript.imagePaths(in: message.text), id: \.self) { path in
+                MarkdownBlocks(text: message.text, mine: mine)
+                ForEach(Self.imagePaths(in: message.text), id: \.self) { path in
                     if let image = NSImage(contentsOfFile: path) {
                         Image(nsImage: image).resizable().scaledToFit().frame(maxWidth: 240, maxHeight: 180)
                             .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
@@ -187,16 +237,14 @@ private struct Bubble: View {
                     }
                 }
             }
-            if let time = message.time {
-                Text(time, format: .dateTime.hour().minute()).font(Theme.Font.caption)
-                    .foregroundStyle(mine ? Theme.onAccent : Theme.inkMuted)
-            }
+            Text(message.time, format: .dateTime.hour().minute()).font(Theme.Font.caption)
+                .foregroundStyle(mine ? Theme.onAccent : Theme.inkMuted)
         }
         .padding(.horizontal, 12).padding(.vertical, 7)
         .background(mine ? Theme.accent : Theme.surfaceDeep,
                     in: UnevenRoundedRectangle(topLeadingRadius: round, bottomLeadingRadius: mine ? round : point,
                                                bottomTrailingRadius: mine ? point : round, topTrailingRadius: round, style: .continuous))
-        .frame(maxWidth: 420, alignment: mine ? .trailing : .leading)
+        .frame(maxWidth: 460, alignment: mine ? .trailing : .leading)
         .frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
         .padding(mine ? .leading : .trailing, 40)
         .environment(\.openURL, OpenURLAction { url in
@@ -205,8 +253,100 @@ private struct Bubble: View {
         })
     }
 
+    /// Paths of pictures the text names that exist on this Mac.
+    // shortcut: pictures on another host show as their path only; fetch them over the host link to preview.
+    static func imagePaths(in text: String) -> [String] {
+        let pattern = #"(/[^\s'"`()\[\]]+\.(?:png|jpe?g|gif|webp|heic|tiff?))"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return [] }
+        var seen = Set<String>()
+        return regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { match in
+            guard let range = Range(match.range, in: text) else { return nil }
+            let path = String(text[range])
+            return FileManager.default.fileExists(atPath: path) && seen.insert(path).inserted ? path : nil
+        }
+    }
+}
+
+/// Markdown laid out as blocks: headings, lists, quotes, code and paragraphs, with inline
+/// emphasis, code and links (bare addresses too).
+struct MarkdownBlocks: View {
+    let text: String
+    let mine: Bool
+
+    enum Block: Hashable {
+        case heading(String), paragraph(String), bullet(String, marker: String), quote(String), code(String)
+    }
+
+    var body: some View {
+        let ink = mine ? Theme.onAccent : Theme.ink
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(Self.blocks(text).enumerated()), id: \.offset) { _, block in
+                switch block {
+                case .heading(let line):
+                    Text(Self.inline(line)).font(Theme.Font.heading).foregroundStyle(ink)
+                case .paragraph(let line):
+                    Text(Self.inline(line)).font(Theme.Font.body).foregroundStyle(ink)
+                case .bullet(let line, let marker):
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(marker).font(Theme.Font.body).foregroundStyle(mine ? Theme.onAccent : Theme.inkMuted)
+                        Text(Self.inline(line)).font(Theme.Font.body).foregroundStyle(ink)
+                    }
+                case .quote(let line):
+                    Text(Self.inline(line)).font(Theme.Font.body).foregroundStyle(mine ? Theme.onAccent : Theme.inkMuted)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(mine ? Theme.deep.opacity(0.25) : Theme.surface,
+                                    in: RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous))
+                case .code(let code):
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        Text(code).font(.system(size: Theme.Font.captionSize, design: .monospaced)).foregroundStyle(Theme.ink)
+                            .padding(8)
+                    }
+                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous))
+                }
+            }
+        }
+        .tint(mine ? Theme.onAccent : Theme.accentText)
+        .textSelection(.enabled)
+    }
+
+    static func blocks(_ text: String) -> [Block] {
+        var blocks: [Block] = [], paragraph: [String] = [], code: [String]?
+        func flush() {
+            if !paragraph.isEmpty { blocks.append(.paragraph(paragraph.joined(separator: "\n"))) }
+            paragraph = []
+        }
+        for raw in text.components(separatedBy: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("```") {
+                if let open = code { blocks.append(.code(open.joined(separator: "\n"))); code = nil } else { flush(); code = [] }
+                continue
+            }
+            if code != nil { code?.append(raw); continue }
+            if line.isEmpty { flush(); continue }
+            if line.hasPrefix("#") {
+                flush()
+                blocks.append(.heading(String(line.drop { $0 == "#" }).trimmingCharacters(in: .whitespaces)))
+            } else if let rest = ["- ", "* ", "+ "].first(where: line.hasPrefix).map({ _ in String(line.dropFirst(2)) }) {
+                flush()
+                blocks.append(.bullet(rest, marker: "•"))
+            } else if let dot = line.firstIndex(of: "."), line[..<dot].allSatisfy(\.isNumber), !line[..<dot].isEmpty,
+                      line[line.index(after: dot)...].hasPrefix(" ") {
+                flush()
+                blocks.append(.bullet(String(line[line.index(dot, offsetBy: 2)...]), marker: String(line[...dot])))
+            } else if line.hasPrefix(">") {
+                flush()
+                blocks.append(.quote(String(line.dropFirst()).trimmingCharacters(in: .whitespaces)))
+            } else {
+                paragraph.append(line)
+            }
+        }
+        if let open = code { blocks.append(.code(open.joined(separator: "\n"))) }
+        flush()
+        return blocks
+    }
+
     /// Inline markdown, with bare web addresses made links too.
-    static func rendered(_ text: String) -> AttributedString {
+    static func inline(_ text: String) -> AttributedString {
         var result = (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
             ?? AttributedString(text)
         let plain = String(result.characters)

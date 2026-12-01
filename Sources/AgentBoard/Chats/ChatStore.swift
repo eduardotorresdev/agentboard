@@ -3,12 +3,23 @@ import Connections
 import Foundation
 import Observation
 import Orchestration
+import SwiftUI
 
 /// A chat card has a file tree card's shape: a named frame in a worktree.
 typealias ChatRecord = FileTreeRecord
 
-/// The chat cards: one tab per agent a line joins to the card, showing that agent's conversation
-/// and sending to it alone.
+/// One message in a chat card: the user's to an agent, or the agent's answer (`chat_send`).
+struct ChatMessage: Codable, Hashable, Identifiable {
+    var id = UUID()
+    let agent: UUID
+    let mine: Bool
+    let text: String
+    var time = Date()
+}
+
+/// The chat cards: one tab per agent a line joins to the card. The user's message reaches the
+/// agent as a prompt and the agent answers with `chat_send`, so the card holds the conversation
+/// on its own, apart from the terminal.
 // shortcut: kept in this Mac's database only, so the phone and other Macs don't see them; move
 // them to the core (like file trees) when another board needs them.
 @MainActor
@@ -21,9 +32,56 @@ final class ChatStore {
     private var stored: [StoredFileTree]
     private var boards: [UUID?: Board] = [:]
 
+    /// Messages by chat card, oldest first; kept in a file per card.
+    private(set) var messages: [UUID: [ChatMessage]] = [:]
+    /// Chat and agent pairs whose agent hasn't answered the user's last message yet.
+    private(set) var waiting: Set<[UUID]> = []
+
     init(database: Database?) {
         self.database = database
         stored = (try? database?.fileTrees(table: Self.table)) ?? []
+        for chat in stored {
+            if let data = try? Data(contentsOf: Self.file(of: chat.record.id)),
+               let saved = try? JSONDecoder().decode([ChatMessage].self, from: data) { messages[chat.record.id] = saved }
+        }
+    }
+
+    private static func file(of chat: UUID) -> URL {
+        DataFolder.url.appendingPathComponent("chats/\(chat.uuidString).json")
+    }
+
+    private func append(_ message: ChatMessage, to chat: UUID) {
+        withAnimation(.smooth) { messages[chat, default: []].append(message) }
+        let url = Self.file(of: chat)
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? JSONEncoder().encode(messages[chat] ?? []).write(to: url, options: .atomic)
+    }
+
+    /// Sends the user's text to `agent` as a message from the card; why not, when it can't go.
+    func send(_ text: String, from chat: UUID, to agent: UUID) -> String? {
+        guard let store = agentStore(of: chat), let name = record(chat)?.name else { return L("The chat isn't on the board.") }
+        let prompt = "Message from chat “\(name)” (answer with chat_send):\n\n\(text)"
+        guard store.prompt(agent, text: prompt) else { return store.promptBlocker(agent) ?? L("Not sent.") }
+        append(ChatMessage(agent: agent, mine: true, text: text), to: chat)
+        waiting.insert([chat, agent])
+        return nil
+    }
+
+    /// `chat_send`: the caller's answer, in the chat card connected to it.
+    private func call(_ name: String, _ arguments: [String: Any], caller: UUID, host: UUID?) -> ToolResult {
+        guard name == "chat_send" else { return .error("Unknown tool \(name).") }
+        let text = (arguments["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return .error("`text` is empty.") }
+        let peers = Set(agents(host)?.connections.compactMap { $0.other(than: caller) } ?? [])
+        var chats = stored.filter { $0.host == host && peers.contains($0.record.id) }.map(\.record)
+        if let wanted = arguments["chat"] as? String {
+            chats = chats.filter { $0.id.uuidString.caseInsensitiveCompare(wanted) == .orderedSame || $0.name.caseInsensitiveCompare(wanted) == .orderedSame }
+        }
+        guard let chat = chats.first else { return .error("No chat card connected to you matches; the user connects one with a line.") }
+        guard chats.count == 1 else { return .error("More than one chat is connected to you; name one with `chat`: \(chats.map(\.name).joined(separator: ", ")).") }
+        append(ChatMessage(agent: caller, mine: false, text: text), to: chat.id)
+        waiting.remove([chat.id, caller])
+        return .text("Sent to chat “\(chat.name)”.")
     }
 
     private struct Board { weak var store: AgentStore? }
@@ -38,6 +96,9 @@ final class ChatStore {
                 ElementInfo(id: $0.id, name: $0.name, kind: ElementKind.chat.rawValue, detail: nil, worktree: $0.worktree, frame: $0.frame,
                             organization: $0.organizationID)
             }
+        }
+        agents.chatTools = { [weak self] name, arguments, caller in
+            self?.call(name, arguments, caller: caller, host: host) ?? .error("Chats aren't available.")
         }
         agents.elementRemovers[ElementKind.chat.rawValue] = { [weak self] id in
             if self?.record(id) != nil { self?.remove(id) }
@@ -76,6 +137,8 @@ final class ChatStore {
         let agents = self.agents(host(of: id))
         agents?.dropConnections(touching: id)
         stored.removeAll { $0.record.id == id }
+        messages[id] = nil
+        try? FileManager.default.removeItem(at: Self.file(of: id))
         try? database?.deleteFileTree(id: id, table: Self.table)
         agents?.elementsChanged()
     }
