@@ -421,6 +421,29 @@ struct UsageBar: View {
     }
 }
 
+/// Load state for one agent's usage panel: distinguishes loading and transient failures (e.g. 429)
+/// from a missing login so the sidebar never falsely asks a signed-in user to log in.
+private enum UsageState<Value: Equatable>: Equatable {
+    case loading
+    case loaded(Value)
+    case signedOut
+    case unavailable
+
+    var value: Value? {
+        if case .loaded(let value) = self { return value }
+        return nil
+    }
+
+    /// Updates state after a failed fetch, preserving a previously loaded value across transient errors.
+    mutating func fail(_ error: Error) {
+        if (error as? URLError)?.code == .userAuthenticationRequired {
+            self = .signedOut
+        } else if value == nil {
+            self = .unavailable
+        }
+    }
+}
+
 /// How much of the agents' plan is used, refreshed every minute, with compact icon tabs to switch
 /// between the catalog's agents without adding height to the sidebar. Hidden while unknown (no
 /// login, or an isolated instance).
@@ -428,8 +451,10 @@ private struct AgentUsageBlock: View {
     let organization: UUID
     @State private var selectedID = "claude"
     @State private var hoveredID: String?
-    @State private var claudeUsage: ClaudeUsage?
-    @State private var antigravityUsage: AntigravityUsage?
+    @State private var claude: UsageState<ClaudeUsage> = .loading
+    @State private var codex: UsageState<CodexUsage> = .loading
+    @State private var antigravity: UsageState<AntigravityUsage> = .loading
+    @State private var copilot: UsageState<CopilotUsage> = .loading
     @Namespace private var tabSpace
 
     private static let symbols: [String: NSImage] = {
@@ -438,21 +463,27 @@ private struct AgentUsageBlock: View {
         return names.compactMapValues { Bundle.module.url(forResource: $0, withExtension: "svg").flatMap(NSImage.init(contentsOf:)) }
     }()
 
+    private var hasAnyUsage: Bool {
+        claude.value != nil || codex.value != nil || antigravity.value != nil || copilot.value != nil
+    }
+
     private var selectedProvider: (any AgentProvider)? {
         AgentCatalog.provider(id: selectedID) ?? AgentCatalog.all.first
     }
 
     private var activePlan: String? {
         switch selectedID {
-        case "claude": claudeUsage?.plan?.capitalized
-        case "antigravity": antigravityUsage?.plan
+        case "claude": claude.value?.plan?.capitalized
+        case "codex": codex.value?.plan
+        case "antigravity": antigravity.value?.plan
+        case "copilot": copilot.value?.plan
         default: nil
         }
     }
 
     var body: some View {
         ZStack {
-            if claudeUsage != nil || antigravityUsage != nil {
+            if hasAnyUsage {
                 VStack(alignment: .leading, spacing: 8) {
                     header
                     content
@@ -468,25 +499,53 @@ private struct AgentUsageBlock: View {
         }
         // Each organization is signed in to its own Claude account: switching restarts the polling.
         .task(id: organization) {
-            withAnimation(.smooth(duration: 0.3)) { claudeUsage = nil }
+            withAnimation(.smooth(duration: 0.3)) { claude = .loading }
             while !Task.isCancelled {
+                var delay = 60
                 do {
                     let fresh = try await ClaudeUsageClient.fetch(organization: organization)
-                    withAnimation(.smooth(duration: 0.3)) { claudeUsage = fresh }
+                    withAnimation(.smooth(duration: 0.3)) { claude = .loaded(fresh) }
                 } catch {
                     NSLog("Claude usage unavailable: %@", String(describing: error))
+                    withAnimation(.smooth(duration: 0.3)) { claude.fail(error) }
+                    delay = 120
+                }
+                try? await Task.sleep(for: .seconds(delay))
+            }
+        }
+        // Codex, Antigravity and Copilot keep a single login on this Mac.
+        .task {
+            while !Task.isCancelled {
+                do {
+                    let fresh = try await CodexUsageClient.fetch()
+                    withAnimation(.smooth(duration: 0.3)) { codex = .loaded(fresh) }
+                } catch {
+                    NSLog("Codex usage unavailable: %@", String(describing: error))
+                    withAnimation(.smooth(duration: 0.3)) { codex.fail(error) }
                 }
                 try? await Task.sleep(for: .seconds(60))
             }
         }
-        // Antigravity keeps a single login on this Mac.
         .task {
             while !Task.isCancelled {
                 do {
                     let fresh = try await AntigravityUsageClient.fetch()
-                    withAnimation(.smooth(duration: 0.3)) { antigravityUsage = fresh }
+                    withAnimation(.smooth(duration: 0.3)) { antigravity = .loaded(fresh) }
                 } catch {
                     NSLog("Antigravity usage unavailable: %@", String(describing: error))
+                    withAnimation(.smooth(duration: 0.3)) { antigravity.fail(error) }
+                }
+                try? await Task.sleep(for: .seconds(60))
+            }
+        }
+        .task {
+            while !Task.isCancelled {
+                do {
+                    let fresh = try await CopilotUsageClient.fetch()
+                    withAnimation(.smooth(duration: 0.3)) { copilot = .loaded(fresh) }
+                } catch {
+                    NSLog("Copilot usage unavailable: %@", String(describing: error))
+                    withAnimation(.smooth(duration: 0.3)) { copilot.fail(error) }
                 }
                 try? await Task.sleep(for: .seconds(60))
             }
@@ -567,7 +626,7 @@ private struct AgentUsageBlock: View {
     private var content: some View {
         switch selectedID {
         case "claude":
-            if let usage = claudeUsage {
+            stateBody(claude) { usage in
                 VStack(alignment: .leading, spacing: 8) {
                     // Plans without a 5-hour limit get no session from the API: only the week shows.
                     if let session = usage.session {
@@ -577,11 +636,26 @@ private struct AgentUsageBlock: View {
                     row(L("Week"), used: usage.week?.used ?? 0, resetsAt: usage.week?.resetsAt, color: Theme.you,
                         help: L("Used of this week's limit across every model."))
                 }
-            } else {
-                emptyNote(L("Sign in to see usage."))
+            }
+        case "codex":
+            stateBody(codex) { usage in
+                if usage.primary != nil || usage.secondary != nil {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if let primary = usage.primary {
+                            row(codexLabel(primary), used: primary.used, resetsAt: primary.resetsAt, color: Theme.accent,
+                                help: L("Used of the current rate-limit window."))
+                        }
+                        if let secondary = usage.secondary {
+                            row(codexLabel(secondary), used: secondary.used, resetsAt: secondary.resetsAt, color: Theme.you,
+                                help: L("Used of the secondary rate-limit window."))
+                        }
+                    }
+                } else {
+                    emptyNote(L("No active quota limits."))
+                }
             }
         case "antigravity":
-            if let usage = antigravityUsage {
+            stateBody(antigravity) { usage in
                 if usage.gemini != nil || usage.partner != nil {
                     VStack(alignment: .leading, spacing: 8) {
                         if let gemini = usage.gemini {
@@ -596,12 +670,52 @@ private struct AgentUsageBlock: View {
                 } else {
                     emptyNote(L("No active quota limits."))
                 }
-            } else {
-                emptyNote(L("Sign in to see usage."))
+            }
+        case "copilot":
+            stateBody(copilot) { usage in
+                let limitedChat = usage.chat.flatMap { $0.unlimited ? nil : $0 }
+                if usage.premium != nil || limitedChat != nil {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if let premium = usage.premium {
+                            row(L("Premium"), used: premium.used, resetsAt: premium.resetsAt, color: Theme.accent,
+                                help: copilotHelp(premium, fallback: L("Used of monthly premium requests.")))
+                        }
+                        if let chat = limitedChat {
+                            row(L("Chat"), used: chat.used, resetsAt: chat.resetsAt, color: Theme.you,
+                                help: copilotHelp(chat, fallback: L("Used of monthly chat quota.")))
+                        }
+                    }
+                } else {
+                    emptyNote(L("No active quota limits."))
+                }
             }
         default:
             emptyNote(L("Usage not available yet."))
         }
+    }
+
+    @ViewBuilder
+    private func stateBody<Value: Equatable>(_ state: UsageState<Value>, @ViewBuilder loaded: (Value) -> some View) -> some View {
+        switch state {
+        case .loaded(let value): loaded(value)
+        case .loading: emptyNote(L("Loading…"))
+        case .signedOut: emptyNote(L("Sign in to see usage."))
+        case .unavailable: emptyNote(L("Temporarily unavailable."))
+        }
+    }
+
+    private func codexLabel(_ window: CodexUsage.Window) -> String {
+        guard let seconds = window.windowSeconds else { return L("Session") }
+        if seconds <= 86400 { return L("Session") }
+        if seconds <= 691200 { return L("Week") }
+        return L("Month")
+    }
+
+    private func copilotHelp(_ window: CopilotUsage.Window, fallback: String) -> String {
+        if let remaining = window.remainingCount, let entitlement = window.entitlement, entitlement > 0 {
+            return L("\(remaining) of \(entitlement) remaining.")
+        }
+        return fallback
     }
 
     private func emptyNote(_ text: String) -> some View {

@@ -841,9 +841,18 @@
 "Copies the message." = "Copia a mensagem.";
 
 /* Agent usage */
+"Loading…" = "Carregando…";
 "Sign in to see usage." = "Faça login para ver o uso.";
+"Temporarily unavailable." = "Indisponível no momento.";
 "Usage not available yet." = "Uso ainda não disponível.";
 "No active quota limits." = "Nenhum limite de cota ativo.";
+"Month" = "Mês";
 "Partner" = "Parceiros";
+"Premium" = "Premium";
 "Used of the Gemini model pool." = "O que já foi usado da cota dos modelos Gemini.";
 "Used of the partner model pool." = "O que já foi usado da cota dos modelos parceiros.";
+"Used of the current rate-limit window." = "O que já foi usado da janela atual de limite.";
+"Used of the secondary rate-limit window." = "O que já foi usado da janela secundária de limite.";
+"Used of monthly premium requests." = "O que já foi usado das requisições premium do mês.";
+"Used of monthly chat quota." = "O que já foi usado da cota mensal de bate-papo.";
+"%lld of %lld remaining." = "%1$lld de %2$lld restantes.";

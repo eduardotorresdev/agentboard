@@ -61,7 +61,9 @@ enum AntigravityUsageClient {
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         request.timeoutInterval = 15
         let (data, response) = try await URLSession.shared.data(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        if http.statusCode == 401 || http.statusCode == 403 { throw URLError(.userAuthenticationRequired) }
+        guard http.statusCode == 200 else { throw URLError(.badServerResponse) }
         return data
     }
 
