@@ -69,7 +69,7 @@ struct ChatView: View {
     private func conversation(with agent: UUID) -> some View {
         let messages = (chats.messages[id] ?? []).filter { $0.agent == agent }
         let typing = chats.waiting.contains([id, agent])
-        return ScrollViewReader { reader in
+        return GeometryReader { outer in ScrollViewReader { reader in
             ScrollView {
                 LazyVStack(spacing: 0) {
                     ForEach(Array(messages.enumerated()), id: \.element.id) { index, message in
@@ -78,7 +78,7 @@ struct ChatView: View {
                         if previous.map({ Calendar.current.isDate($0.time, inSameDayAs: message.time) }) != true {
                             DayChip(date: message.time).padding(.vertical, 8)
                         }
-                        Bubble(message: message, tail: next?.mine != message.mine)
+                        Bubble(message: message, tail: next?.mine != message.mine, viewport: outer.size.height)
                             .padding(.top, previous?.mine == message.mine ? 2 : 8)
                     }
                     if typing { TypingBubble().padding(.top, 8) }
@@ -86,10 +86,11 @@ struct ChatView: View {
                 }
                 .padding(.horizontal, 12).padding(.vertical, 8)
             }
+            .coordinateSpace(name: Bubble.viewport)
             .onChange(of: messages.count + (typing ? 1 : 0), initial: true) { _, _ in
                 withAnimation(.smooth) { reader.scrollTo("end", anchor: .bottom) }
             }
-        }
+        } }
         .frame(maxHeight: .infinity)
     }
 
@@ -221,8 +222,10 @@ private struct TypingBubble: View {
 private struct Bubble: View {
     let message: ChatMessage
     let tail: Bool
-    /// Where the pointer is over the message, from its top; nil when it isn't.
-    @State private var hover: CGFloat?
+    /// The conversation's visible height: the copy button keeps near its bottom.
+    let viewport: CGFloat
+    static let viewport = "chat-viewport"
+    @State private var hover = false
     @State private var copied = false
 
     private func copy() {
@@ -256,10 +259,12 @@ private struct Bubble: View {
         .contextMenu { Button(L("Copy")) { copy() } }
         .frame(maxWidth: 460, alignment: mine ? .trailing : .leading)
         .padding(mine ? .leading : .trailing, mine ? 0 : 40)
-        // The agent's message: a copy button beside it follows the pointer up and down.
+        // The agent's message: a copy button beside it stays near the bottom of what is visible,
+        // within the message, like a sticky footer.
         .overlay(alignment: .topTrailing) {
-            if !mine, let hover {
+            if !mine, hover {
                 GeometryReader { box in
+                    let top = box.frame(in: .named(Self.viewport)).minY
                     Button { copy() } label: {
                         Image(systemName: copied ? "checkmark" : "doc.on.doc").font(Theme.Font.label).foregroundStyle(Theme.ink)
                             .frame(width: 28, height: 28)
@@ -268,17 +273,14 @@ private struct Bubble: View {
                     .buttonStyle(.plain)
                     .help(L("Copies the message."))
                     .accessibilityLabel(L("Copy"))
-                    .position(x: box.size.width - 18, y: min(max(hover, 14), box.size.height - 14))
-                    .animation(.snappy, value: hover)
+                    .position(x: box.size.width - 18, y: max(min(viewport - 22 - top, box.size.height - 14), 14))
                 }
             }
         }
         .contentShape(Rectangle())
-        .onContinuousHover { phase in
-            switch phase {
-            case .active(let point): hover = point.y
-            case .ended: hover = nil; copied = false
-            }
+        .onHover { inside in
+            hover = inside
+            if !inside { copied = false }
         }
         .frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
         .padding(mine ? .leading : .trailing, mine ? 40 : 0)
@@ -313,35 +315,47 @@ struct MarkdownBlocks: View {
     }
 
     var body: some View {
-        let ink = mine ? Theme.onAccent : Theme.ink
-        VStack(alignment: .leading, spacing: 6) {
-            ForEach(Array(Self.blocks(text).enumerated()), id: \.offset) { _, block in
-                switch block {
-                case .heading(let line):
-                    Text(Self.inline(line)).font(Theme.Font.heading).foregroundStyle(ink)
-                case .paragraph(let line):
-                    Text(Self.inline(line)).font(Theme.Font.body).foregroundStyle(ink)
-                case .bullet(let line, let marker):
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(marker).font(Theme.Font.body).foregroundStyle(mine ? Theme.onAccent : Theme.inkMuted)
-                        Text(Self.inline(line)).font(Theme.Font.body).foregroundStyle(ink)
-                    }
-                case .quote(let line):
-                    Text(Self.inline(line)).font(Theme.Font.body).foregroundStyle(mine ? Theme.onAccent : Theme.inkMuted)
-                        .padding(.horizontal, 8).padding(.vertical, 4)
-                        .background(mine ? Theme.deep.opacity(0.25) : Theme.surface,
-                                    in: RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous))
-                case .code(let code):
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        Text(code).font(.system(size: Theme.Font.captionSize, design: .monospaced)).foregroundStyle(Theme.ink)
-                            .padding(8)
-                    }
-                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous))
-                }
+        // One text for the whole message, so a selection runs across its blocks.
+        Text(Self.attributed(text, mine: mine)).font(Theme.Font.body)
+            .foregroundStyle(mine ? Theme.onAccent : Theme.ink)
+            .tint(mine ? Theme.onAccent : Theme.accentText)
+            .lineSpacing(2)
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    static func attributed(_ text: String, mine: Bool) -> AttributedString {
+        var out = AttributedString()
+        var last: Block?
+        for block in blocks(text) {
+            if let last {
+                let listed = { (b: Block) in if case .bullet = b { true } else { false } }
+                out += AttributedString(listed(last) && listed(block) ? "\n" : "\n\n")
             }
+            var part: AttributedString
+            switch block {
+            case .heading(let line):
+                part = inline(line)
+                part.font = Theme.Font.heading
+            case .paragraph(let line):
+                part = inline(line)
+            case .bullet(let line, let marker):
+                var mark = AttributedString(marker + " ")
+                mark.foregroundColor = mine ? Theme.onAccent : Theme.inkMuted
+                part = mark + inline(line)
+            case .quote(let line):
+                part = AttributedString("▎ ") + inline(line)
+                part.foregroundColor = mine ? Theme.onAccent : Theme.inkMuted
+            case .code(let code):
+                part = AttributedString(code)
+                part.font = .system(size: Theme.Font.captionSize, design: .monospaced)
+                part.foregroundColor = Theme.ink
+                part.backgroundColor = Theme.surface
+            }
+            out += part
+            last = block
         }
-        .tint(mine ? Theme.onAccent : Theme.accentText)
-        .textSelection(.enabled)
+        return out
     }
 
     static func blocks(_ text: String) -> [Block] {
