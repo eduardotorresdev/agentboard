@@ -966,17 +966,21 @@ fn boards_ask_the_core_for_a_stream_ticket() {
     assert_eq!(tickets(&phone.events)[0], (None, None));
 
     mac.send(BoardRequest::ServesStreams { port: 52731, token: "secret".into() });
-    phone.send(BoardRequest::StreamTicket { card });
-    phone.wait("the ticket", |events| tickets(events).len() == 2);
-    assert_eq!(tickets(&phone.events)[1], (Some(52731), Some("secret".into())));
+    // The Mac and the phone are separate connections: ask again until the core has the Mac's offer.
+    wait_until("the ticket", || {
+        phone.send(BoardRequest::StreamTicket { card });
+        phone.read(Duration::from_millis(100));
+        tickets(&phone.events).last() == Some(&(Some(52731), Some("secret".into())))
+    });
+    phone.events.clear();
     mac.read(Duration::from_millis(200));
     assert!(tickets(&mac.events).is_empty());
 
     mac.disconnect();
     std::thread::sleep(Duration::from_millis(300));
     phone.send(BoardRequest::StreamTicket { card });
-    phone.wait("no ticket again", |events| tickets(events).len() == 3);
-    assert_eq!(tickets(&phone.events)[2], (None, None));
+    phone.wait("no ticket again", |events| tickets(events).len() == 1);
+    assert_eq!(tickets(&phone.events)[0], (None, None));
 }
 
 /// What agents read about the tools: the server's instructions and every tool's name.
