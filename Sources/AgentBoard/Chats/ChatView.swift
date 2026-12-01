@@ -87,7 +87,7 @@ struct ChatView: View {
                 .padding(.horizontal, 12).padding(.vertical, 8)
             }
             .coordinateSpace(name: Bubble.viewport)
-            .onChange(of: messages.count + (typing ? 1 : 0), initial: true) { _, _ in
+            .onChange(of: messages.reduce(typing ? 1 : 0) { $0 + 1 + $1.text.count }, initial: true) { _, _ in
                 withAnimation(.smooth) { reader.scrollTo("end", anchor: .bottom) }
             }
         } }
@@ -105,7 +105,7 @@ struct ChatView: View {
                     .help(L("Attaches pictures, videos or other files to the message."))
                     .accessibilityLabel(L("Attach"))
                 TextField(L("Message"), text: $draft, axis: .vertical)
-                    .textFieldStyle(.plain).font(Theme.Font.body).foregroundStyle(Theme.ink)
+                    .textFieldStyle(.plain).font(Theme.Font.reading).foregroundStyle(Theme.ink)
                     .lineLimit(1...8)
                     .focused($focused)
                     .onSubmit { send(to: agent) }
@@ -316,7 +316,7 @@ struct MarkdownBlocks: View {
 
     var body: some View {
         // One text for the whole message, so a selection runs across its blocks.
-        Text(Self.attributed(text, mine: mine)).font(Theme.Font.body)
+        Text(Self.attributed(text, mine: mine)).font(Theme.Font.reading)
             .foregroundStyle(mine ? Theme.onAccent : Theme.ink)
             .tint(mine ? Theme.onAccent : Theme.accentText)
             .lineSpacing(2)
@@ -336,7 +336,7 @@ struct MarkdownBlocks: View {
             switch block {
             case .heading(let line):
                 part = inline(line)
-                part.font = Theme.Font.heading
+                part.font = .system(size: Theme.Font.readingSize, weight: .bold)
             case .paragraph(let line):
                 part = inline(line)
             case .bullet(let line, let marker):
@@ -348,7 +348,7 @@ struct MarkdownBlocks: View {
                 part.foregroundColor = mine ? Theme.onAccent : Theme.inkMuted
             case .code(let code):
                 part = AttributedString(code)
-                part.font = .system(size: Theme.Font.captionSize, design: .monospaced)
+                part.font = .system(size: Theme.Font.bodySize, design: .monospaced)
                 part.foregroundColor = Theme.ink
                 part.backgroundColor = Theme.surface
             }

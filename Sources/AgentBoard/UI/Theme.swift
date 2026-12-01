@@ -135,6 +135,9 @@ enum Theme {
         static let heading = SwiftUI.Font.system(size: 13.5, weight: .semibold)
         static let bodySize: CGFloat = 13
         static let body = SwiftUI.Font.system(size: bodySize)
+        /// Text read at length: chat messages.
+        static let readingSize: CGFloat = 15
+        static let reading = SwiftUI.Font.system(size: readingSize)
         /// Compact control labels: segments, chips, small buttons.
         static let labelSize: CGFloat = 12
         static let label = SwiftUI.Font.system(size: labelSize, weight: .semibold)

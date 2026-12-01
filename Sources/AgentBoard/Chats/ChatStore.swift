@@ -13,7 +13,7 @@ struct ChatMessage: Codable, Hashable, Identifiable {
     var id = UUID()
     let agent: UUID
     let mine: Bool
-    let text: String
+    var text: String
     var time = Date()
 }
 
@@ -52,6 +52,13 @@ final class ChatStore {
 
     private func append(_ message: ChatMessage, to chat: UUID) {
         withAnimation(.smooth) { messages[chat, default: []].append(message) }
+        save(chat)
+    }
+
+    /// Most an agent's call and its whole message hold: the user reads them at a glance.
+    static let partLimit = 1500, messageLimit = 4000
+
+    private func save(_ chat: UUID) {
         let url = Self.file(of: chat)
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? JSONEncoder().encode(messages[chat] ?? []).write(to: url, options: .atomic)
@@ -70,8 +77,10 @@ final class ChatStore {
     /// `chat_send`: the caller's answer, in the chat card connected to it.
     private func call(_ name: String, _ arguments: [String: Any], caller: UUID, host: UUID?) -> ToolResult {
         guard name == "chat_send" else { return .error("Unknown tool \(name).") }
-        let text = (arguments["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return .error("`text` is empty.") }
+        let raw = arguments["text"] as? String ?? ""
+        // A part keeps its leading space or newline, which joins it to the one before.
+        let text = arguments["continues"] == nil ? raw.trimmingCharacters(in: .whitespacesAndNewlines) : raw
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .error("`text` is empty.") }
         let peers = Set(agents(host)?.connections.compactMap { $0.other(than: caller) } ?? [])
         var chats = stored.filter { $0.host == host && peers.contains($0.record.id) }.map(\.record)
         if let wanted = arguments["chat"] as? String {
@@ -79,9 +88,21 @@ final class ChatStore {
         }
         guard let chat = chats.first else { return .error("No chat card connected to you matches; the user connects one with a line.") }
         guard chats.count == 1 else { return .error("More than one chat is connected to you; name one with `chat`: \(chats.map(\.name).joined(separator: ", ")).") }
-        append(ChatMessage(agent: caller, mine: false, text: text), to: chat.id)
-        waiting.remove([chat.id, caller])
-        return .text("Sent to chat “\(chat.name)”.")
+        guard text.count <= Self.partLimit else { return .error("Too long: \(text.count) characters, at most \(Self.partLimit) a call. Shorten it, or stream it in parts with `more` and `continues`.") }
+        let more = arguments["more"] as? Bool ?? false
+        defer { if more { waiting.insert([chat.id, caller]) } else { waiting.remove([chat.id, caller]) } }
+        if let continues = arguments["continues"] as? String {
+            guard let index = messages[chat.id]?.firstIndex(where: { $0.id.uuidString.caseInsensitiveCompare(continues) == .orderedSame && $0.agent == caller }),
+                  let message = messages[chat.id]?[index] else { return .error("No message of yours with id \(continues) in “\(chat.name)”.") }
+            let joined = message.text + text
+            guard joined.count <= Self.messageLimit else { return .error("The message would pass \(Self.messageLimit) characters; end it and start a new one, or say less.") }
+            withAnimation(.smooth) { messages[chat.id]?[index].text = joined }
+            save(chat.id)
+            return .text("Added to message \(message.id.uuidString).")
+        }
+        let message = ChatMessage(agent: caller, mine: false, text: text)
+        append(message, to: chat.id)
+        return .text("Sent to chat “\(chat.name)” as message \(message.id.uuidString)\(more ? "; add to it with `continues`" : "").")
     }
 
     private struct Board { weak var store: AgentStore? }
