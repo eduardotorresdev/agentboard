@@ -839,3 +839,11 @@
 "The chat isn't on the board." = "O bate-papo não está no board.";
 "Not sent." = "Não enviado.";
 "Copies the message." = "Copia a mensagem.";
+
+/* Agent usage */
+"Sign in to see usage." = "Faça login para ver o uso.";
+"Usage not available yet." = "Uso ainda não disponível.";
+"No active quota limits." = "Nenhum limite de cota ativo.";
+"Partner" = "Parceiros";
+"Used of the Gemini model pool." = "O que já foi usado da cota dos modelos Gemini.";
+"Used of the partner model pool." = "O que já foi usado da cota dos modelos parceiros.";

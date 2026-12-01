@@ -421,33 +421,42 @@ struct UsageBar: View {
     }
 }
 
-/// How much of the agents' plan is used: the 5-hour session and the week, refreshed every minute.
-/// Hidden while unknown (no login, or an isolated instance).
+/// How much of the agents' plan is used, refreshed every minute, with compact icon tabs to switch
+/// between the catalog's agents without adding height to the sidebar. Hidden while unknown (no
+/// login, or an isolated instance).
 private struct AgentUsageBlock: View {
     let organization: UUID
-    @State private var usage: ClaudeUsage?
-    /// The provider's official symbol.
-    private static let symbol = Bundle.module.url(forResource: "ClaudeSymbol", withExtension: "svg").flatMap(NSImage.init(contentsOf:))
-    private static let provider = AgentCatalog.provider(id: "claude")
+    @State private var selectedID = "claude"
+    @State private var hoveredID: String?
+    @State private var claudeUsage: ClaudeUsage?
+    @State private var antigravityUsage: AntigravityUsage?
+    @Namespace private var tabSpace
+
+    private static let symbols: [String: NSImage] = {
+        let names = ["claude": "ClaudeSymbol", "codex": "CodexSymbol",
+                     "antigravity": "AntigravitySymbol", "copilot": "CopilotSymbol"]
+        return names.compactMapValues { Bundle.module.url(forResource: $0, withExtension: "svg").flatMap(NSImage.init(contentsOf:)) }
+    }()
+
+    private var selectedProvider: (any AgentProvider)? {
+        AgentCatalog.provider(id: selectedID) ?? AgentCatalog.all.first
+    }
+
+    private var activePlan: String? {
+        switch selectedID {
+        case "claude": claudeUsage?.plan?.capitalized
+        case "antigravity": antigravityUsage?.plan
+        default: nil
+        }
+    }
 
     var body: some View {
         ZStack {
-            if let usage {
+            if claudeUsage != nil || antigravityUsage != nil {
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 6) {
-                        Self.symbol.map { Image(nsImage: $0).resizable().scaledToFit() }
-                            .frame(width: 14, height: 14)
-                            .accessibilityHidden(true)
-                        Text(Self.provider?.title ?? "").font(Theme.Font.label).foregroundStyle(Theme.ink)
-                        if let plan = usage.plan {
-                            Text(plan.capitalized).font(Theme.Font.caption).foregroundStyle(Theme.inkMuted)
-                        }
-                    }
-                    // Plans without a 5-hour limit get no session from the API: only the week shows.
-                    if let session = usage.session {
-                        row(L("Session"), session, color: Theme.accent, help: L("Used of the current 5-hour session."))
-                    }
-                    row(L("Week"), usage.week, color: Theme.you, help: L("Used of this week's limit across every model."))
+                    header
+                    content
+                        .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
                 }
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -457,23 +466,153 @@ private struct AgentUsageBlock: View {
                 .transition(.opacity)
             }
         }
-        // Each organization is signed in to its own account: switching restarts the polling.
+        // Each organization is signed in to its own Claude account: switching restarts the polling.
         .task(id: organization) {
-            withAnimation(.smooth(duration: 0.3)) { usage = nil }
+            withAnimation(.smooth(duration: 0.3)) { claudeUsage = nil }
             while !Task.isCancelled {
                 do {
                     let fresh = try await ClaudeUsageClient.fetch(organization: organization)
-                    withAnimation(.smooth(duration: 0.3)) { usage = fresh }
+                    withAnimation(.smooth(duration: 0.3)) { claudeUsage = fresh }
                 } catch {
-                    NSLog("Agent usage unavailable: %@", String(describing: error))
+                    NSLog("Claude usage unavailable: %@", String(describing: error))
+                }
+                try? await Task.sleep(for: .seconds(60))
+            }
+        }
+        // Antigravity keeps a single login on this Mac.
+        .task {
+            while !Task.isCancelled {
+                do {
+                    let fresh = try await AntigravityUsageClient.fetch()
+                    withAnimation(.smooth(duration: 0.3)) { antigravityUsage = fresh }
+                } catch {
+                    NSLog("Antigravity usage unavailable: %@", String(describing: error))
                 }
                 try? await Task.sleep(for: .seconds(60))
             }
         }
     }
 
-    private func row(_ title: String, _ window: ClaudeUsage.Window?, color: Color, help: String) -> some View {
-        let used = (window?.used ?? 0) / 100
+    /// Active agent title and plan on the left, compact icon tabs for all catalog agents on the right.
+    private var header: some View {
+        HStack(spacing: 6) {
+            HStack(spacing: 5) {
+                Text(selectedProvider?.title ?? "")
+                    .font(Theme.Font.label)
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(1)
+                if let plan = activePlan {
+                    Text(plan)
+                        .font(Theme.Font.caption)
+                        .foregroundStyle(Theme.inkMuted)
+                        .lineLimit(1)
+                }
+            }
+            .contentTransition(.opacity)
+            Spacer(minLength: 4)
+            HStack(spacing: 2) {
+                ForEach(AgentCatalog.all, id: \.id) { provider in
+                    tabButton(for: provider)
+                }
+            }
+            .padding(2)
+            .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+        }
+    }
+
+    private func tabButton(for provider: any AgentProvider) -> some View {
+        let isSelected = selectedID == provider.id
+        let isHovered = hoveredID == provider.id
+        return Button {
+            withAnimation(.snappy(duration: 0.22)) { selectedID = provider.id }
+        } label: {
+            ZStack {
+                if isSelected {
+                    RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous)
+                        .fill(Theme.accentSoft)
+                        .matchedGeometryEffect(id: "usageTab", in: tabSpace)
+                }
+                symbolView(for: provider.id)
+                    .opacity(isSelected ? 1 : isHovered ? 0.85 : 0.45)
+            }
+            .frame(width: 22, height: 20)
+            .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { inside in
+            withAnimation(.snappy(duration: 0.15)) { hoveredID = inside ? provider.id : (hoveredID == provider.id ? nil : hoveredID) }
+        }
+        .help(provider.title)
+        .accessibilityLabel(provider.title)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    @ViewBuilder
+    private func symbolView(for id: String) -> some View {
+        if let image = Self.symbols[id] {
+            Image(nsImage: image)
+                .resizable()
+                .scaledToFit()
+                .frame(width: 12, height: 12)
+                .accessibilityHidden(true)
+        } else {
+            Image(systemName: "chevron.left.forwardslash.chevron.right")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Theme.ink)
+                .accessibilityHidden(true)
+        }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        switch selectedID {
+        case "claude":
+            if let usage = claudeUsage {
+                VStack(alignment: .leading, spacing: 8) {
+                    // Plans without a 5-hour limit get no session from the API: only the week shows.
+                    if let session = usage.session {
+                        row(L("Session"), used: session.used, resetsAt: session.resetsAt, color: Theme.accent,
+                            help: L("Used of the current 5-hour session."))
+                    }
+                    row(L("Week"), used: usage.week?.used ?? 0, resetsAt: usage.week?.resetsAt, color: Theme.you,
+                        help: L("Used of this week's limit across every model."))
+                }
+            } else {
+                emptyNote(L("Sign in to see usage."))
+            }
+        case "antigravity":
+            if let usage = antigravityUsage {
+                if usage.gemini != nil || usage.partner != nil {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if let gemini = usage.gemini {
+                            row("Gemini", used: gemini.used, resetsAt: gemini.resetsAt, color: Theme.accent,
+                                help: L("Used of the Gemini model pool."))
+                        }
+                        if let partner = usage.partner {
+                            row(L("Partner"), used: partner.used, resetsAt: partner.resetsAt, color: Theme.you,
+                                help: L("Used of the partner model pool."))
+                        }
+                    }
+                } else {
+                    emptyNote(L("No active quota limits."))
+                }
+            } else {
+                emptyNote(L("Sign in to see usage."))
+            }
+        default:
+            emptyNote(L("Usage not available yet."))
+        }
+    }
+
+    private func emptyNote(_ text: String) -> some View {
+        Text(text)
+            .font(Theme.Font.caption)
+            .foregroundStyle(Theme.inkMuted)
+            .lineLimit(2)
+    }
+
+    private func row(_ title: String, used percent: Double, resetsAt: Date?, color: Color, help: String) -> some View {
+        let used = percent / 100
         return HStack(spacing: 10) {
             Text(title).font(Theme.Font.caption).foregroundStyle(Theme.inkMuted).frame(width: 52, alignment: .leading)
             UsageBar(fraction: used, color: used > 0.8 ? Theme.danger : color)
@@ -483,7 +622,7 @@ private struct AgentUsageBlock: View {
                 .frame(minWidth: 32, alignment: .trailing)
                 .contentTransition(.numericText())
         }
-        .help(window?.resetsAt.map { help + " " + L("resets \($0.formatted(.dateTime.weekday(.abbreviated).hour().minute()))") } ?? help)
+        .help(resetsAt.map { help + " " + L("resets \($0.formatted(.dateTime.weekday(.abbreviated).hour().minute()))") } ?? help)
         .accessibilityElement(children: .combine)
     }
 }
