@@ -7,6 +7,7 @@ struct ChatMessage: Hashable {
     enum Role { case user, agent }
     let role: Role
     let text: String
+    var time: Date? = nil
 }
 
 /// Reads an agent's conversation from the file its program writes: Claude Code's transcript or
@@ -55,17 +56,40 @@ enum ChatTranscript {
             if entry["type"] as? String == "response_item" {
                 guard let payload = entry["payload"] as? [String: Any], payload["type"] as? String == "message",
                       let role = payload["role"] as? String, role == "user" || role == "assistant" else { return nil }
-                return message(role: role, content: payload["content"])
+                return message(role: role, content: payload["content"], at: entry["timestamp"])
             }
             // Claude Code: {"type":"user"|"assistant","message":{"content":"…"|[…]}}
             guard let type = entry["type"] as? String, type == "user" || type == "assistant",
                   entry["isSidechain"] as? Bool != true, entry["isMeta"] as? Bool != true,
                   let body = entry["message"] as? [String: Any] else { return nil }
-            return message(role: type, content: body["content"])
+            return message(role: type, content: body["content"], at: entry["timestamp"])
         }
     }
 
-    private static func message(role: String, content: Any?) -> ChatMessage? {
+    /// Remote agents: finds the conversation on the agent's host (`known` once found) and
+    /// returns its path and the end of it.
+    static func remoteTail(of agent: AgentRecord, known: String?, on store: AgentStore) async -> (path: String, text: String)? {
+        let id = (agent.conversation ?? agent.id).uuidString.lowercased()
+        let script = #"""
+        f="$2"; [ -f "$f" ] || f=$( (ls "$HOME"/.claude/projects/*/"$1".jsonl; find "$HOME/.local/share/agentboard" "${CODEX_HOME:-$HOME/.codex}/sessions" \( -name "$1.jsonl" -o -name "*-$1.jsonl" \) ) 2>/dev/null | head -1)
+        [ -n "$f" ] || exit 1; printf '%s\n' "$f"; tail -c 262144 "$f"
+        """#
+        guard let ran = await store.run("sh", ["-c", script, "sh", id, known ?? ""], bulk: true), ran.status == 0 else { return nil }
+        let output = String(decoding: ran.output, as: UTF8.self)
+        guard let newline = output.firstIndex(of: "\n") else { return nil }
+        return (String(output[..<newline]), String(output[output.index(after: newline)...]))
+    }
+
+    private static func date(_ value: Any?) -> Date? {
+        guard let text = value as? String else { return nil }
+        let format = ISO8601DateFormatter()
+        format.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = format.date(from: text) { return date }
+        format.formatOptions = [.withInternetDateTime]
+        return format.date(from: text)
+    }
+
+    private static func message(role: String, content: Any?, at time: Any?) -> ChatMessage? {
         let text: String
         if let plain = content as? String {
             text = plain
@@ -78,7 +102,7 @@ enum ChatTranscript {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         // Tags are the programs' own context (commands, environment, reminders), not the user's words.
         guard !trimmed.isEmpty, !trimmed.hasPrefix("<") else { return nil }
-        return ChatMessage(role: role == "user" ? .user : .agent, text: trimmed)
+        return ChatMessage(role: role == "user" ? .user : .agent, text: trimmed, time: date(time))
     }
 
     /// Paths of pictures the text names that exist on this Mac.

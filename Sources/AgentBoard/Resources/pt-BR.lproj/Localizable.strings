@@ -828,3 +828,7 @@
 "Shows this agent's conversation and sends to it." = "Mostra a conversa deste agente e envia para ele.";
 "1 chat" = "1 bate-papo";
 "%lld chats" = "%lld bate-papos";
+"Today" = "Hoje";
+"Yesterday" = "Ontem";
+"Attach" = "Anexar";
+"Attaches pictures, videos or other files to the message." = "Anexa imagens, vídeos ou outros arquivos à mensagem.";
