@@ -221,6 +221,15 @@ private struct TypingBubble: View {
 private struct Bubble: View {
     let message: ChatMessage
     let tail: Bool
+    /// Where the pointer is over the message, from its top; nil when it isn't.
+    @State private var hover: CGFloat?
+    @State private var copied = false
+
+    private func copy() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(message.text, forType: .string)
+        withAnimation(.snappy) { copied = true }
+    }
 
     var body: some View {
         let mine = message.mine
@@ -244,9 +253,35 @@ private struct Bubble: View {
         .background(mine ? Theme.accent : Theme.surfaceDeep,
                     in: UnevenRoundedRectangle(topLeadingRadius: round, bottomLeadingRadius: mine ? round : point,
                                                bottomTrailingRadius: mine ? point : round, topTrailingRadius: round, style: .continuous))
+        .contextMenu { Button(L("Copy")) { copy() } }
         .frame(maxWidth: 460, alignment: mine ? .trailing : .leading)
+        .padding(mine ? .leading : .trailing, mine ? 0 : 40)
+        // The agent's message: a copy button beside it follows the pointer up and down.
+        .overlay(alignment: .topTrailing) {
+            if !mine, let hover {
+                GeometryReader { box in
+                    Button { copy() } label: {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc").font(Theme.Font.label).foregroundStyle(Theme.ink)
+                            .frame(width: 28, height: 28)
+                            .background(Theme.surfaceDeep, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(L("Copies the message."))
+                    .accessibilityLabel(L("Copy"))
+                    .position(x: box.size.width - 18, y: min(max(hover, 14), box.size.height - 14))
+                    .animation(.snappy, value: hover)
+                }
+            }
+        }
+        .contentShape(Rectangle())
+        .onContinuousHover { phase in
+            switch phase {
+            case .active(let point): hover = point.y
+            case .ended: hover = nil; copied = false
+            }
+        }
         .frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
-        .padding(mine ? .leading : .trailing, 40)
+        .padding(mine ? .leading : .trailing, mine ? 40 : 0)
         .environment(\.openURL, OpenURLAction { url in
             NSWorkspace.shared.open(url)
             return .handled
