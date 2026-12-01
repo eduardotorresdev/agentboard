@@ -700,6 +700,9 @@ public final class Orchestrator: CoreService {
         // Signed in as the card's organization; `/login` in the terminal signs that one in.
         environment["CLAUDE_CONFIG_DIR"] = OrganizationHome.prepare(record.organization)?.path
         let tools = toolsURL.map { ToolServerLink(name: ToolCatalog.serverName, url: $0, token: toolServer.token(for: record.id)) }
+        // For agents that read the board's link from the environment (Antigravity).
+        environment["BOARD_TOOLS_URL"] = tools?.url.absoluteString
+        environment["BOARD_TOOLS_TOKEN"] = tools?.token
         session.start(LaunchSpec(executable: executable, arguments: provider.arguments(session: record.conversation ?? record.id, tools: tools),
                                  environment: environment, directory: record.worktree))
     }

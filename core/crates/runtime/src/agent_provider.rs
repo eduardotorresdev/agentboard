@@ -52,8 +52,8 @@ pub struct ToolServerLink {
 pub struct AgentCatalog;
 
 impl AgentCatalog {
-    pub fn all() -> [&'static dyn AgentProvider; 2] {
-        [&ClaudeCode, &Codex]
+    pub fn all() -> [&'static dyn AgentProvider; 3] {
+        [&ClaudeCode, &Codex, &Antigravity]
     }
 
     pub fn provider(id: &str) -> Option<&'static dyn AgentProvider> {
@@ -338,6 +338,100 @@ impl Codex {
     }
 }
 
+/// Google's Antigravity CLI. It takes MCP servers and hooks only from files, so the board's
+/// entries live in its global config (~/.gemini/config), the same for every project and
+/// worktree; each launch hands them the card's link through `BOARD_TOOLS_URL` and
+/// `BOARD_TOOLS_TOKEN`, and without those they do nothing.
+pub struct Antigravity;
+
+impl AgentProvider for Antigravity {
+    fn id(&self) -> &'static str {
+        "antigravity"
+    }
+    fn title(&self) -> &'static str {
+        "Antigravity"
+    }
+    fn subtitle(&self) -> &'static str {
+        "Google's Antigravity CLI"
+    }
+    fn executable(&self) -> &'static str {
+        "agy"
+    }
+    fn install_command(&self) -> Option<&'static str> {
+        Some("curl -fsSL https://antigravity.google/cli/install.sh | bash")
+    }
+
+    fn arguments(&self, session: Uuid, tools: Option<&ToolServerLink>) -> Vec<String> {
+        let home = data_folder::home_directory();
+        if let Some(tools) = tools {
+            Self::install_board_config(&tools.name, &home);
+        }
+        // Agents run unattended on the board: they never stop to ask for a permission.
+        let mut arguments = vec!["--dangerously-skip-permissions".to_string()];
+        // agy picks its own conversation ids; the first hook reports it (as `session_id`) and
+        // the card keeps it as its conversation, so later launches resume it.
+        let id = session.lowercased();
+        if home.join(".gemini/antigravity-cli/brain").join(&id).exists() {
+            arguments.extend(["--conversation".to_string(), id]);
+        }
+        arguments
+    }
+}
+
+impl Antigravity {
+    /// Posts a hook's input to the board, renaming the fields it reads to Claude Code's names.
+    fn hook_command(event: &str) -> String {
+        format!(
+            concat!(
+                r#"[ -n "$BOARD_TOOLS_URL" ] || exit 0; sed -e 's/"hookEventName" *: *"[A-Za-z]*"/"hook_event_name":"{}"/' "#,
+                r#"-e 's/"conversationId"/"session_id"/' -e 's/"transcriptPath"/"transcript_path"/' "#,
+                r#"| curl -s -m 3 -o /dev/null -X POST -H "Authorization: Bearer $BOARD_TOOLS_TOKEN" --data-binary @- "$BOARD_TOOLS_URL/attention" || true"#
+            ),
+            event
+        )
+    }
+
+    /// Reaches the board's HTTP server over stdio, since agy's config can't read the per-card link.
+    // shortcut: assumes agy passes its environment to stdio servers (undocumented); verify with agy installed.
+    const MCP_BRIDGE: &'static str = r#"[ -n "$BOARD_TOOLS_URL" ] || exit 1; exec npx -y mcp-remote "$BOARD_TOOLS_URL" --allow-http --header "Authorization: Bearer $BOARD_TOOLS_TOKEN""#;
+
+    /// Adds the board's entries to agy's global config, keeping the user's own.
+    fn install_board_config(server: &str, home: &Path) {
+        let folder = home.join(".gemini/config");
+        // The turn ended: the agent waits on the developer. A model call: it works again.
+        let hooks = json!({
+            "Stop": [{"type": "command", "timeout": 5, "command": Self::hook_command("Stop")}],
+            "PreInvocation": [{"type": "command", "timeout": 5, "command": Self::hook_command("UserPromptSubmit")}],
+        });
+        merge_json(&folder.join("hooks.json"), |config| config["agentboard"] = hooks);
+        merge_json(&folder.join("mcp_config.json"), |config| {
+            if !config["mcpServers"].is_object() {
+                config["mcpServers"] = json!({});
+            }
+            config["mcpServers"][server] = json!({"command": "sh", "args": ["-c", Self::MCP_BRIDGE]});
+        });
+    }
+}
+
+/// Applies `change` to the JSON object at `path`, writing only when it differs. A file that
+/// isn't a JSON object is the user's and is left alone.
+fn merge_json(path: &Path, change: impl FnOnce(&mut Value)) {
+    let old = std::fs::read_to_string(path).ok();
+    let mut config = match &old {
+        Some(text) => match serde_json::from_str::<Value>(text) {
+            Ok(value) if value.is_object() => value,
+            _ => return,
+        },
+        None => json!({}),
+    };
+    change(&mut config);
+    let text = serde_json::to_string_pretty(&config).unwrap();
+    if old.as_deref() != Some(text.as_str()) {
+        let _ = std::fs::create_dir_all(path.parent().unwrap());
+        let _ = std::fs::write(path, text);
+    }
+}
+
 /// A TOML basic string (JSON's escaping is valid TOML).
 fn toml(value: &str) -> String {
     Value::from(value).to_string()
@@ -382,7 +476,7 @@ mod tests {
         let codex = AgentCatalog::provider("codex").unwrap();
         assert_eq!(codex.executable(), "codex");
         assert_eq!(codex.install_command(), Some("npm install -g @openai/codex"));
-        assert_eq!(AgentCatalog::all().map(|provider| provider.id()), ["claude", "codex"]);
+        assert_eq!(AgentCatalog::all().map(|provider| provider.id()), ["claude", "codex", "antigravity"]);
     }
 
     #[test]
@@ -485,4 +579,40 @@ mod tests {
         assert_eq!((hook.hook_event_name.as_str(), hook.session_id.as_deref(), hook.message), ("Stop", Some("s"), None));
         assert!(AgentHook::from_notification("build finished").is_none());
     }
+    #[test]
+    fn antigravity_board_config_keeps_the_users_own() {
+        let home = std::env::temp_dir().join(Uuid::new().to_string());
+        let folder = home.join(".gemini/config");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("mcp_config.json"), r#"{"mcpServers": {"mine": {"command": "x"}}}"#).unwrap();
+        std::fs::write(folder.join("hooks.json"), "not json").unwrap();
+        Antigravity::install_board_config("board", &home);
+        let mcp: Value = serde_json::from_str(&std::fs::read_to_string(folder.join("mcp_config.json")).unwrap()).unwrap();
+        assert_eq!(mcp["mcpServers"]["mine"]["command"], "x");
+        assert_eq!(mcp["mcpServers"]["board"]["command"], "sh");
+        // A file it can't read stays as the user left it.
+        assert_eq!(std::fs::read_to_string(folder.join("hooks.json")).unwrap(), "not json");
+        std::fs::remove_file(folder.join("hooks.json")).unwrap();
+        Antigravity::install_board_config("board", &home);
+        let hooks: Value = serde_json::from_str(&std::fs::read_to_string(folder.join("hooks.json")).unwrap()).unwrap();
+        assert!(hooks["agentboard"]["Stop"][0]["command"].as_str().unwrap().contains(r#""hook_event_name":"Stop""#));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn antigravity_hook_renames_fields_for_the_board() {
+        let output = std::process::Command::new("sh")
+            .args(["-c", &Antigravity::hook_command("Stop").replace(r#"| curl"#, "; exit 0 #| curl")])
+            .env("BOARD_TOOLS_URL", "http://x")
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
+            .spawn().and_then(|mut child| {
+                use std::io::Write;
+                child.stdin.take().unwrap().write_all(br#"{"hookEventName": "Stop", "conversationId": "abc"}"#)?;
+                child.wait_with_output()
+            }).unwrap();
+        let hook: AgentHook = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(hook.hook_event_name, "Stop");
+        assert_eq!(hook.session_id.as_deref(), Some("abc"));
+    }
+
 }

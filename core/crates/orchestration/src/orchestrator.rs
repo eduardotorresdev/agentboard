@@ -1480,6 +1480,11 @@ impl Turn<'_> {
             None => environment.remove("CLAUDE_CONFIG_DIR"),
         };
         let tools = self.tools_url.clone().map(|url| ToolServerLink { name: ToolCatalog::<()>::SERVER_NAME.to_string(), url, token: self.tool_server.token(record.id) });
+        // For agents that read the board's link from the environment (Antigravity).
+        if let Some(tools) = &tools {
+            environment.insert("BOARD_TOOLS_URL".into(), tools.url.clone());
+            environment.insert("BOARD_TOOLS_TOKEN".into(), tools.token.clone());
+        }
         let arguments = provider.arguments(to_runtime(record.conversation.unwrap_or(record.id)), tools.as_ref());
         session.start(crate::sandbox::wrap(LaunchSpec { executable, arguments, environment, directory: record.worktree.clone() }, &record.worktree, &self.data_folder));
     }

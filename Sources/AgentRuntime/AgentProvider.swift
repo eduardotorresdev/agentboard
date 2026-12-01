@@ -65,7 +65,7 @@ public struct ToolServerLink: Sendable {
 
 /// The agents the app knows about. Adding one means adding a provider here.
 public enum AgentCatalog {
-    public static let all: [any AgentProvider] = [ClaudeCode(), Codex()]
+    public static let all: [any AgentProvider] = [ClaudeCode(), Codex(), Antigravity()]
 
     public static func provider(id: String) -> (any AgentProvider)? {
         all.first { $0.id == id }
@@ -285,6 +285,89 @@ public struct Codex: AgentProvider {
             if file.hasSuffix(suffix) { return true }
         }
         return false
+    }
+}
+
+/// Google's Antigravity CLI. It takes MCP servers and hooks only from files, so the board's
+/// entries live in its global config (~/.gemini/config), the same for every project and
+/// worktree; each launch hands them the card's link through `BOARD_TOOLS_URL` and
+/// `BOARD_TOOLS_TOKEN`, and without those they do nothing.
+public struct Antigravity: AgentProvider {
+    public let id = "antigravity"
+    public let title = "Antigravity"
+    public let subtitle = "Google's Antigravity CLI"
+    public let executable = "agy"
+    public let installCommand: String? = "curl -fsSL https://antigravity.google/cli/install.sh | bash"
+
+    public init() {}
+
+    public func commands(in folder: String) -> [AgentCommand] {
+        [AgentCommand("model", "Switch the model"), AgentCommand("effort", "Set the effort level"),
+         AgentCommand("compact", "Summarize the conversation to free context"), AgentCommand("clear", "Start a new conversation"),
+         AgentCommand("context", "Show what fills the context"), AgentCommand("usage", "Show usage"),
+         AgentCommand("mcp", "Manage MCP servers"), AgentCommand("agents", "Manage subagents"),
+         AgentCommand("skills", "Manage skills"), AgentCommand("permissions", "Manage tool permissions"),
+         AgentCommand("hooks", "Manage hooks"), AgentCommand("config", "Open settings"),
+         AgentCommand("plan", "Plan a task before doing it"), AgentCommand("resume", "Resume a past conversation"),
+         AgentCommand("rewind", "Go back to an earlier point"), AgentCommand("fork", "Branch the conversation"),
+         AgentCommand("diff", "Show the changes made"), AgentCommand("help", "List commands")]
+    }
+
+    public func environment(_ base: [String: String]) -> [String: String] { base }
+
+    public func arguments(session: UUID, tools: ToolServerLink?) -> [String] {
+        if let tools { Self.installBoardConfig(server: tools.name) }
+        // Agents run unattended on the board: they never stop to ask for a permission.
+        let arguments = ["--dangerously-skip-permissions"]
+        // agy picks its own conversation ids; the first hook reports it (as `session_id`) and
+        // the card keeps it as its conversation, so later launches resume it.
+        let id = session.uuidString.lowercased()
+        return Self.conversationExists(id) ? arguments + ["--conversation", id] : arguments
+    }
+
+    /// Posts a hook's input to the board, renaming the fields it reads to Claude Code's names.
+    static func hookCommand(event: String) -> String {
+        #"[ -n "$BOARD_TOOLS_URL" ] || exit 0; sed -e 's/"hookEventName" *: *"[A-Za-z]*"/"hook_event_name":""#
+            + event + #""/' -e 's/"conversationId"/"session_id"/' -e 's/"transcriptPath"/"transcript_path"/' "#
+            + #"| curl -s -m 3 -o /dev/null -X POST -H "Authorization: Bearer $BOARD_TOOLS_TOKEN" --data-binary @- "$BOARD_TOOLS_URL/attention" || true"#
+    }
+
+    /// Reaches the board's HTTP server over stdio, since agy's config can't read the per-card link.
+    // shortcut: assumes agy passes its environment to stdio servers (undocumented); verify with agy installed.
+    static let mcpBridge = #"[ -n "$BOARD_TOOLS_URL" ] || exit 1; exec npx -y mcp-remote "$BOARD_TOOLS_URL" --allow-http --header "Authorization: Bearer $BOARD_TOOLS_TOKEN""#
+
+    /// Adds the board's entries to agy's global config, keeping the user's own.
+    static func installBoardConfig(server: String, home: String = NSHomeDirectory()) {
+        let folder = home + "/.gemini/config"
+        // The turn ended: the agent waits on the developer. A model call: it works again.
+        let hooks: [String: Any] = ["Stop": [["type": "command", "timeout": 5, "command": hookCommand(event: "Stop")]],
+                                    "PreInvocation": [["type": "command", "timeout": 5, "command": hookCommand(event: "UserPromptSubmit")]]]
+        merge(folder + "/hooks.json") { $0["agentboard"] = hooks }
+        merge(folder + "/mcp_config.json") { config in
+            var servers = config["mcpServers"] as? [String: Any] ?? [:]
+            servers[server] = ["command": "sh", "args": ["-c", mcpBridge]]
+            config["mcpServers"] = servers
+        }
+    }
+
+    private static func merge(_ path: String, _ change: (inout [String: Any]) -> Void) {
+        let old = FileManager.default.contents(atPath: path)
+        var json: [String: Any] = [:]
+        if let old {
+            // Never overwrite a file we can't read: it's the user's.
+            guard let parsed = (try? JSONSerialization.jsonObject(with: old)) as? [String: Any] else { return }
+            json = parsed
+        }
+        change(&json)
+        guard let data = try? JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
+              data != old else { return }
+        try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
+    }
+
+    /// agy keeps each conversation's logs in ~/.gemini/antigravity-cli/brain/<id>.
+    static func conversationExists(_ id: String, home: String = NSHomeDirectory()) -> Bool {
+        FileManager.default.fileExists(atPath: home + "/.gemini/antigravity-cli/brain/" + id)
     }
 }
 

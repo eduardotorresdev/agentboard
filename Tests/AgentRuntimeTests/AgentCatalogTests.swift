@@ -7,7 +7,7 @@ struct AgentCatalogTests {
         let codex = try #require(AgentCatalog.provider(id: "codex"))
         #expect(codex.executable == "codex")
         #expect(codex.installCommand == "npm install -g @openai/codex")
-        #expect(AgentCatalog.all.map(\.id) == ["claude", "codex"])
+        #expect(AgentCatalog.all.map(\.id) == ["claude", "codex", "antigravity"])
     }
 
     @Test func locateSearchesPathThenFallbacks() throws {
