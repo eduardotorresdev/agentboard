@@ -91,7 +91,9 @@ fi
 # SIGTERM leaves the agents on the core (Cmd+Q would end them).
 for pid in $APP_PIDS; do
     kill -TERM "$pid" 2>/dev/null || true
-    for _ in $(seq 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    # A busy app can take well over 5 s to quit; open would then only bring the old one forward.
+    for _ in $(seq 300); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    kill -0 "$pid" 2>/dev/null && echo "install: the running app didn't quit in 30 s; quit it and open AgentBoard to use the new version." >&2
 done
 OPEN_ARGS=()
 for name in AGENTBOARD_HOME AGENTBOARD_CORE_SOCKET AGENTBOARD_BACKGROUND AGENTBOARD_SCREENS; do
