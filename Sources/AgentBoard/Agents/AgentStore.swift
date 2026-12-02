@@ -331,17 +331,9 @@ final class AgentStore {
         isLoaded = true
         statuses = client.known
         client.onStatus = { [weak self] id, status in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    let before = self.statuses[id]?.state
-                    self.statuses[id] = status
-                    if before != status.state { self.syncMemory(of: id, now: status.state) }
-                }
-            }
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.statuses[id] = status } }
         }
         client.subscribeToStatuses()
-        syncAllMemory()
         client.onHost = { [weak self] stats in
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.hostStats = stats } }
         }

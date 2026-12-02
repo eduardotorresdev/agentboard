@@ -18,8 +18,6 @@ pub const USAGE: &str = "usage: agentboard <command>
   status       who is signed in, and whether the host is up
   vault pull   apply the account's vault (skills, MCP servers, GitHub login) to this home
   vault status which vault version is applied, and whether its key is here
-  memory export <organization> <worktree>  the worktree's project memory, as JSON
-  memory import <organization> <slug>      merge project memory files (JSON on stdin), newer wins
   boards       the computers this host trusts, and the ones waiting to be
   trust <fingerprint or key>    let that computer use this host
   untrust <fingerprint or key>  stop letting it

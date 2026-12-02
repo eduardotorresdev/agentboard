@@ -1481,23 +1481,17 @@ impl Turn<'_> {
         // the board (`./run`) must not reach this core, or its data folder.
         environment.retain(|key, _| !key.starts_with("AGENTBOARD_"));
         // Signed in as the card's organization; `/login` in the terminal signs that one in.
-        let claude_directory = prepare_organization(record.organization);
-        match &claude_directory {
+        match prepare_organization(record.organization) {
             Some(folder) => environment.insert("CLAUDE_CONFIG_DIR".into(), folder.to_string_lossy().into_owned()),
             None => environment.remove("CLAUDE_CONFIG_DIR"),
         };
-        // What it memorizes is the project's, shared by its every worktree (`project_memory`).
-        let memory = provider
-            .keeps_memory()
-            .then(|| crate::project_memory::prepare(&record.worktree, record.organization.map(to_runtime), claude_directory.as_deref(), &self.data_folder))
-            .flatten();
         let tools = self.tools_url.clone().map(|url| ToolServerLink { name: ToolCatalog::<()>::SERVER_NAME.to_string(), url, token: self.tool_server.token(record.id) });
         // For agents that read the board's link from the environment (Antigravity).
         if let Some(tools) = &tools {
             environment.insert("BOARD_TOOLS_URL".into(), tools.url.clone());
             environment.insert("BOARD_TOOLS_TOKEN".into(), tools.token.clone());
         }
-        let arguments = provider.arguments_with_memory(to_runtime(record.conversation.unwrap_or(record.id)), tools.as_ref(), memory.as_deref());
+        let arguments = provider.arguments(to_runtime(record.conversation.unwrap_or(record.id)), tools.as_ref());
         session.start(crate::sandbox::wrap(LaunchSpec { executable, arguments, environment, directory: record.worktree.clone() }, &record.worktree, &self.data_folder));
     }
 }

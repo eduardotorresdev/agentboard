@@ -33,15 +33,6 @@ pub trait AgentProvider: Send + Sync {
     /// Arguments that start the conversation bound to `session`, or resume it if it exists, with
     /// the board's tools available through `tools` when given.
     fn arguments(&self, session: Uuid, tools: Option<&ToolServerLink>) -> Vec<String>;
-    /// Whether the agent keeps a memory of the project in a folder of its own, which the board
-    /// then shares by every worktree of the project (`project_memory`) through `arguments_with_memory`.
-    fn keeps_memory(&self) -> bool {
-        false
-    }
-    /// `arguments`, keeping the agent's memory in `memory` when given.
-    fn arguments_with_memory(&self, session: Uuid, tools: Option<&ToolServerLink>, _memory: Option<&Path>) -> Vec<String> {
-        self.arguments(session, tools)
-    }
     /// Adjusts the environment inherited from the core.
     fn environment(&self, base: HashMap<String, String>) -> HashMap<String, String> {
         base
@@ -150,15 +141,6 @@ impl AgentProvider for ClaudeCode {
     }
 
     fn arguments(&self, session: Uuid, tools: Option<&ToolServerLink>) -> Vec<String> {
-        self.arguments_with_memory(session, tools, None)
-    }
-
-    /// Its auto memory, in a folder `autoMemoryDirectory` names.
-    fn keeps_memory(&self) -> bool {
-        true
-    }
-
-    fn arguments_with_memory(&self, session: Uuid, tools: Option<&ToolServerLink>, memory: Option<&Path>) -> Vec<String> {
         let id = session.lowercased();
         // Agents run unattended on the board: they never stop to ask for a permission.
         let mut arguments = vec!["--dangerously-skip-permissions".to_string()];
@@ -166,7 +148,7 @@ impl AgentProvider for ClaudeCode {
             // Both options take several values: each is ended by the next option.
             arguments.extend(["--mcp-config".to_string(), Self::mcp_config(tools), "--allowedTools".to_string(), format!("mcp__{}", tools.name)]);
         }
-        arguments.extend(["--settings".to_string(), Self::settings(tools, memory)]);
+        arguments.extend(["--settings".to_string(), Self::settings(tools)]);
         if let Some(plugin) = tools.and_then(|_| board_plugin()) {
             arguments.extend(["--plugin-dir".to_string(), plugin.to_string_lossy().into_owned()]);
         }
@@ -254,9 +236,8 @@ impl ClaudeCode {
         })
     }
 
-    /// The attention hooks, and the context and question hooks when the agent has the board's
-    /// tools; and where its memory is, when given.
-    fn settings(tools: Option<&ToolServerLink>, memory: Option<&Path>) -> String {
+    /// The attention hooks, and the context and question hooks when the agent has the board's tools.
+    fn settings(tools: Option<&ToolServerLink>) -> String {
         let entry = |hooks: Vec<Value>| json!([{ "hooks": hooks }]);
         let attention = Self::attention_hook(tools);
         let mut hooks = json!({"Stop": entry(vec![attention.clone()]), "Notification": entry(vec![attention.clone()])});
@@ -272,11 +253,7 @@ impl ClaudeCode {
         }
         // Fullscreen is where Claude takes the mouse: selecting and copying terminal text on the
         // card only works there, whatever the host's own settings say.
-        let mut settings = json!({ "hooks": hooks, "tui": "fullscreen" });
-        if let Some(memory) = memory {
-            settings["autoMemoryDirectory"] = json!(memory.to_string_lossy());
-        }
-        settings.to_string()
+        json!({ "hooks": hooks, "tui": "fullscreen" }).to_string()
     }
 
     /// Claude Code writes each conversation to ~/.claude/projects/<escaped cwd>/<session>.jsonl
@@ -642,13 +619,6 @@ mod tests {
         let settings: Value = serde_json::from_str(&alone[2]).unwrap();
         assert_eq!(settings["hooks"].as_object().unwrap().len(), 3);
         assert_eq!(settings["hooks"]["Stop"][0]["hooks"][0]["command"], r#"printf '\033]9;agentboard-hook:%s\007' "$(base64 | tr -d '\n')" > /dev/tty 2>/dev/null || true"#);
-        assert!(settings.get("autoMemoryDirectory").is_none());
-
-        // The project's memory folder, when the board gives one, in the same settings.
-        assert!(ClaudeCode.keeps_memory() && !Codex.keeps_memory());
-        let remembering = ClaudeCode.arguments_with_memory(session, None, Some(Path::new("/data/memory/github.com+a+b")));
-        let settings: Value = serde_json::from_str(&remembering[2]).unwrap();
-        assert_eq!(settings["autoMemoryDirectory"], "/data/memory/github.com+a+b");
 
         let environment = ClaudeCode.environment([("CLAUDECODE", "1"), ("CLAUDE_CODE_ENTRYPOINT", "cli"), ("PATH", "/bin")].map(|(key, value)| (key.to_string(), value.to_string())).into());
         assert_eq!(environment.keys().collect::<Vec<_>>(), ["PATH"]);

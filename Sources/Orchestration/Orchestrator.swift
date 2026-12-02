@@ -698,15 +698,12 @@ public final class Orchestrator: CoreService {
         // the board (`./run`) must not reach this core, or its data folder.
         for key in environment.keys where key.hasPrefix("AGENTBOARD_") { environment[key] = nil }
         // Signed in as the card's organization; `/login` in the terminal signs that one in.
-        let claudeDirectory = OrganizationHome.prepare(record.organization)
-        environment["CLAUDE_CONFIG_DIR"] = claudeDirectory?.path
-        // What it memorizes is the project's, shared by its every worktree (`ProjectMemory`).
-        let memory = provider.keepsMemory ? ProjectMemory.prepare(worktree: record.worktree, organization: record.organization, claudeDirectory: claudeDirectory) : nil
+        environment["CLAUDE_CONFIG_DIR"] = OrganizationHome.prepare(record.organization)?.path
         let tools = toolsURL.map { ToolServerLink(name: ToolCatalog.serverName, url: $0, token: toolServer.token(for: record.id)) }
         // For agents that read the board's link from the environment (Antigravity).
         environment["BOARD_TOOLS_URL"] = tools?.url.absoluteString
         environment["BOARD_TOOLS_TOKEN"] = tools?.token
-        session.start(LaunchSpec(executable: executable, arguments: provider.arguments(session: record.conversation ?? record.id, tools: tools, memory: memory),
+        session.start(LaunchSpec(executable: executable, arguments: provider.arguments(session: record.conversation ?? record.id, tools: tools),
                                  environment: environment, directory: record.worktree))
     }
 
