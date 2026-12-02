@@ -617,6 +617,7 @@ struct OrchestratorTests {
         client.onService { data in
             guard case .toolCall(let call, let name, let arguments, let caller)? = BoardEvent(data) else { return }
             let platform = (try? JSONSerialization.jsonObject(with: arguments) as? [String: Any])?["platform"] as? String
+            if name == "board_screenshot" { return client.send(.toolResult(call: call, result: WireToolResult(.text(String(decoding: arguments, as: UTF8.self))))) }
             client.send(.toolResult(call: call, result: WireToolResult(.text("\(name) for \(caller == a.id ? "Ada" : "someone")\(platform.map { " on \($0)" } ?? "")"))))
         }
         let answered = try await call("browser_list", as: a.id, on: core)
@@ -627,6 +628,12 @@ struct OrchestratorTests {
         // The platform reaches the board as the agent gave it; whether it may run there is the board's call.
         let opened = try await call("simulator_open", ["platform": "android", "device": "tablet"], as: a.id, on: core)
         #expect(opened.text == "simulator_open for Ada on android")
+        // The board draws the caller's board from what the core sends: what is on it, where, and what to frame.
+        let shot = try await call("board_screenshot", ["elements": ["Ada"], "maxWidth": 800], as: a.id, on: core)
+        let sent = try #require(try JSONSerialization.jsonObject(with: Data(shot.text.utf8)) as? [String: Any])
+        let drawn = try #require((sent["elements"] as? [[String: Any]])?.first)
+        #expect(drawn["name"] as? String == "Ada" && drawn["kind"] as? String == "agent" && sent["worktree"] as? String == a.worktree)
+        #expect(sent["focus"] as? [String] == [a.id.uuidString] && sent["maxWidth"] as? Int == 800 && (sent["links"] as? [Any])?.isEmpty == true)
         client.disconnect()
         try await Task.sleep(for: .milliseconds(100))
         let alone = try await call("browser_list", as: a.id, on: core)

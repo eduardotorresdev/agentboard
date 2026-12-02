@@ -6,8 +6,8 @@ use crate::image_card::ImageRecord;
 use crate::image_group::{Direction, ImageGroup};
 use crate::orchestrator::{is_inline_space, Turn};
 
-/// `element_layout`, `element_move` and the `group_` tools: an agent sees where everything on
-/// its board sits and how big it is, moves and resizes it, and keeps images and videos in
+/// `element_layout`, `board_screenshot`, `element_move` and the `group_` tools: an agent sees where
+/// everything on its board sits and how big it is, sees the board as a picture, moves and resizes it, and keeps images and videos in
 /// organizational groups (see `ImageGroup`).
 pub(crate) struct LayoutTools;
 
@@ -93,6 +93,45 @@ fn listing(turn: &Turn, caller: Uuid) -> String {
     lines.join("\n")
 }
 
+/// Asks the board to draw the caller's board: the core knows what is on it and where, the
+/// board how it looks (Swift's `BoardPicture`).
+fn screenshot(turn: &mut Turn, arguments: &Map<String, Value>, caller: Uuid, reply: Reply) {
+    let on_board = turn.bus.elements_on_board_of(caller, &turn.board);
+    let mut ids = Vec::new();
+    let elements: Vec<Value> = on_board
+        .iter()
+        .filter_map(|element| {
+            let frame = turn.frame_of(element.id)?;
+            ids.push(element.id);
+            Some(json!({"id": element.id.to_string(), "name": element.name, "kind": element.kind.0, "x": frame.min_x(), "y": frame.min_y(), "width": frame.width(), "height": frame.height()}))
+        })
+        .collect();
+    let links: Vec<Value> = turn.bus.graph().connections().iter().filter(|line| ids.contains(&line.a) && ids.contains(&line.b)).map(|line| json!([line.a.to_string(), line.b.to_string()])).collect();
+    let mut relayed = Map::new();
+    relayed.insert("elements".into(), Value::Array(elements));
+    relayed.insert("links".into(), Value::Array(links));
+    if let Some(card) = turn.record(caller) {
+        relayed.insert("worktree".into(), json!(card.worktree));
+        relayed.insert("organization".into(), json!(card.organization_id().to_string()));
+    }
+    if let Some(addresses) = arguments.get("elements").and_then(Value::as_array).filter(|addresses| !addresses.is_empty()) {
+        let mut focus = Vec::new();
+        for address in addresses {
+            match element(turn, Some(address), caller) {
+                Ok(found) => focus.push(json!(found.id.to_string())),
+                Err(refusal) => return reply.send(ToolResult::error(refusal)),
+            }
+        }
+        relayed.insert("focus".into(), Value::Array(focus));
+    }
+    for key in ["rect", "maxWidth"] {
+        if let Some(value) = arguments.get(key) {
+            relayed.insert(key.into(), value.clone());
+        }
+    }
+    turn.relay("board_screenshot", &relayed, caller, reply)
+}
+
 fn move_element(turn: &mut Turn, arguments: &Map<String, Value>, caller: Uuid, reply: Reply) {
     let found = match element(turn, arguments.get("element"), caller) {
         Ok(found) => found,
@@ -147,7 +186,7 @@ impl<'a> ToolProvider<Turn<'a>> for LayoutTools {
     fn instructions(&self, _turn: &mut Turn<'a>, _caller: Uuid) -> Option<String> {
         Some(
             "element_layout lists every element of your board with its place and size (board points; x grows right, y grows \
-             down) and the organizational groups. element_move moves an element, resizes it, or both. Groups keep images and \
+             down) and the organizational groups; board_screenshot shows it as a picture. element_move moves an element, resizes it, or both. Groups keep images and \
              videos, nothing else, in one column (vertical) or one row (horizontal), snapped to the group's grid on a light \
              panel of a palette color: group_create makes one, group_edit changes its direction, color or members, \
              group_remove dissolves it and leaves its pictures in place. Moving or resizing a grouped picture moves or \
@@ -166,6 +205,19 @@ impl<'a> ToolProvider<Turn<'a>> for LayoutTools {
             ToolDefinition::new(
                 "element_layout",
                 "Lists every element of your board with its top left corner (x, y), width and height in board points (x grows right, y grows down), and the organizational groups with their members.",
+            ),
+            tool(
+                "board_screenshot",
+                "A PNG of your board: each card as its frame with its name and kind, images with their pixels, post-its with \
+                 their text, the lines between elements and the sketches. Frames everything, or only `elements` or `rect`. \
+                 Needs the board open.",
+                json!({"type": "object", "properties": {
+                    "elements": {"type": "array", "items": {"type": "string"}, "description": "Frame only these elements, by name or id."},
+                    "rect": {"type": "object", "description": "Frame only this area, in board points as element_layout gives them.",
+                             "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "width": {"type": "number"}, "height": {"type": "number"}},
+                             "required": ["x", "y", "width", "height"]},
+                    "maxWidth": {"type": "number", "description": "The widest the picture gets, in pixels: 1600 by default, 200 to 4000."},
+                }}),
             ),
             tool(
                 "element_move",
@@ -231,6 +283,7 @@ impl<'a> ToolProvider<Turn<'a>> for LayoutTools {
                 turn.remove_image_group(group.id);
                 format!("Dissolved “{}”; its pictures stay where they are.", group.name)
             }),
+            "board_screenshot" => return screenshot(turn, arguments, caller, reply),
             _ => return move_element(turn, arguments, caller, reply),
         };
         reply.send(result.map_or_else(|refusal: String| ToolResult::error(refusal), ToolResult::text))

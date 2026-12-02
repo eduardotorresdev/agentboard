@@ -937,6 +937,15 @@ fn browser_calls_go_to_the_board() {
     assert_eq!(serde_json::from_slice::<Value>(&arguments).unwrap(), json!({"platform": "android", "device": "tablet"}));
     board.send(BoardRequest::ToolResult { call: id, result: WireToolResult::new(&ToolResult::text("opened")) });
     assert_eq!(opened.join().unwrap(), ("opened".to_string(), false));
+    // The board draws the caller's board from what the core sends: what is on it, where, and what to frame.
+    let shot = call("board_screenshot", json!({"elements": ["Ada"], "maxWidth": 800}));
+    board.wait("the screenshot call", |events| relayed(events, "board_screenshot").is_some());
+    let (id, arguments, _) = relayed(&board.events, "board_screenshot").unwrap();
+    let arguments: Value = serde_json::from_slice(&arguments).unwrap();
+    assert_eq!((&arguments["elements"][0]["name"], &arguments["elements"][0]["kind"], &arguments["worktree"]), (&json!("Ada"), &json!("agent"), &json!(a.worktree)));
+    assert_eq!((&arguments["focus"], &arguments["maxWidth"], &arguments["links"]), (&json!([a.id.to_string()]), &json!(800), &json!([])));
+    board.send(BoardRequest::ToolResult { call: id, result: WireToolResult::new(&ToolResult::text("drawn")) });
+    assert_eq!(shot.join().unwrap(), ("drawn".to_string(), false));
 
     let unanswered = call("worktree_set_title", json!({"title": "Hosts"}));
     board.wait("the second call", |events| relayed(events, "worktree_set_title").is_some());
@@ -1007,7 +1016,7 @@ fn the_tools_are_listed_with_their_instructions() {
                     browser_screenshot browser_click browser_type browser_press browser_scroll browser_evaluate browser_console browser_wait simulator_open simulator_list \
                     simulator_snapshot simulator_screenshot simulator_tap simulator_swipe simulator_type simulator_press simulator_wait simulator_close project_list project_create chat_send \
                     worktree_set_title host_list worktree_create worktree_remove agent_start agent_close agent_clear agent_compact terminal_open postit_remove element_connect browser_close \
-                    element_layout element_move group_create group_edit group_remove \
+                    element_layout board_screenshot element_move group_create group_edit group_remove \
                     decision_guide decision_open decision_echo decision_withdraw";
     assert_eq!(names, expected.split_whitespace().collect::<Vec<_>>());
     let open = tools.as_array().unwrap().iter().find(|tool| tool["name"] == "simulator_open").unwrap();

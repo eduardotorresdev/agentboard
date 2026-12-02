@@ -1,8 +1,8 @@
 import Connections
 import Foundation
 
-/// `element_layout`, `element_move` and the `group_` tools: an agent sees where everything on
-/// its board sits and how big it is, moves and resizes it, and keeps images and videos in
+/// `element_layout`, `board_screenshot`, `element_move` and the `group_` tools: an agent sees where
+/// everything on its board sits and how big it is, sees the board as a picture, moves and resizes it, and keeps images and videos in
 /// organizational groups (see `ImageGroup`).
 @MainActor
 final class LayoutTools: ToolProvider {
@@ -17,7 +17,7 @@ final class LayoutTools: ToolProvider {
     func instructions(for caller: UUID) -> String? {
         """
         element_layout lists every element of your board with its place and size (board points; x grows right, y grows \
-        down) and the organizational groups. element_move moves an element, resizes it, or both. Groups keep images and \
+        down) and the organizational groups; board_screenshot shows it as a picture. element_move moves an element, resizes it, or both. Groups keep images and \
         videos, nothing else, in one column (vertical) or one row (horizontal), snapped to the group's grid on a light \
         panel of a palette color: group_create makes one, group_edit changes its direction, color or members, \
         group_remove dissolves it and leaves its pictures in place. Moving or resizing a grouped picture moves or \
@@ -37,6 +37,20 @@ final class LayoutTools: ToolProvider {
         [ToolDefinition(
             name: "element_layout",
             description: "Lists every element of your board with its top left corner (x, y), width and height in board points (x grows right, y grows down), and the organizational groups with their members."),
+         ToolDefinition(
+            name: "board_screenshot",
+            description: """
+                A PNG of your board: each card as its frame with its name and kind, images with their pixels, post-its with \
+                their text, the lines between elements and the sketches. Frames everything, or only `elements` or `rect`. \
+                Needs the board open.
+                """,
+            inputSchema: ["type": "object", "properties": [
+                "elements": ["type": "array", "items": ["type": "string"], "description": "Frame only these elements, by name or id."],
+                "rect": ["type": "object", "description": "Frame only this area, in board points as element_layout gives them.",
+                         "properties": ["x": ["type": "number"], "y": ["type": "number"], "width": ["type": "number"], "height": ["type": "number"]],
+                         "required": ["x", "y", "width", "height"]] as [String: Any],
+                "maxWidth": ["type": "number", "description": "The widest the picture gets, in pixels: 1600 by default, 200 to 4000."],
+            ] as [String: Any]]),
          ToolDefinition(
             name: "element_move",
             description: """
@@ -95,6 +109,8 @@ final class LayoutTools: ToolProvider {
         switch name {
         case "element_layout":
             return .text(listing(for: caller))
+        case "board_screenshot":
+            return await screenshot(arguments, for: caller)
         case "group_create":
             guard let direction else { return .error("Give `direction`: vertical or horizontal.") }
             switch pictures(arguments, for: caller) {
@@ -165,6 +181,37 @@ final class LayoutTools: ToolProvider {
         let rotation = item.rotation.map { $0 == 0 ? "" : ", rotated \(Int(($0 * 180 / .pi).rounded()))°" } ?? ""
         let text = item.text.isEmpty ? "" : ", \(item.kind == .frame ? "name" : "text") “\(item.text)”"
         return head + place + rotation + text
+    }
+
+    /// Asks the board to draw the caller's board: the core knows what is on it and where, the
+    /// board how it looks (see `BoardPicture`).
+    private func screenshot(_ arguments: [String: Any], for caller: UUID) async -> ToolResult {
+        let elements = store.bus.elements(onBoardOf: caller).compactMap { element -> [String: Any]? in
+            guard let frame = store.frame(of: element.id) else { return nil }
+            return ["id": element.id.uuidString, "name": element.name, "kind": element.kind.rawValue,
+                    "x": Double(frame.minX), "y": Double(frame.minY), "width": Double(frame.width), "height": Double(frame.height)]
+        }
+        let ids = Set(elements.compactMap { ($0["id"] as? String).flatMap(UUID.init(uuidString:)) })
+        var relayed: [String: Any] = [
+            "elements": elements,
+            "links": store.bus.graph.connections.filter { ids.contains($0.a) && ids.contains($0.b) }.map { [$0.a.uuidString, $0.b.uuidString] },
+        ]
+        if let card = store.record(caller) {
+            relayed["worktree"] = card.worktree
+            relayed["organization"] = card.organizationID.uuidString
+        }
+        if let addresses = arguments["elements"] as? [Any], !addresses.isEmpty {
+            var focus: [String] = []
+            for address in addresses {
+                switch store.element(address, onBoardOf: caller) {
+                case .failure(let refusal): return .error(refusal.reason)
+                case .success(let found): focus.append(found.id.uuidString)
+                }
+            }
+            relayed["focus"] = focus
+        }
+        for key in ["rect", "maxWidth"] where arguments[key] != nil { relayed[key] = arguments[key] }
+        return await store.relay("board_screenshot", arguments: relayed, caller: caller)
     }
 
     private func move(_ arguments: [String: Any], for caller: UUID) async -> ToolResult {

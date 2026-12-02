@@ -142,7 +142,7 @@ final class AgentStore {
         removalRequests.removeFirst().answer(allowed)
     }
 
-    /// The removal tools the core leaves to the board: asking the user, and removing its own elements.
+    /// The `board_` tools the core leaves to the board: asking the user, removing and moving its own elements, drawing a board.
     private func removalCall(_ name: String, _ arguments: [String: Any]) async -> ToolResult {
         switch name {
         case "board_confirm_removal":
@@ -162,6 +162,8 @@ final class AgentStore {
                   let x = arguments["x"] as? Double, let y = arguments["y"] as? Double else { return .error("Nothing to move.") }
             elementMovers.values.forEach { $0(id, CGPoint(x: x, y: y)) }
             return .text("moved")
+        case "board_screenshot":
+            return boardPicture(arguments)
         default:
             return .error("This board can't run “\(name)”.")
         }

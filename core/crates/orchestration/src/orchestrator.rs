@@ -1323,6 +1323,8 @@ impl Turn<'_> {
                 "Projects live"
             } else if name == "board_move" {
                 "Browsers and simulators live"
+            } else if name == "board_screenshot" {
+                "Pictures of boards are drawn"
             } else if name.starts_with("simulator_") {
                 "Simulators run"
             } else if name.starts_with("chat_") {
