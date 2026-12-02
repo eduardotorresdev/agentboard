@@ -108,14 +108,22 @@ struct ChatView: View {
                     .textFieldStyle(.plain).font(Theme.Font.reading).foregroundStyle(Theme.ink)
                     .lineLimit(1...8)
                     .focused($focused)
-                    .onSubmit { send(to: agent) }
+                    // Return breaks the line; Command-Return sends.
+                    .onKeyPress(.return, phases: .down) { press in
+                        if press.modifiers.contains(.command) {
+                            send(to: agent)
+                        } else {
+                            NSApp.sendAction(#selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)), to: nil, from: nil)
+                        }
+                        return .handled
+                    }
                     .padding(.horizontal, 12).padding(.vertical, 8)
                     .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
                     .onChange(of: draft) { notice = nil }
                 let empty = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 Button { send(to: agent) } label: { Round(symbol: "arrow.up", on: !empty) }
                     .buttonStyle(.plain).disabled(empty)
-                    .help(L("Sends the message to the agent."))
+                    .help(L("Sends the message to the agent (⌘↩)."))
                     .accessibilityLabel(L("Send"))
             }
         }
