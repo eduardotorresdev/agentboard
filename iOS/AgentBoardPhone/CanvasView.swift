@@ -75,6 +75,61 @@ struct CanvasView: View {
         return path.strokedPath(StrokeStyle(lineWidth: width, lineCap: .round))
     }
 
+    @ViewBuilder private func boardLayer(cards: [Card], notes: [PostIt], media: [Media], streamed: [Element], board: CGRect, scale: CGFloat,
+                            visible: CGRect, frame: @escaping (Card) -> CGRect, frameOf: @escaping (UUID) -> CGRect?,
+                            place: @escaping (CGRect) -> CGRect) -> some View {
+        let current: (UUID, CGRect) -> CGRect = { id, rect in
+            if let dragging, dragging.id == id { return dragging.frame }
+            return rect
+        }
+        ZStack(alignment: .topLeading) {
+            let hung = link.lines.compactMap { line -> (line: Line, points: [CGPoint])? in
+                guard let a = frameOf(line.a), let b = frameOf(line.b) else { return nil }
+                return (line, Ropes.points(line, place(a), place(b)))
+            }
+            let ropes = hung.map(\.points)
+            // As the Mac's lines: faint, dashed, a dot where each meets its card. Board
+            // points: they thicken with zoom.
+            Path { path in
+                for points in ropes { path.addLines(points) }
+            }
+            .stroke(Theme.faint, style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round, dash: [4, 5]))
+            Path { path in
+                for point in ropes.flatMap({ [$0.first, $0.last].compactMap { $0 } }) {
+                    path.addEllipse(in: CGRect(x: point.x - 3.5, y: point.y - 3.5, width: 7, height: 7))
+                }
+            }
+            .fill(Theme.faint)
+            lineTargets(hung, scale: scale)
+            ForEach(notes) { note in
+                held(PostItView(note: note), note.id, at: place(current(note.id, note.frame)))
+                    .onTapGesture { tap(note.id, otherwise: { edit(note) }) }
+            }
+            ForEach(media) { item in
+                held(MediaView(link: link, item: item), item.id, at: place(current(item.id, item.frame)))
+                    // Alongside a video's own controls.
+                    .simultaneousGesture(TapGesture().onEnded { tap(item.id, otherwise: {}) })
+            }
+            ForEach(streamed) { element in
+                held(ElementTile(element: element), element.id, at: place(element.frame))
+                    .onTapGesture { tap(element.id, otherwise: { watching = element }) }
+            }
+            ForEach(cards) { card in
+                let cardFrame: CGRect = frame(card)
+                let rect: CGRect = place(cardFrame)
+                let isLive: Bool = visible.intersects(cardFrame)
+                let isLifted: Bool = lifted?.id == card.id || connecting == card.id
+                let rasterized: CGFloat = rasterZoom ?? scale
+                CardView(link: link, card: card, live: isLive, zoom: rasterized,
+                         lifted: isLifted, place: worktree.place)
+                .frame(width: rect.width, height: rect.height)
+                .offset(x: rect.minX, y: rect.minY)
+                .onTapGesture { tap(card.id, otherwise: { opened = card }) }
+                .accessibilityAction(named: "Actions") { acting = .init(id: card.id) }
+            }
+        }
+    }
+
     enum Adding: Identifiable { case postIt, runner; var id: Self { self } }
 
     var body: some View {
@@ -94,66 +149,33 @@ struct CanvasView: View {
             let focus = board
             let fit = min(1, geometry.size.width / focus.width, geometry.size.height / focus.height)
             let scale = zoom == 0 ? fit : zoom
-            let origin = CGPoint(x: focus.midX * scale - geometry.size.width / 2 - offset.width,
-                                 y: focus.midY * scale - geometry.size.height / 2 - offset.height)
+            let originX: CGFloat = focus.midX * scale - geometry.size.width / 2 - offset.width
+            let originY: CGFloat = focus.midY * scale - geometry.size.height / 2 - offset.height
+            let origin = CGPoint(x: originX, y: originY)
             #if DEBUG
             // Each element's board frame and where it lands on screen, once per layout change.
             let _ = DebugLayout.log(scale: scale, origin: origin, [("card", cards.map { ($0.name, $0.frame) }), ("postit", notes.map { ($0.name, $0.frame) }), ("image", media.map { ($0.name, $0.frame) })])
             #endif
             // What the screen shows, in board points: only cards there draw live.
             let visible = CGRect(x: origin.x / scale, y: origin.y / scale, width: geometry.size.width / scale, height: geometry.size.height / scale)
-            let current = { (id: UUID, rect: CGRect) in dragging?.id == id ? dragging!.frame : rect }
-            let frame = { (card: Card) in current(card.id, card.frame) }
-            let frameOf = { (id: UUID) -> CGRect? in (cards.first { $0.id == id }?.frame ?? others[id]).map { current(id, $0) } }
-            let place = { (rect: CGRect) in rect.offsetBy(dx: -board.minX, dy: -board.minY) }
+            let current: (UUID, CGRect) -> CGRect = { id, rect in
+                if let dragging, dragging.id == id { return dragging.frame }
+                return rect
+            }
+            let frame: (Card) -> CGRect = { card in current(card.id, card.frame) }
+            let frameOf: (UUID) -> CGRect? = { id in
+                guard let rect = cards.first(where: { $0.id == id })?.frame ?? others[id] else { return nil }
+                return current(id, rect)
+            }
+            let place: (CGRect) -> CGRect = { rect in rect.offsetBy(dx: -board.minX, dy: -board.minY) }
 
             ZStack(alignment: .topLeading) {
                 Theme.canvas
                 DotGrid(origin: origin, scale: scale)
                 // The board, laid out once in its own points; panning and zooming only move and
                 // scale it as a whole.
-                ZStack(alignment: .topLeading) {
-                    let hung = link.lines.compactMap { line -> (line: Line, points: [CGPoint])? in
-                        guard let a = frameOf(line.a), let b = frameOf(line.b) else { return nil }
-                        return (line, Ropes.points(line, place(a), place(b)))
-                    }
-                    let ropes = hung.map(\.points)
-                    // As the Mac's lines: faint, dashed, a dot where each meets its card. Board
-                    // points: they thicken with zoom.
-                    Path { path in
-                        for points in ropes { path.addLines(points) }
-                    }
-                    .stroke(Theme.faint, style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round, dash: [4, 5]))
-                    Path { path in
-                        for point in ropes.flatMap({ [$0.first, $0.last].compactMap { $0 } }) {
-                            path.addEllipse(in: CGRect(x: point.x - 3.5, y: point.y - 3.5, width: 7, height: 7))
-                        }
-                    }
-                    .fill(Theme.faint)
-                    lineTargets(hung, scale: scale)
-                    ForEach(notes) { note in
-                        held(PostItView(note: note), note.id, at: place(current(note.id, note.frame)))
-                            .onTapGesture { tap(note.id, otherwise: { edit(note) }) }
-                    }
-                    ForEach(media) { item in
-                        held(MediaView(link: link, item: item), item.id, at: place(current(item.id, item.frame)))
-                            // Alongside a video's own controls.
-                            .simultaneousGesture(TapGesture().onEnded { tap(item.id, otherwise: {}) })
-                    }
-                    ForEach(streamed) { element in
-                        held(ElementTile(element: element), element.id, at: place(element.frame))
-                            .onTapGesture { tap(element.id, otherwise: { watching = element }) }
-                    }
-                    ForEach(cards) { card in
-                        let rect = place(frame(card))
-                        CardView(link: link, card: card, live: visible.intersects(frame(card)), zoom: rasterZoom ?? scale,
-                                 lifted: lifted?.id == card.id || connecting == card.id, place: worktree.place)
-                        .frame(width: rect.width, height: rect.height)
-                        .offset(x: rect.minX, y: rect.minY)
-                        .onTapGesture { tap(card.id, otherwise: { opened = card }) }
-                        .accessibilityAction(named: "Actions") { acting = .init(id: card.id) }
-                    }
-                }
+                boardLayer(cards: cards, notes: notes, media: media, streamed: streamed, board: board, scale: scale,
+                           visible: visible, frame: frame, frameOf: frameOf, place: place)
                 .frame(width: board.width, height: board.height, alignment: .topLeading)
                 .scaleEffect(scale, anchor: .topLeading)
                 .offset(x: board.minX * scale - origin.x, y: board.minY * scale - origin.y)
@@ -163,14 +185,20 @@ struct CanvasView: View {
             .contentShape(Rectangle())
             .gesture(BoardTouches(
                 lift: { point in
-                    let at = CGPoint(x: (point.x + origin.x) / scale, y: (point.y + origin.y) / scale)
+                    let atX: CGFloat = (point.x + origin.x) / scale
+                    let atY: CGFloat = (point.y + origin.y) / scale
+                    let at = CGPoint(x: atX, y: atY)
                     // Drawn bottom to top; the Mac's browsers and simulators stay where the Mac puts them.
-                    var layers: [(id: UUID, frame: CGRect, movable: Bool)] = notes.map { ($0.id, $0.frame, true) }
-                    layers += media.map { ($0.id, $0.frame, true) }
-                    layers += streamed.map { ($0.id, $0.frame, false) }
-                    layers += cards.map { ($0.id, $0.frame, true) }
-                    guard connecting == nil, let top = layers.last(where: { $0.frame.contains(at) }), top.movable else { return false }
-                    lifted = (top.id, CGPoint(x: at.x - top.frame.minX, y: at.y - top.frame.minY), top.frame)
+                    var layers: [(id: UUID, frame: CGRect, movable: Bool)] = []
+                    for n in notes { layers.append((id: n.id, frame: n.frame, movable: true)) }
+                    for m in media { layers.append((id: m.id, frame: m.frame, movable: true)) }
+                    for e in streamed { layers.append((id: e.id, frame: e.frame, movable: false)) }
+                    for c in cards { layers.append((id: c.id, frame: c.frame, movable: true)) }
+                    guard connecting == nil else { return false }
+                    let hit = layers.last { (layer: (id: UUID, frame: CGRect, movable: Bool)) -> Bool in layer.frame.contains(at) }
+                    guard let top = hit, top.movable else { return false }
+                    let grab = CGPoint(x: at.x - top.frame.minX, y: at.y - top.frame.minY)
+                    lifted = (top.id, grab, top.frame)
                     dragging = (top.id, top.frame)
                     return true
                 },
@@ -178,15 +206,18 @@ struct CanvasView: View {
                     // Read live: several touches arrive between renders, so the values captured
                     // by this body are already stale.
                     let scale = zoom == 0 ? fit : zoom
-                    let origin = CGPoint(x: focus.midX * scale - geometry.size.width / 2 - offset.width,
-                                         y: focus.midY * scale - geometry.size.height / 2 - offset.height)
+                    let originX: CGFloat = focus.midX * scale - geometry.size.width / 2 - offset.width
+                    let originY: CGFloat = focus.midY * scale - geometry.size.height / 2 - offset.height
+                    let origin = CGPoint(x: originX, y: originY)
                     // Zoom around the fingers' centroid and pan with it: the board point under the
                     // fingers stays under them.
                     var next = scale
                     if current.count >= 2 {
                         let spread = { (points: [CGPoint]) -> CGFloat in
                             let c = Self.centroid(points)
-                            return points.map { hypot($0.x - c.x, $0.y - c.y) }.reduce(0, +)
+                            var sum: CGFloat = 0
+                            for p in points { sum += hypot(p.x - c.x, p.y - c.y) }
+                            return sum
                         }
                         let before = spread(previous)
                         if before > 1 { next = min(3, max(0.1, scale * spread(current) / before)) }
@@ -194,20 +225,28 @@ struct CanvasView: View {
                     var newOrigin = origin
                     if !current.isEmpty {
                         let c0 = Self.centroid(previous), c1 = Self.centroid(current)
-                        newOrigin = CGPoint(x: (c0.x + origin.x) / scale * next - c1.x, y: (c0.y + origin.y) / scale * next - c1.y)
+                        let nx: CGFloat = (c0.x + origin.x) / scale * next - c1.x
+                        let ny: CGFloat = (c0.y + origin.y) / scale * next - c1.y
+                        newOrigin = CGPoint(x: nx, y: ny)
                         zoom = next
-                        offset = CGSize(width: focus.midX * next - geometry.size.width / 2 - newOrigin.x,
-                                        height: focus.midY * next - geometry.size.height / 2 - newOrigin.y)
+                        let w: CGFloat = focus.midX * next - geometry.size.width / 2 - newOrigin.x
+                        let h: CGFloat = focus.midY * next - geometry.size.height / 2 - newOrigin.y
+                        offset = CGSize(width: w, height: h)
                     }
                     if let held, let lifted, var moved = dragging?.frame {
-                        moved.origin = CGPoint(x: (held.x + newOrigin.x) / next - lifted.grab.x, y: (held.y + newOrigin.y) / next - lifted.grab.y)
+                        let mx: CGFloat = (held.x + newOrigin.x) / next - lifted.grab.x
+                        let my: CGFloat = (held.y + newOrigin.y) / next - lifted.grab.y
+                        moved.origin = CGPoint(x: mx, y: my)
                         dragging = (lifted.id, moved)
                     }
                 },
                 end: {
                     if let dragging, let lifted {
                         // Let go where it was lifted: its actions, as the Mac's right click.
-                        let shift = hypot(dragging.frame.minX - lifted.from.minX, dragging.frame.minY - lifted.from.minY) * (zoom == 0 ? fit : zoom)
+                        let dx: CGFloat = dragging.frame.minX - lifted.from.minX
+                        let dy: CGFloat = dragging.frame.minY - lifted.from.minY
+                        let live: CGFloat = zoom == 0 ? fit : zoom
+                        let shift: CGFloat = hypot(dx, dy) * live
                         if shift < 8 { acting = .init(id: lifted.id) } else { link.place(dragging.id, at: dragging.frame) }
                     }
                     dragging = nil
@@ -223,35 +262,8 @@ struct CanvasView: View {
                 }
             }
         }
-        .overlay(alignment: .bottom) {
-            if let connecting {
-                HStack(spacing: 12) {
-                    Text("Tap what to connect \(link.elementName(connecting)) to.")
-                        .font(Theme.Font.label).foregroundStyle(Theme.ink)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Button("Cancel") { withAnimation(.snappy) { self.connecting = nil } }
-                        .buttonStyle(SolidButton(fill: Theme.surfaceDeep, text: Theme.ink))
-                }
-                .padding(12)
-                .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
-                .padding(16)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-        }
-        .overlay(alignment: .topTrailing) {
-            // The bar steps aside in zen; its tools and the way out float over the canvas.
-            if zen {
-                HStack(spacing: 6) {
-                    addMenu.buttonStyle(SolidButton(fill: Theme.surfaceDeep, text: Theme.ink))
-                    Button { withAnimation(.smooth) { zen = false } } label: { Image(systemName: "figure.walk") }
-                        .buttonStyle(SolidButton(fill: Theme.surfaceDeep, text: Theme.ink))
-                        .accessibilityLabel("Leave zen mode")
-                        .accessibilityHint("Brings back the bar.")
-                }
-                .padding(.horizontal, 12).padding(.top, 4)
-                .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .topTrailing)))
-            }
-        }
+        .overlay(alignment: .bottom) { connectBar }
+        .overlay(alignment: .topTrailing) { zenTools }
         .toolbar(zen ? .hidden : .visible, for: .navigationBar)
         .statusBarHidden(zen)
         .navigationTitle(worktree.title)
@@ -346,14 +358,7 @@ struct CanvasView: View {
             }
             .presentationDetents([.medium, .large])
         }
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button { withAnimation(.smooth) { zen = true } } label: { Image(systemName: "figure.mind.and.body") }
-                    .accessibilityLabel("Zen mode")
-                    .accessibilityHint("Hides everything but the canvas, its tools, and Needs you.")
-            }
-            ToolbarItem(placement: .topBarTrailing) { addMenu }
-        }
+        .toolbar { boardTools }
         .sheet(item: $acting, onDismiss: act) { item in
             ItemActions(link: link, id: item.id) { chosen = (item.id, $0) }
         }
@@ -417,6 +422,46 @@ struct CanvasView: View {
     }
 
     /// The element tools: what can be added to this board.
+    @ToolbarContentBuilder private var boardTools: some ToolbarContent {
+        ToolbarItem(placement: .topBarTrailing) {
+            Button { withAnimation(.smooth) { zen = true } } label: { Image(systemName: "figure.mind.and.body") }
+                .accessibilityLabel("Zen mode")
+                .accessibilityHint("Hides everything but the canvas, its tools, and Needs you.")
+        }
+        ToolbarItem(placement: .topBarTrailing) { addMenu }
+    }
+
+    @ViewBuilder private var connectBar: some View {
+        if let connecting {
+            HStack(spacing: 12) {
+                Text("Tap what to connect \(link.elementName(connecting)) to.")
+                    .font(Theme.Font.label).foregroundStyle(Theme.ink)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button("Cancel") { withAnimation(.snappy) { self.connecting = nil } }
+                    .buttonStyle(SolidButton(fill: Theme.surfaceDeep, text: Theme.ink))
+            }
+            .padding(12)
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
+            .padding(16)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+
+    @ViewBuilder private var zenTools: some View {
+        // The bar steps aside in zen; its tools and the way out float over the canvas.
+        if zen {
+            HStack(spacing: 6) {
+                addMenu.buttonStyle(SolidButton(fill: Theme.surfaceDeep, text: Theme.ink))
+                Button { withAnimation(.smooth) { zen = false } } label: { Image(systemName: "figure.walk") }
+                    .buttonStyle(SolidButton(fill: Theme.surfaceDeep, text: Theme.ink))
+                    .accessibilityLabel("Leave zen mode")
+                    .accessibilityHint("Brings back the bar.")
+            }
+            .padding(.horizontal, 12).padding(.top, 4)
+            .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .topTrailing)))
+        }
+    }
+
     private var addMenu: some View {
         Menu {
             Section("Agent") {
