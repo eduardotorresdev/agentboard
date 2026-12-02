@@ -402,7 +402,7 @@ private struct NeedsYouDecisions: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.extraLarge)
-                    .help(L("Opens its worktree with its card in focus; the decision stays on the card."))
+                    .help(L("Opens its workspace with its card in focus; the decision stays on the card."))
                     Button(action: onLater) {
                         Label(L("Later"), systemImage: "arrow.turn.down.right").font(.system(size: 14, weight: .semibold))
                     }
@@ -584,7 +584,7 @@ private struct NeedsYouCard: View {
                 }
                     .buttonStyle(.bordered)
                     .controlSize(.extraLarge)
-                    .help(L("Opens its worktree with its card in focus, and takes it off this list."))
+                    .help(L("Opens its workspace with its card in focus, and takes it off this list."))
             }
             if isActive && questions == nil {
                 Button(action: onDone) {

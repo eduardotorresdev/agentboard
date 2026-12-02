@@ -31,7 +31,7 @@ struct NewWorktreeDialog: View {
     }
 
     var body: some View {
-        AppDialog(title: L("New Worktree"), subtitle: project.name) {
+        AppDialog(title: L("New Workspace"), subtitle: project.name) {
             VStack(alignment: .leading, spacing: 14) {
                 FormRow(label: L("Name"), message: message, isError: draft.problem != nil,
                         // With the host row under it, room kept for a message is a hole in the form.
@@ -46,14 +46,14 @@ struct NewWorktreeDialog: View {
                 .help(draft.check?.fullPath ?? "")
                 if !remoteHosts.isEmpty { hostRow }
                 if let created {
-                    DialogError(message: L("The worktree was created, but git reported a problem: \(created.warning)"))
+                    DialogError(message: L("The workspace was created, but git reported a problem: \(created.warning)"))
                 } else if let error = draft.error {
                     DialogError(message: error)
                 }
             }
         } footer: {
             if let created {
-                Button(L("Open Worktree")) { finish(created.worktree) }
+                Button(L("Open Workspace")) { finish(created.worktree) }
                     .buttonStyle(DialogButtonStyle(prominent: true))
                     .keyboardShortcut(.defaultAction)
             } else {
@@ -91,6 +91,7 @@ struct NewWorktreeDialog: View {
     }
 
     private func opened(_ worktree: Worktree, _ result: Git.CreatedWorktree) {
+        store.addWorkspace(worktree, to: project)
         // The typed name is the initial title; agents may refine it, unlike a user rename.
         store.setInitialTitle(draft.trimmedName, path: worktree.path)
         if let warning = result.warning {
@@ -106,8 +107,8 @@ struct NewWorktreeDialog: View {
     /// Where the worktree goes: this Mac, or one of the account's hosts that is online.
     private var hostRow: some View {
         FormRow(label: L("Host"), message: hasOrigin
-            ? L("Where the worktree's folder is and its agents and runners run.")
-            : L("This project has no origin remote, so its worktrees can only be on this Mac.")) {
+            ? L("Where the workspace's folder is and its agents and runners run.")
+            : L("This project has no origin remote, so its workspaces can only be on this Mac.")) {
             Menu {
                 Button(L("This Mac")) { hostID = nil }
                 ForEach(remoteHosts) { host in
@@ -323,7 +324,7 @@ final class WorktreeDraft {
         let base = slug(name).nonEmptyOr("worktree")
         guard Git.headCommit(in: repository) != nil else {
             return Check(name: name, branch: base, location: Git.worktreeLocation(for: base, in: home),
-                         problem: L("The repository has no commits yet. Make a first commit, then add worktrees."), start: .newBranch(from: nil))
+                         problem: L("The repository has no commits yet. Make a first commit, then add workspaces."), start: .newBranch(from: nil))
         }
         for number in 1 ... 99 {
             let branch = number == 1 ? base : "\(base)-\(number)"
@@ -336,7 +337,7 @@ final class WorktreeDraft {
             return Check(name: name, branch: branch, location: location, start: start)
         }
         return Check(name: name, branch: base, location: Git.worktreeLocation(for: base, in: home),
-                     problem: L("Too many worktrees already use this name. Pick another name."), start: .newBranch(from: nil))
+                     problem: L("Too many workspaces already use this name. Pick another name."), start: .newBranch(from: nil))
     }
 
     /// "Fix the Login redirect!" → "fix-the-login-redirect"; other scripts are transliterated

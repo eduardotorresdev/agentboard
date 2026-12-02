@@ -282,7 +282,7 @@ private let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfF
     git("-C", rig.repo.path, "branch", "topic")
     git("-C", rig.repo.path, "push", "-u", "origin", "topic")
     #expect(await !tools.call("worktree_create", arguments: ["branch": "topic", "host": "builder"], caller: caller.id).isError)
-    let remote = try #require(rig.projects.worktrees[rig.project.id]?.last { $0.host == rig.host })
+    let remote = try #require(rig.projects.hostWorktrees[rig.host]?[rig.project.path]?.last)
 
     // The tool lists it with its host.
     let listed = await tools.call("project_list", arguments: [:], caller: caller.id)
@@ -325,7 +325,7 @@ private let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfF
     rig.hosts.local.insert(caller)
     #expect(await !ProjectTools(projects: rig.projects, agents: rig.hosts.local, hosts: rig.hosts)
         .call("worktree_create", arguments: ["branch": "topic", "host": "builder"], caller: caller.id).isError)
-    let remote = try #require(rig.projects.worktrees[rig.project.id]?.last { $0.host == rig.host })
+    let remote = try #require(rig.projects.hostWorktrees[rig.host]?[rig.project.path]?.last)
     let there = rig.hosts.store(for: rig.host)
     let agent = AgentRecord(id: UUID(), worktree: remote.path, providerID: "claude", name: "Agent", frame: .zero, organization: home)
     there.insert(agent)

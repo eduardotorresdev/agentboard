@@ -192,7 +192,7 @@ package enum Git {
 
     /// What creating a worktree for `branch` checks out: the local branch with exactly that
     /// name; else a remote's (origin's when several have it), as a new local branch tracking it;
-    /// else a new branch from HEAD.
+    /// else a new branch from the repository's default branch (see `defaultBranch`).
     package enum WorktreeStart: Equatable {
         case existingBranch
         /// Only a remote has it: "origin/fix".
@@ -207,8 +207,21 @@ package enum Git {
         if let remote = remotes.first(where: { $0 == "origin/\(branch)" }) ?? remotes.sorted().first {
             return .remoteBranch(remote)
         }
-        let head = try? run(["-C", repository, "symbolic-ref", "--quiet", "--short", "HEAD"])
-        return .newBranch(from: head?.trimmingCharacters(in: .whitespacesAndNewlines))
+        return .newBranch(from: defaultBranch(in: repository))
+    }
+
+    /// The branch new worktrees start from: the one origin's HEAD names, else a local `main` or
+    /// `master`, else the branch the checkout is on; nil on a detached HEAD with none of those.
+    package static func defaultBranch(in repository: String) -> String? {
+        func output(_ arguments: [String]) -> String? {
+            let text = (try? run(["-C", repository] + arguments))?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return text?.isEmpty == false ? text : nil
+        }
+        if let remote = output(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]), remote.hasPrefix("origin/") {
+            return String(remote.dropFirst("origin/".count))
+        }
+        if let local = ["main", "master"].first(where: { refs("refs/heads/\($0)", in: repository)?.isEmpty == false }) { return local }
+        return output(["symbolic-ref", "--quiet", "--short", "HEAD"])
     }
 
     /// Full names of the refs matching `pattern`; nil when git can't say.
@@ -299,8 +312,9 @@ package enum Git {
                 _ = try? run(["-C", repository, "branch", "--set-upstream-to=\(remote)", branch])
             case .newBranch(let base):
                 guard host != nil else {
-                    guard let head = headCommit(in: repository) else {
-                        throw GitError(message: L("The repository has no commits yet. Make a first commit, then add worktrees."))
+                    // The default branch as this Mac has it, else HEAD (a base with no local branch yet).
+                    guard let head = base.flatMap({ commit("refs/heads/\($0)", in: repository) }) ?? headCommit(in: repository) else {
+                        throw GitError(message: L("The repository has no commits yet. Make a first commit, then add workspaces."))
                     }
                     try makeBranch(at: head)
                     break

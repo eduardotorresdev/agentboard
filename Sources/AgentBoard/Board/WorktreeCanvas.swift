@@ -189,7 +189,7 @@ private struct CanvasToolbar: View {
                     .buttonStyle(ToolbarButtonStyle(icon: true))
                     .fixedSize()
                     .accessibilityLabel(L("Add file tree"))
-                    .help(L("Browse the worktree's files and leave notes on their lines for the connected agents."))
+                    .help(L("Browse the workspace's files and leave notes on their lines for the connected agents."))
             }
         }
         .font(.system(size: 18, weight: .medium))
@@ -199,7 +199,7 @@ private struct CanvasToolbar: View {
 
     /// An iOS Simulator or an Android emulator; a host's worktree only runs Android.
     @ViewBuilder private var addSimulator: some View {
-        let android = L("An Android emulator on the worktree's machine, which you and the connected agents can use.")
+        let android = L("An Android emulator on the workspace's machine, which you and the connected agents can use.")
         if onHost {
             Button { board.addSimulator(.android) } label: { Image(systemName: "iphone") }
                 .help(android)

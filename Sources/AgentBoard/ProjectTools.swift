@@ -137,7 +137,7 @@ final class ProjectTools {
             return .error("Give the `path` of the worktree, as project_list shows it.")
         }
         // Every worktree of the organization's projects, here and on the account's hosts; a list's first is the checkout itself.
-        var found: (worktree: Worktree, project: Project, isMain: Bool)?
+        var found: (worktree: Worktree, project: Project, isCheckout: Bool)?
         for project in projects.projects(in: record.organizationID) where found == nil {
             let lists = [Git.worktrees(at: project.path) ?? []] + remoteHosts.map { projects.hostWorktrees[$0.id]?[project.path] ?? [] }
             for list in lists {
@@ -145,7 +145,7 @@ final class ProjectTools {
             }
         }
         guard let found else { return .error("No worktree at \(path) in your organization's projects. project_list shows them.") }
-        guard !found.isMain else { return .error("\(path) is the project's main checkout, not a worktree that can be removed.") }
+        guard !found.isCheckout else { return .error("\(path) is where the project's repository lives, not a worktree that can be removed.") }
         guard !(found.worktree.host == agents.host?.id && found.worktree.path == record.worktree) else {
             return .error("That is the worktree your card is in.")
         }

@@ -387,14 +387,14 @@ struct Rig {
     #expect(FileManager.default.fileExists(atPath: path + "/.git"))
     #expect(Git.worktrees(at: rig.repo.path)?.count == 1, "nothing was added on this Mac")
 
-    // It lists under the project, after this Mac's, without the host's clone itself; and the
-    // database remembers it for the next launch.
-    let listed = try #require(rig.projects.worktrees[rig.project.id])
+    // The host's list has it after its clone, and the database remembers it for the next launch;
+    // an agent's worktree isn't a workspace, so the sidebar doesn't list it.
+    let listed = try #require(rig.projects.hostWorktrees[rig.host]?[rig.repo.path])
     #expect(listed.count == 2)
     let remote = try #require(listed.last)
     #expect(remote.host == rig.host && remote.branch == "topic")
     #expect(URL(fileURLWithPath: remote.path).resolvingSymlinksInPath().path == path)
-    #expect(!rig.projects.isMain(remote, in: rig.project))
+    #expect(rig.projects.worktrees[rig.project.id]?.isEmpty == true)
     #expect(try Database(url: rig.folder.appendingPathComponent("board.sqlite")).hostWorktrees()[rig.host]?[rig.repo.path]?.count == 2)
 
     // A second one fetches first: a branch pushed since is continued, not started again.
@@ -402,7 +402,7 @@ struct Rig {
     git("-C", rig.repo.path, "push", "origin", "pushed")
     let second = await tools.call("worktree_create", arguments: ["branch": "pushed", "host": rig.host.uuidString.lowercased()], caller: caller.id)
     #expect(!second.isError, "\(second)")
-    #expect(rig.projects.worktrees[rig.project.id]?.count == 3)
+    #expect(rig.projects.hostWorktrees[rig.host]?[rig.repo.path]?.count == 3)
 
     // An agent on the host finds its project from its worktree, and its own host is the default.
     let there = rig.hosts.store(for: rig.host)
@@ -412,7 +412,7 @@ struct Rig {
     let third = await ProjectTools(projects: rig.projects, agents: there, hosts: rig.hosts)
         .call("worktree_create", arguments: ["branch": "from-the-host"], caller: agent.id)
     #expect(!third.isError, "\(third)")
-    #expect(rig.projects.worktrees[rig.project.id]?.filter { $0.host == rig.host }.count == 3)
+    #expect(rig.projects.hostWorktrees[rig.host]?[rig.repo.path]?.count == 4)
     // This Mac's core stands in for the host's and reports no stats: host_list then shows none.
     let hostList = await there.projectTools?.call("host_list", arguments: [:], caller: agent.id)
     #expect(hostList?.isError == false)
@@ -422,7 +422,7 @@ struct Rig {
 
     // Removing runs on the host too.
     rig.projects.removeWorktree(remote, from: rig.project, force: false)
-    try await waitUntil { rig.projects.worktrees[rig.project.id]?.contains(remote) == false }
+    try await waitUntil { rig.projects.hostWorktrees[rig.host]?[rig.repo.path]?.contains(remote) == false }
     #expect(!FileManager.default.fileExists(atPath: path))
     #expect(rig.projects.errorMessage == nil)
 }
@@ -472,11 +472,11 @@ struct Rig {
     // Without a host it is made on the caller's own: here, this Mac.
     let local = await tools.call("worktree_create", arguments: ["branch": "here", "project": "repo"], caller: caller.id)
     #expect(!local.isError, "\(local)")
-    #expect(rig.projects.worktrees[rig.project.id]?.map(\.branch) == ["main", "here"])
-    #expect(rig.projects.worktrees[rig.project.id]?.allSatisfy { $0.host == nil } == true)
+    #expect(Git.worktrees(at: rig.repo.path)?.map(\.branch) == ["main", "here"])
+    #expect(rig.projects.worktrees[rig.project.id]?.isEmpty == true, "an agent's worktree isn't a workspace")
 
-    // Removing one: never the main checkout, and work that would be lost keeps it unless forced.
-    let here = try #require(rig.projects.worktrees[rig.project.id]?.last?.path)
+    // Removing one: never the repository's own folder, and work that would be lost keeps it unless forced.
+    let here = try #require(Git.worktrees(at: rig.repo.path)?.last?.path)
     #expect(await tools.call("worktree_remove", arguments: ["path": rig.repo.path], caller: caller.id).isError)
     #expect(await tools.call("worktree_remove", arguments: ["path": "/nowhere"], caller: caller.id).isError)
     try "draft".write(toFile: here + "/draft.txt", atomically: true, encoding: .utf8)
@@ -484,7 +484,7 @@ struct Rig {
     #expect(kept.isError && text(kept).contains("1 changed file"), "\(kept)")
     let removed = await tools.call("worktree_remove", arguments: ["path": here, "force": true], caller: caller.id)
     #expect(!removed.isError, "\(removed)")
-    #expect(rig.projects.worktrees[rig.project.id]?.map(\.branch) == ["main"] && !FileManager.default.fileExists(atPath: here))
+    #expect(Git.worktrees(at: rig.repo.path)?.map(\.branch) == ["main"] && !FileManager.default.fileExists(atPath: here))
 
     // Signed out, there is only this Mac, and the tool says so.
     await rig.hosts.account.signOut()

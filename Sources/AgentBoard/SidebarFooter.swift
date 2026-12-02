@@ -110,7 +110,7 @@ private struct AppGauges: View {
                          points: samples.map { Double($0.memory) })
             }
             .buttonStyle(.plain)
-            .help(L("Memory the board and everything it started use. Click to see each project and worktree."))
+            .help(L("Memory the board and everything it started use. Click to see each project and workspace."))
             .accessibilityLabel(L("Memory"))
             .popover(isPresented: $showsMemory, arrowEdge: .trailing) {
                 MemoryBreakdown(agents: agents, projects: projects, total: last?.memory ?? 0)
@@ -206,7 +206,7 @@ private struct MemoryBreakdown: View {
             bar(groups, board: board, total: total)
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
-                    row(L("This board"), bytes: board, of: shown, color: Theme.faint, help: L("The app and its core, drawing every worktree, remote ones included."))
+                    row(L("This board"), bytes: board, of: shown, color: Theme.faint, help: L("The app and its core, drawing every workspace, remote ones included."))
                         .padding(.leading, 18)  // lines up with the chevroned rows
                     ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
                         VStack(alignment: .leading, spacing: 6) {
@@ -222,7 +222,7 @@ private struct MemoryBreakdown: View {
                                     ForEach(group.worktrees) { leaf in
                                         disclosure(leaf.id) {
                                             row(leaf.name, bytes: leaf.bytes, of: shown, color: nil,
-                                                help: L("Stops this worktree's agents, runners and terminals to free their memory."), cards: leaf.cards)
+                                                help: L("Stops this workspace's agents, runners and terminals to free their memory."), cards: leaf.cards)
                                         }
                                         .padding(.leading, 18)
                                         if expanded.contains(leaf.id) {

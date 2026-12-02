@@ -31,6 +31,9 @@ enum DatabaseError: Error {
 /// cards and the lines between elements are in the same file, kept by the core (`CardDatabase`).
 final class Database {
     private var db: OpaquePointer?
+    /// True when this connection made the `workspaces` table: the store then makes the worktrees
+    /// the sidebar listed before it existed into workspaces, once.
+    private(set) var madeWorkspaces = false
 
     static func defaultURL() throws -> URL {
         let dir = DataFolder.url
@@ -53,6 +56,7 @@ final class Database {
         guard sqlite3_open(url.path, &db) == SQLITE_OK else { throw error() }
         // The core has the same file open.
         sqlite3_busy_timeout(db, 3000)
+        madeWorkspaces = try !tableExists("workspaces")
         try execute("""
             CREATE TABLE IF NOT EXISTS projects (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -137,6 +141,11 @@ final class Database {
             CREATE TABLE IF NOT EXISTS worktree_positions (
                 worktree TEXT PRIMARY KEY,
                 position INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS workspaces (
+                project INTEGER NOT NULL,
+                worktree TEXT NOT NULL,
+                PRIMARY KEY (project, worktree)
             )
             """)
         if try !columns(of: "projects").contains("organization") {
@@ -182,6 +191,13 @@ final class Database {
         do {
             try execute("ALTER TABLE \(table) ADD COLUMN \(definition)")
         } catch DatabaseError.sqlite(let message) where message.contains("duplicate column name") {}
+    }
+
+    private func tableExists(_ table: String) throws -> Bool {
+        let stmt = try prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
+        defer { sqlite3_finalize(stmt) }
+        bind(stmt, 1, table)
+        return sqlite3_step(stmt) == SQLITE_ROW
     }
 
     private func columns(of table: String) throws -> Set<String> {
@@ -257,9 +273,39 @@ final class Database {
     }
 
     func deleteProject(id: Int64) throws {
-        let stmt = try prepare("DELETE FROM projects WHERE id = ?")
+        for sql in ["DELETE FROM workspaces WHERE project = ?", "DELETE FROM projects WHERE id = ?"] {
+            let stmt = try prepare(sql)
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, id)
+            guard sqlite3_step(stmt) == SQLITE_DONE else { throw error() }
+        }
+    }
+
+    /// The worktrees the user made as workspaces, by project, as `Worktree.id`s. Worktrees agents
+    /// make for themselves aren't here, so the sidebar doesn't list them.
+    func workspaces() throws -> [Int64: Set<String>] {
+        let stmt = try prepare("SELECT project, worktree FROM workspaces")
         defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, id)
+        var result: [Int64: Set<String>] = [:]
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            result[sqlite3_column_int64(stmt, 0), default: []].insert(String(cString: sqlite3_column_text(stmt, 1)))
+        }
+        return result
+    }
+
+    func addWorkspace(_ worktree: String, to project: Int64) throws {
+        let stmt = try prepare("INSERT OR IGNORE INTO workspaces (project, worktree) VALUES (?, ?)")
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int64(stmt, 1, project)
+        bind(stmt, 2, worktree)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { throw error() }
+    }
+
+    /// Forgets the workspace in every project (by `Worktree.id`), once its worktree is removed.
+    func removeWorkspace(_ worktree: String) throws {
+        let stmt = try prepare("DELETE FROM workspaces WHERE worktree = ?")
+        defer { sqlite3_finalize(stmt) }
+        bind(stmt, 1, worktree)
         guard sqlite3_step(stmt) == SQLITE_DONE else { throw error() }
     }
 
@@ -288,7 +334,8 @@ final class Database {
 
     /// Removes the organization and its projects.
     func deleteOrganization(id: UUID) throws {
-        for sql in ["DELETE FROM projects WHERE organization = ?", "DELETE FROM organizations WHERE id = ?"] {
+        for sql in ["DELETE FROM workspaces WHERE project IN (SELECT id FROM projects WHERE organization = ?)",
+                    "DELETE FROM projects WHERE organization = ?", "DELETE FROM organizations WHERE id = ?"] {
             let stmt = try prepare(sql)
             defer { sqlite3_finalize(stmt) }
             bind(stmt, 1, id.uuidString)

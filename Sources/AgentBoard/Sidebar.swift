@@ -162,10 +162,15 @@ struct Sidebar: View {
         let isCollapsed = collapsed.contains(project.id)
         let worktrees = store.worktrees[project.id]
         let keys = worktrees?.map(\.id) ?? []
+        let board = WorktreeSelection(projectID: project.id, worktree: store.board(of: project))
         return VStack(alignment: .leading, spacing: 6) {
-            ProjectHeader(name: project.name, count: worktrees?.count, isCollapsed: isCollapsed,
-                          onAddWorktree: worktrees == nil ? nil : { addingWorktreeTo = project }) {
-                // The release of a hold or drag isn't a click.
+            ProjectHeader(name: project.name, count: worktrees?.count, isCollapsed: isCollapsed, isSelected: selection == board,
+                          onAddWorktree: worktrees == nil ? nil : { addingWorktreeTo = project },
+                          onSelect: {
+                              // The release of a hold or drag isn't a click.
+                              guard drag == nil else { return }
+                              withAnimation(.snappy(duration: 0.3)) { selection = board }
+                          }) {
                 guard drag == nil else { return }
                 withAnimation(.snappy(duration: 0.28)) {
                     if isCollapsed { collapsed.remove(project.id) } else { collapsed.insert(project.id) }
@@ -174,7 +179,7 @@ struct Sidebar: View {
             .simultaneousGesture(reorder)
             .contextMenu {
                 if worktrees != nil {
-                    Button(L("New Worktree…")) { addingWorktreeTo = project }
+                    Button(L("New Workspace…")) { addingWorktreeTo = project }
                     Divider()
                 }
                 Button(L("Remove Project"), role: .destructive) { store.removeProject(project) }
@@ -341,7 +346,7 @@ struct Sidebar: View {
         let board = store.board
         let tag = WorktreeSelection(projectID: nil, worktree: board)
         let source: WorktreeRow.Source = store.isNamedByUser(board) ? .user : .fallback
-        return WorktreeRow(name: store.displayName(of: board), source: source, isMain: false, contents: contents(of: board),
+        return WorktreeRow(name: store.displayName(of: board), source: source, contents: contents(of: board),
                            isBoard: true, isSelected: selection == tag, isRenaming: renaming == board,
                            selectionSpace: selectionSpace,
                            onSelect: { withAnimation(.snappy(duration: 0.3)) { selection = tag } },
@@ -353,7 +358,7 @@ struct Sidebar: View {
                                }
                                renaming = nil
                            })
-            .help(L("A free canvas of your own, outside any project: plan here and have agents set up projects and worktrees."))
+            .help(L("A free canvas of your own, outside any project: plan here and have agents set up projects and workspaces."))
             .contextMenu {
                 Button(L("Rename")) { renaming = board }
                 if source == .user { Button(L("Reset Name")) { store.rename(board, to: "") } }
@@ -365,8 +370,7 @@ struct Sidebar: View {
         let source: WorktreeRow.Source = store.isNamedByUser(worktree) ? .user
             : store.agentTitles[worktree.path] != nil ? .agent : .fallback
         let host = worktree.host.flatMap { id in hosts.account.hosts.first { $0.id == id } }
-        return WorktreeRow(name: store.displayName(of: worktree), source: source,
-                           isMain: store.isMain(worktree, in: project), contents: contents(of: worktree),
+        return WorktreeRow(name: store.displayName(of: worktree), source: source, contents: contents(of: worktree),
                            host: worktree.host == nil ? nil : host?.name ?? "", isOffline: host?.online == false,
                            isSelected: selection == tag, isRenaming: renaming == worktree,
                            selectionSpace: selectionSpace,
@@ -382,10 +386,8 @@ struct Sidebar: View {
             .contextMenu {
                 Button(L("Rename")) { renaming = worktree }
                 Button(L("Pull")) { store.pull(worktree) }
-                if !store.isMain(worktree, in: project) {
-                    Divider()
-                    Button(L("Remove"), role: .destructive) { requestRemoval(of: worktree, in: project) }
-                }
+                Divider()
+                Button(L("Remove Workspace"), role: .destructive) { requestRemoval(of: worktree, in: project) }
             }
     }
 
@@ -544,24 +546,28 @@ private struct PendingRemoval {
         var parts: [String] = []
         if work.changedFiles > 0 { parts.append(L("\(work.changedFiles) files with uncommitted changes")) }
         if work.unpushedCommits > 0 { parts.append(L("\(work.unpushedCommits) commits not pushed")) }
-        return parts.joined(separator: "\n") + "\n\n" + L("Commit and Push saves this work to the remote, then removes the worktree. Remove deletes its folder and loses it.")
+        return parts.joined(separator: "\n") + "\n\n" + L("Commit and Push saves this work to the remote, then removes the workspace. Remove deletes its folder and loses it.")
     }
 }
 
-/// A project's name over its worktrees, after its tile; clicking folds them away.
+/// A project's name over its workspaces, after its tile; clicking opens the project's board, and
+/// its chevron folds the workspaces away.
 private struct ProjectHeader: View {
     let name: String
-    /// Worktrees in the project, nil when it isn't a git repository.
+    /// Workspaces in the project, nil when it isn't a git repository.
     let count: Int?
     let isCollapsed: Bool
-    /// Adds a worktree; nil when the project can't have one.
+    /// The project's board is open.
+    let isSelected: Bool
+    /// Adds a workspace; nil when the project can't have one.
     let onAddWorktree: (() -> Void)?
+    let onSelect: () -> Void
     let onToggle: () -> Void
     @State private var isHovered = false
 
     var body: some View {
         HStack(spacing: 6) {
-            Button(action: onToggle) {
+            Button(action: onSelect) {
                 HStack(spacing: 9) {
                     ProjectTile(name: name)
                     Text(name)
@@ -570,30 +576,35 @@ private struct ProjectHeader: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer(minLength: 4)
-                    if isHovered {
-                        Image(systemName: "chevron.down")
-                            .font(Theme.Font.caption.weight(.semibold))
-                            .foregroundStyle(Theme.inkMuted)
-                            .rotationEffect(.degrees(isCollapsed ? -90 : 0))
-                    } else if let count {
+                    if !isHovered, let count {
                         Text(count, format: .number)
                             .font(Theme.Font.caption.monospacedDigit())
                             .foregroundStyle(Theme.inkMuted)
                     }
                 }
+                .frame(maxHeight: .infinity)
                 .contentShape(.rect)
             }
             .buttonStyle(.plain)
             .accessibilityLabel(name)
             .accessibilityValue(isCollapsed ? L("Collapsed") : L("Expanded"))
-            if let onAddWorktree, isHovered {
-                SidebarIconButton(symbol: "plus", title: L("New Worktree…"), help: L("New Worktree…"), action: onAddWorktree)
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+            .accessibilityAction(named: isCollapsed ? L("Expand") : L("Collapse"), onToggle)
+            if isHovered {
+                SidebarIconButton(symbol: "chevron.down", title: isCollapsed ? L("Expand") : L("Collapse"),
+                                  help: isCollapsed ? L("Shows the project's workspaces.") : L("Hides the project's workspaces."),
+                                  rotation: .degrees(isCollapsed ? -90 : 0), action: onToggle)
                     .transition(.opacity)
+                if let onAddWorktree {
+                    SidebarIconButton(symbol: "plus", title: L("New Workspace…"), help: L("New Workspace…"), action: onAddWorktree)
+                        .transition(.opacity)
+                }
             }
         }
         .padding(.leading, 8)
         .padding(.trailing, 4)
         .frame(height: 32)
+        .background(isSelected ? Theme.accentSoft : .clear, in: .rect(cornerRadius: Theme.Radius.control, style: .continuous))
         .onHover { isHovered = $0 }
         .animation(.snappy(duration: 0.2), value: isHovered)
     }
@@ -604,6 +615,7 @@ private struct SidebarIconButton: View {
     let symbol: String
     let title: String
     let help: String
+    var rotation: Angle = .zero
     let action: () -> Void
     @State private var isHovered = false
 
@@ -611,6 +623,7 @@ private struct SidebarIconButton: View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(Theme.Font.caption.weight(.bold))
+                .rotationEffect(rotation)
                 .foregroundStyle(isHovered ? Theme.ink : Theme.inkMuted)
                 .frame(width: 22, height: 22)
                 .background(isHovered ? Theme.surfaceDeep : Theme.surface, in: .rect(cornerRadius: Theme.Radius.thumb, style: .continuous))
@@ -658,8 +671,6 @@ private struct WorktreeRow: View {
     let name: String
     /// Who gave the title: the user's name locks agents out.
     let source: Source
-    /// The project's own checkout: marked, so no title can pass for it.
-    let isMain: Bool
     let contents: WorktreeContents
     /// The name of the host it lives on, when not this Mac (empty when unknown); nil on this Mac.
     var host: String?
@@ -709,23 +720,17 @@ private struct WorktreeRow: View {
                     .padding(.trailing, 1)
                     .accessibilityHidden(true)
             } else {
-                // Under the project's tile: the main checkout's own mark, else where it lives (a cloud
-                // for a host, a computer for this Mac).
-                Image(systemName: isMain ? "house" : host == nil ? "desktopcomputer" : isOffline ? "icloud.slash" : "icloud")
+                // Under the project's tile: where it lives (a cloud for a host, a computer for this Mac).
+                Image(systemName: host == nil ? "desktopcomputer" : isOffline ? "icloud.slash" : "icloud")
                     .font(Theme.Font.caption)
                     .foregroundStyle(Theme.inkMuted)
                     .frame(width: ProjectTile.size, height: ProjectTile.size)
                     .padding(.trailing, 1)
-                    .help(isMain ? WorktreeTitle.mainLabel : host.map { isOffline ? L("\($0) · offline") : $0 } ?? L("This Mac"))
-                    .accessibilityLabel(isMain ? WorktreeTitle.mainLabel : host.map { isOffline ? L("\($0) · offline") : $0 } ?? L("This Mac"))
+                    .help(host.map { isOffline ? L("\($0) · offline") : $0 } ?? L("This Mac"))
+                    .accessibilityLabel(host.map { isOffline ? L("\($0) · offline") : $0 } ?? L("This Mac"))
             }
             title
             Spacer(minLength: 0)
-            if isMain && source != .fallback {
-                Text(L("main"))
-                    .font(Theme.Font.caption)
-                    .foregroundStyle(isSelected ? Theme.ink : Theme.inkMuted)
-            }
             Circle()
                 .fill(Self.dotColor(status))
                 .frame(width: 6, height: 6)

@@ -7,18 +7,18 @@ import Testing
 // MARK: Fallback
 
 @Test func fallbackKeepsEveryWordAndDot() {
-    #expect(WorktreeTitle.fallback(folder: "release-1.2", isMain: false) == "Release 1.2")
-    #expect(WorktreeTitle.fallback(folder: "hotfix-2.1.3", isMain: false) == "Hotfix 2.1.3")
-    #expect(WorktreeTitle.fallback(folder: "docs-site", isMain: false) == "Docs site")
-    #expect(WorktreeTitle.fallback(folder: "feat-x", isMain: false) == "Feat x")
-    #expect(WorktreeTitle.fallback(folder: "board-input_mentions", isMain: false) == "Board input mentions")
-    #expect(WorktreeTitle.fallback(folder: "storefront", isMain: true) == WorktreeTitle.mainLabel)
+    #expect(WorktreeTitle.fallback(folder: "release-1.2") == "Release 1.2")
+    #expect(WorktreeTitle.fallback(folder: "hotfix-2.1.3") == "Hotfix 2.1.3")
+    #expect(WorktreeTitle.fallback(folder: "docs-site") == "Docs site")
+    #expect(WorktreeTitle.fallback(folder: "feat-x") == "Feat x")
+    #expect(WorktreeTitle.fallback(folder: "board-input_mentions") == "Board input mentions")
+    #expect(WorktreeTitle.fallback(folder: "storefront") == "Storefront")
 }
 
 @Test func userTitleBeatsTheAgentWhichBeatsTheFallback() {
-    #expect(WorktreeTitle.resolve(user: "Mine", agent: "Fix login", folder: "wt-1", isMain: false) == "Mine")
-    #expect(WorktreeTitle.resolve(user: nil, agent: "Fix login", folder: "wt-1", isMain: false) == "Fix login")
-    #expect(WorktreeTitle.resolve(user: nil, agent: nil, folder: "wt-1", isMain: false) == "Wt 1")
+    #expect(WorktreeTitle.resolve(user: "Mine", agent: "Fix login", folder: "wt-1") == "Mine")
+    #expect(WorktreeTitle.resolve(user: nil, agent: "Fix login", folder: "wt-1") == "Fix login")
+    #expect(WorktreeTitle.resolve(user: nil, agent: nil, folder: "wt-1") == "Wt 1")
 }
 
 // MARK: Sanitizing
@@ -59,14 +59,6 @@ import Testing
     for blank in ["\u{FFFC}", "\u{1D159}", "\u{E000}", "\u{0378}", "\u{FFFF}"] {
         #expect(WorktreeTitle.clean(blank) == nil, "\(blank.unicodeScalars.map { String($0.value, radix: 16) })")
     }
-}
-
-@Test func titlesCantPassForTheMainCheckout() {
-    #expect(WorktreeTitle.isReserved("Main checkout"))
-    #expect(WorktreeTitle.isReserved("MAIN  checkout!"))
-    #expect(WorktreeTitle.isReserved("\u{041C}ain checkout"))  // Cyrillic Em
-    #expect(WorktreeTitle.isReserved(WorktreeTitle.mainLabel))
-    #expect(!WorktreeTitle.isReserved("Main checkout fixes"))
 }
 
 // MARK: Renaming
@@ -169,9 +161,8 @@ private func storeWithWorktree() throws -> (ProjectStore, Project, Worktree) {
     #expect(store.displayName(ofPath: path) == "Elsewhere")
 }
 
-@MainActor @Test func agentsCantTitleAWorktreeLikeTheMainCheckout() throws {
+@MainActor @Test func agentsCantTitleAWorktreeWithNothingVisible() throws {
     let (store, _, worktree) = try storeWithWorktree()
-    #expect(store.setAgentTitle("Main checkout", path: worktree.path) == .invalid)
     #expect(store.setAgentTitle("\u{2060}", path: worktree.path) == .invalid)
 }
 

@@ -84,7 +84,7 @@ struct TemplatesMenu: View {
                     .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
-                .help(L("Memorizes this canvas: its cards, their places and lines, to reuse in this project's worktrees."))
+                .help(L("Memorizes this canvas: its cards, their places and lines, to reuse in this project's workspaces."))
             }
         }
         .padding(8)

@@ -26,3 +26,16 @@ enum MyBoard {
     /// What it is called until the user names it.
     static var defaultTitle: String { L("My Board") }
 }
+
+/// A project's own board: a free canvas like `MyBoard`, one per project, that opens when the user
+/// clicks the project in the sidebar. Its folder, in the organization's, is where its agents start.
+enum ProjectBoard {
+    static func worktree(of project: Int64, in organization: UUID) -> Worktree {
+        Worktree(path: OrganizationHome.folder(organization).appendingPathComponent("projects/\(project)/board", isDirectory: true).path, branch: nil)
+    }
+
+    /// Makes the board's folder, so a card can start in it.
+    static func prepare(_ board: Worktree) {
+        try? FileManager.default.createDirectory(atPath: board.path, withIntermediateDirectories: true)
+    }
+}

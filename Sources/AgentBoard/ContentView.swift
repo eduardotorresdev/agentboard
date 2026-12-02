@@ -4,7 +4,7 @@ import Orchestration
 import SwiftUI
 
 struct WorktreeSelection: Hashable {
-    /// nil for the user's own board, which no project holds.
+    /// nil for the user's own board, which no project holds. A project's board has its project.
     let projectID: Project.ID?
     let worktree: Worktree
 }
@@ -260,11 +260,9 @@ struct ContentView: View {
                 .keyboardShortcut("t", modifiers: .command)
             Button(L("Add Post-it")) { boardController.addPostIt() }
                 .keyboardShortcut("p", modifiers: [.command, .shift])
-            Button(L("New Worktree")) {
-                // The open worktree's project; the first one on the user's own board.
-                let path = selection?.worktree.path
-                let id = store.worktrees.first { $0.value.contains { $0.path == path } }?.key
-                addingWorktreeTo = store.projects.first { $0.id == id } ?? store.projects.first
+            Button(L("New Workspace")) {
+                // The open project; the first one on the user's own board.
+                addingWorktreeTo = store.projects.first { $0.id == selection?.projectID } ?? store.projects.first
             }
             .keyboardShortcut("n", modifiers: .command)
             Button(L("Add Project"), action: addProject)
@@ -337,7 +335,7 @@ struct ContentView: View {
         }
         .buttonStyle(.plain)
         .keyboardShortcut("k", modifiers: .command)
-        .help(L("Finds agents, cards, worktrees and actions."))
+        .help(L("Finds agents, cards, workspaces and actions."))
     }
 
     private var devLabel: some View {
@@ -356,7 +354,9 @@ struct ContentView: View {
     private var detail: some View {
         if let selection, let agents = hosts[selection.worktree.host] {
             WorktreeCanvas(agents: agents, browsers: browsers, simulators: simulators, fileTrees: fileTrees, chats: chats, worktree: selection.worktree, board: boardController,
-                           title: selection.projectID == nil ? store.displayName(of: selection.worktree) : nil,
+                           // A board, the user's own or a project's, has no branch: its title shows.
+                           title: selection.projectID == nil || store.project(ofBoard: selection.worktree.path) != nil
+                               ? store.displayName(of: selection.worktree) : nil,
                            database: store.database,
                            // The user's own board keeps its templates under its own folder.
                            project: store.projects.first { $0.id == selection.projectID }?.path ?? selection.worktree.path,
@@ -366,8 +366,8 @@ struct ContentView: View {
         } else if selection != nil {
             SkyCanvas()
         } else {
-            SkyBlobEmptyState(title: L("Select a worktree"),
-                              message: L("Pick a worktree in the sidebar to open it on the canvas."))
+            SkyBlobEmptyState(title: L("Select a workspace"),
+                              message: L("Pick a project or a workspace in the sidebar to open it on the canvas."))
             // Centered on the canvas the sidebar leaves uncovered.
             .padding(.leading, showsSidebar ? sidebarInset : 0)
         }
@@ -397,9 +397,10 @@ struct ContentView: View {
         select(path: path)
     }
 
-    /// Opens the shown organization's worktree at `path`, or its own board.
+    /// Opens the shown organization's workspace at `path`, its own board, or a project's board.
     private func select(path: String) {
         if path == store.board.path { selection = WorktreeSelection(projectID: nil, worktree: store.board) }
+        if let project = store.project(ofBoard: path) { select(project) }
         for project in store.projects {
             if let worktree = store.worktrees[project.id]?.first(where: { $0.path == path }) {
                 selection = WorktreeSelection(projectID: project.id, worktree: worktree)
@@ -460,10 +461,9 @@ struct ContentView: View {
         }
     }
 
+    /// Opens the project's board.
     private func select(_ project: Project) {
-        if let worktree = store.worktrees[project.id]?.first {
-            selection = WorktreeSelection(projectID: project.id, worktree: worktree)
-        }
+        selection = WorktreeSelection(projectID: project.id, worktree: store.board(of: project))
     }
 
     #if BENCH
@@ -474,11 +474,9 @@ struct ContentView: View {
         BenchScenario.arrangeWindow()
         isSidebarVisible = false
         func show(_ path: String) {
-            for project in store.projects {
-                if let worktree = store.worktrees[project.id]?.first(where: { $0.path == path }) {
-                    selection = WorktreeSelection(projectID: project.id, worktree: worktree)
-                }
-            }
+            // The scenario's folders are checkouts, not workspaces the sidebar lists: opened as they are.
+            let project = store.projects.first { $0.path == path } ?? store.projects.first
+            selection = WorktreeSelection(projectID: project?.id, worktree: Worktree(path: path, branch: nil))
         }
         show(worktree)
         if let other = BenchScenario.switchTo, let after = BenchScenario.switchAfter {

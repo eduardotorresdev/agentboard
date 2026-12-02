@@ -10,7 +10,7 @@ extension SearchEntry {
         let organization = projects.organizationID
         let here = selection?.worktree.path
         func place(_ path: String) -> String {
-            if path == here { return L("this worktree") }
+            if path == here { return L("this workspace") }
             let place = projects.place(ofPath: path)
             return [place.project, place.worktree].compactMap { $0 }.joined(separator: " / ")
         }
@@ -91,13 +91,13 @@ extension SearchEntry {
         }
         for project in projects.projects {
             entries.append(SearchEntry(target: .action(.newWorktree(project: project.id)), group: .actions,
-                                       title: L("New worktree in \(project.name)"), detail: L("A branch of its own, in a folder of its own."),
+                                       title: L("New workspace in \(project.name)"), detail: L("A branch of its own, in a folder of its own."),
                                        symbol: "arrow.triangle.branch", shortcut: project.id == shortcutProject ? "⌘N" : nil))
         }
         entries.append(SearchEntry(target: .action(.addProject), group: .actions, title: L("Add Project"),
                                    detail: L("Clone, create, or open a project."), symbol: "folder.badge.plus", shortcut: "⇧⌘N"))
         entries.append(SearchEntry(target: .action(.reload), group: .actions, title: L("Refresh"),
-                                   detail: L("Reloads the projects and their worktrees."), symbol: "arrow.clockwise"))
+                                   detail: L("Reloads the projects and their workspaces."), symbol: "arrow.clockwise"))
         entries.append(SearchEntry(target: .action(.sidebar), group: .actions, title: L("Toggle Sidebar"),
                                    detail: L("Shows or hides the projects beside the canvas."), symbol: "sidebar.left", shortcut: "⌃⌘S"))
         entries.append(SearchEntry(target: .action(.zen), group: .actions, title: L("Zen mode"),
@@ -155,7 +155,7 @@ struct SearchPalette: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(Theme.inkMuted)
-                TextField("", text: $query, prompt: Text(L("Search agents, cards, worktrees and actions")).foregroundStyle(Theme.inkMuted))
+                TextField("", text: $query, prompt: Text(L("Search agents, cards, workspaces and actions")).foregroundStyle(Theme.inkMuted))
                     .textFieldStyle(.plain)
                     .font(Theme.Font.title.weight(.regular))
                     .foregroundStyle(Theme.ink)
@@ -335,7 +335,7 @@ extension SearchEntry.Group {
         switch self {
         case .queue: L("IN MY QUEUE")
         case .cards: L("AGENTS AND CARDS")
-        case .worktrees: L("WORKTREES")
+        case .worktrees: L("WORKSPACES")
         case .actions: L("ACTIONS")
         }
     }
@@ -345,7 +345,7 @@ extension SearchScope {
     var title: String {
         switch self {
         case .all: L("All")
-        case .worktree: L("This worktree")
+        case .worktree: L("This workspace")
         case .agents: L("Agents")
         case .cards: L("Cards")
         case .actions: L("Actions")
@@ -358,7 +358,7 @@ extension SearchScope {
         case .worktree: L("Only what is on the canvas you are looking at.")
         case .agents: L("Only agents, waiting on you or not.")
         case .cards: L("Runners, post-its, browsers and the other cards.")
-        case .actions: L("Things to do, such as a new agent or a new worktree.")
+        case .actions: L("Things to do, such as a new agent or a new workspace.")
         }
     }
 }

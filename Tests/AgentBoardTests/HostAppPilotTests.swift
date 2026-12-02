@@ -246,6 +246,7 @@ import Testing
         let made = try #require(created, "the draft created nothing: \(draft.error ?? "no error")")
         print("pilot: the dialog's path made \(made.path) in \(Int(Date().timeIntervalSince(creating) * 1000)) ms")
         let worktree = await projects.hostWorktree(at: made.path, branch: draft.check?.branch, on: host.id, in: project)
+        projects.addWorkspace(worktree, to: project)
         #expect(worktree.host == host.id && worktree.branch == "pilot-work")
         #expect(projects.worktrees[project.id]?.contains(worktree) == true, "it lists under the project, on its host")
         #expect(await files.isFolder(worktree.path), "its folder is on the host")
@@ -254,7 +255,7 @@ import Testing
         let viaTool = await tools.call("worktree_create", arguments: ["branch": "test", "host": host.name], caller: caller.id)
         #expect(!viaTool.isError, "\(text(viaTool))")
         print("pilot: worktree_create: \(text(viaTool))")
-        let tracked = try #require(projects.worktrees[project.id]?.first { $0.host == host.id && $0.branch == "test" })
+        let tracked = try #require(projects.hostWorktrees[host.id]?[project.path]?.first { $0.branch == "test" })
         let list = text(await tools.call("project_list", arguments: [:], caller: caller.id))
         #expect(list.contains("\(worktree.path) (pilot-work, on \(host.name))") && list.contains("(test, on \(host.name))"), "\(list)")
 
@@ -516,6 +517,7 @@ import Testing
         let git = try await projects.gitHost(host.id), repository = repo.path
         let made = try await Task.detached { try Git.createWorktree(branch: "fix-login-redirect", in: repository, on: git) }.value
         let worktree = await projects.hostWorktree(at: made.path, branch: "fix-login-redirect", on: host.id, in: project)
+        projects.addWorkspace(worktree, to: project)
         let runner = store.addRunner(command: "python3 -u -m http.server 8123", name: "dev server", directory: worktree.path, to: worktree.path, at: CGPoint(x: 80, y: 120))
         store.startRunner(runner.id)
         try await waitUntil(30) { !store.urls(of: runner.id).isEmpty }

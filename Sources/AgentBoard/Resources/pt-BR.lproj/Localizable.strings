@@ -39,19 +39,19 @@
 "Refresh" = "Atualizar";
 "Not a git repository" = "Não é um repositório git";
 "Remove Project" = "Remover projeto";
-"New Worktree…" = "Nova worktree…";
+"New Workspace…" = "Novo workspace…";
 
 /* New Worktree dialog */
-"New Worktree" = "Nova worktree";
+"New Workspace" = "Novo workspace";
 "Branch" = "Branch";
 "Fix the login redirect" = "Corrigir o redirecionamento do login";
 "%@ already exists. Pick another name." = "%@ já existe. Escolha outro nome.";
-"The worktree was created, but git reported a problem: %@" = "A worktree foi criada, mas o git relatou um problema: %@";
-"Open Worktree" = "Abrir worktree";
+"The workspace was created, but git reported a problem: %@" = "O workspace foi criado, mas o git relatou um problema: %@";
+"Open Workspace" = "Abrir workspace";
 "%@ is already open in %@." = "%@ já está aberta em %@.";
-"Too many worktrees already use this name. Pick another name." = "Muitas worktrees já usam esse nome. Escolha outro nome.";
+"Too many workspaces already use this name. Pick another name." = "Muitos workspaces já usam esse nome. Escolha outro nome.";
 "Add to List" = "Adicionar à lista";
-"The repository has no commits yet. Make a first commit, then add worktrees." = "O repositório ainda não tem commits. Faça um primeiro commit e depois adicione worktrees.";
+"The repository has no commits yet. Make a first commit, then add workspaces." = "O repositório ainda não tem commits. Faça um primeiro commit e depois adicione workspaces.";
 "the branch %@" = "a branch %@";
 "Left in place: %@." = "Mantido no lugar: %@.";
 "git took too long and was stopped." = "O git demorou demais e foi interrompido.";
@@ -65,8 +65,8 @@
 "Starts %@ from %@." = "Começa %@ a partir de %@.";
 "Starts %@ from the current commit." = "Começa %@ a partir do commit atual.";
 "Detached HEAD" = "HEAD destacado";
-"Select a worktree" = "Selecione uma worktree";
-"Pick a worktree in the sidebar to open it on the canvas." = "Escolha uma worktree na barra lateral para abri-la no canvas.";
+"Select a workspace" = "Selecione um workspace";
+"Pick a project or a workspace in the sidebar to open it on the canvas." = "Escolha um projeto ou um workspace na barra lateral para abri-lo no canvas.";
 "Failed to open database: %@" = "Não foi possível abrir o banco de dados: %@";
 
 /* Worktree canvas */
@@ -148,7 +148,7 @@
 "Failed to start" = "Falhou ao iniciar";
 "Stopped" = "Parado";
 "restarted" = "reiniciado";
-"Back to the worktree's folder" = "Voltar para a pasta da worktree";
+"Back to the workspace's folder" = "Voltar para a pasta do workspace";
 "Script" = "Script";
 "Choose a script" = "Escolha um script";
 
@@ -257,17 +257,17 @@
 "Remove %@?" = "Remover %@?";
 "%lld files with uncommitted changes" = "%lld arquivos com mudanças não commitadas";
 "%lld commits not pushed" = "%lld commits sem push";
-"Commit and Push saves this work to the remote, then removes the worktree. Remove deletes its folder and loses it." = "Commitar e dar push salva esse trabalho no remoto e depois remove a worktree. Remover apaga a pasta dela e perde esse trabalho.";
+"Commit and Push saves this work to the remote, then removes the workspace. Remove deletes its folder and loses it." = "Commitar e dar push salva esse trabalho no remoto e depois remove o workspace. Remover apaga a pasta dele e perde esse trabalho.";
 "Remove" = "Remover";
 
 /* Top bar */
 "Clone, create, or open a project." = "Clone, crie ou abra um projeto.";
-"Reloads the projects and their worktrees." = "Recarrega os projetos e suas worktrees.";
+"Reloads the projects and their workspaces." = "Recarrega os projetos e seus workspaces.";
 
 /* File tree */
 "Files" = "Arquivos";
 "Add file tree" = "Adicionar árvore de arquivos";
-"Browse the worktree's files and leave notes on their lines for the connected agents." = "Navegue pelos arquivos da worktree e deixe anotações nas linhas para os agentes conectados.";
+"Browse the workspace's files and leave notes on their lines for the connected agents." = "Navegue pelos arquivos do workspace e deixe anotações nas linhas para os agentes conectados.";
 "Search files" = "Buscar arquivos";
 "Reads the folders and the git status again." = "Lê de novo as pastas e o status do git.";
 "This file is binary and can't be shown." = "Este arquivo é binário e não pode ser exibido.";
@@ -294,7 +294,7 @@
 "Leave zen mode: bring back the sidebar and the bars." = "Sair do modo zen: traz de volta a sidebar e as barras.";
 "Agent: %@" = "Agente: %@";
 "Go to Agent" = "Ir para o agente";
-"Opens its worktree with its card in focus, and takes it off this list." = "Abre a worktree dele com o card em foco e tira ele desta lista.";
+"Opens its workspace with its card in focus, and takes it off this list." = "Abre o workspace dele com o card em foco e tira ele desta lista.";
 
 "Agent name" = "Nome do agente";
 "CPU and memory the board uses, without its agents." = "CPU e memória que o quadro usa, sem os agentes.";
@@ -342,8 +342,6 @@
 "Crashed" = "Falhou";
 "Our sky is still empty" = "Nosso céu ainda está vazio";
 "Add your first agent or card from the bar below." = "Adicione seu primeiro agente ou card pela barra abaixo.";
-"Main checkout" = "Checkout principal";
-"Main" = "Principal";
 
 /* Media: images and videos */
 "Add media" = "Adicionar mídia";
@@ -359,8 +357,7 @@
 "Let Agents Rename" = "Deixar agentes renomearem";
 "My Board" = "Meu Quadro";
 "Reset Name" = "Restaurar nome";
-"A free canvas of your own, outside any project: plan here and have agents set up projects and worktrees." = "Um canvas livre só seu, fora de qualquer projeto: planeje aqui e peça aos agentes para configurar projetos e worktrees.";
-"main" = "principal";
+"A free canvas of your own, outside any project: plan here and have agents set up projects and workspaces." = "Um canvas livre só seu, fora de qualquer projeto: planeje aqui e peça aos agentes para configurar projetos e workspaces.";
 "%@ · Named by you; agents can't rename it" = "%@ · Nome dado por você; agentes não podem renomear";
 "%@ isn't a file." = "%@ não é um arquivo.";
 
@@ -391,10 +388,10 @@
 "the host" = "o host";
 "Couldn't reach %@. It may be offline." = "Não foi possível falar com %@. Ele pode estar offline.";
 "origin has no branch to start %@ from. Push one, then try again." = "O origin não tem branch de onde começar %@. Envie uma e tente de novo.";
-"This project has no origin remote, so its worktrees can only be on this Mac." = "Este projeto não tem remoto origin, então suas worktrees só podem ficar neste Mac.";
+"This project has no origin remote, so its workspaces can only be on this Mac." = "Este projeto não tem remoto origin, então seus workspaces só podem ficar neste Mac.";
 "The branch %@ isn't on origin. Push it, then try again." = "A branch %@ não está no origin. Envie-a e tente de novo.";
 "Host" = "Host";
-"Where the worktree's folder is and its agents and runners run." = "Onde fica a pasta da worktree e rodam seus agentes e runners.";
+"Where the workspace's folder is and its agents and runners run." = "Onde fica a pasta do workspace e rodam seus agentes e runners.";
 "This Mac" = "Este Mac";
 "%@ (offline)" = "%@ (offline)";
 "%@ · offline" = "%@ · offline";
@@ -577,7 +574,7 @@
 "Every card on it is removed, and its agents and runners stop. This can't be undone." = "Todos os cards dele são removidos, e seus agentes e runners são encerrados. Não dá para desfazer.";
 "Replace" = "Substituir";
 "Create new" = "Criar novo";
-"Memorizes this canvas: its cards, their places and lines, to reuse in this project's worktrees." = "Memoriza este canvas: os cards, suas posições e linhas, para reaproveitar nas worktrees deste projeto.";
+"Memorizes this canvas: its cards, their places and lines, to reuse in this project's workspaces." = "Memoriza este canvas: os cards, suas posições e linhas, para reaproveitar nos workspaces deste projeto.";
 "1 agent" = "1 agente";
 "%lld agents" = "%lld agentes";
 "1 runner" = "1 runner";
@@ -611,7 +608,7 @@
 "The simulator helper stopped (status %lld). Click to start it again." = "O auxiliar do simulador parou (status %lld). Clique para iniciá-lo de novo.";
 "iOS Simulator" = "iOS Simulator";
 "Android emulator" = "Emulador Android";
-"An Android emulator on the worktree's machine, which you and the connected agents can use." = "Um emulador Android na máquina da worktree, que você e os agentes conectados podem usar.";
+"An Android emulator on the workspace's machine, which you and the connected agents can use." = "Um emulador Android na máquina do workspace, que você e os agentes conectados podem usar.";
 "Add a phone or tablet: an iOS Simulator or an Android emulator." = "Adicione um celular ou tablet: um iOS Simulator ou um emulador Android.";
 "Starting the emulator…" = "Iniciando o emulador…";
 "The Android SDK isn't on this machine. Click to install it (about 4 GB)." = "O SDK do Android não está nesta máquina. Clique para instalá-lo (cerca de 4 GB).";
@@ -624,7 +621,7 @@
 "Home" = "Início";
 "Question %lld of %lld" = "Pergunta %1$lld de %2$lld";
 "Later" = "Depois";
-"Opens its worktree with its card in focus; the decision stays on the card." = "Abre a worktree dele com o card em foco; a decisão continua no card.";
+"Opens its workspace with its card in focus; the decision stays on the card." = "Abre o workspace dele com o card em foco; a decisão continua no card.";
 "Keeps the decision open and shows it again after the others." = "Mantém a decisão aberta e mostra de novo depois das outras.";
 "Blocking: the agent waits for your answer." = "Bloqueante: o agente espera a sua resposta.";
 "Provisional: the agent continues with this version until you answer." = "Provisória: o agente segue com esta versão até você responder.";
@@ -699,7 +696,7 @@
 
 /* Top bar */
 "Search" = "Buscar";
-"Finds agents, cards, worktrees and actions." = "Encontra agentes, cards, worktrees e ações.";
+"Finds agents, cards, workspaces and actions." = "Encontra agentes, cards, workspaces e ações.";
 "Now:" = "Agora:";
 "wants your approval" = "quer sua aprovação";
 "finished its turn" = "terminou a vez";
@@ -707,14 +704,14 @@
 "My Queue: %lld" = "Minha Fila: %lld";
 
 /* Search palette */
-"Search agents, cards, worktrees and actions" = "Buscar agentes, cards, worktrees e ações";
+"Search agents, cards, workspaces and actions" = "Buscar agentes, cards, workspaces e ações";
 "Nothing matches." = "Nada encontrado.";
 "IN MY QUEUE" = "NA MINHA FILA";
 "AGENTS AND CARDS" = "AGENTES E CARDS";
-"WORKTREES" = "WORKTREES";
+"WORKSPACES" = "WORKSPACES";
 "ACTIONS" = "AÇÕES";
 "All" = "Tudo";
-"This worktree" = "Este worktree";
+"This workspace" = "Este workspace";
 "Agents" = "Agentes";
 "Cards" = "Cards";
 "Actions" = "Ações";
@@ -722,15 +719,15 @@
 "Only what is on the canvas you are looking at." = "Só o que está no canvas aberto.";
 "Only agents, waiting on you or not." = "Só agentes, esperando por você ou não.";
 "Runners, post-its, browsers and the other cards." = "Runners, post-its, navegadores e os outros cards.";
-"Things to do, such as a new agent or a new worktree." = "O que dá para fazer, como um novo agente ou um novo worktree.";
-"this worktree" = "neste worktree";
+"Things to do, such as a new agent or a new workspace." = "O que dá para fazer, como um novo agente ou um novo workspace.";
+"this workspace" = "neste workspace";
 "answer" = "responder";
 "go to card" = "ir ao card";
 "open" = "abrir";
 "1 agent in your queue" = "1 agente na sua fila";
 "%lld agents in your queue" = "%lld agentes na sua fila";
 "New %@ agent in %@" = "Novo agente %1$@ em %2$@";
-"New worktree in %@" = "Novo worktree em %@";
+"New workspace in %@" = "Novo workspace em %@";
 "A branch of its own, in a folder of its own." = "Um branch próprio, numa pasta própria.";
 "Shows or hides the projects beside the canvas." = "Mostra ou oculta os projetos ao lado do canvas.";
 "↑↓ navigate" = "↑↓ navegar";
@@ -810,11 +807,11 @@
 "Group color" = "Cor do grupo";
 "Ungroup" = "Desagrupar";
 "Dissolves the group; the pictures stay where they are." = "Desfaz o grupo; as imagens ficam onde estão.";
-"Memory the board and everything it started use. Click to see each project and worktree." = "Memória que o board e tudo que ele iniciou usam. Clique para ver cada projeto e worktree.";
+"Memory the board and everything it started use. Click to see each project and workspace." = "Memória que o board e tudo que ele iniciou usam. Clique para ver cada projeto e workspace.";
 "This board" = "Este board";
-"The app and its core, drawing every worktree, remote ones included." = "O app e seu núcleo, desenhando cada worktree, inclusive as remotas.";
+"The app and its core, drawing every workspace, remote ones included." = "O app e seu núcleo, desenhando cada workspace, inclusive os remotos.";
 "Stops every agent, runner and terminal of this project." = "Para todos os agentes, runners e terminais deste projeto.";
-"Stops this worktree's agents, runners and terminals to free their memory." = "Para os agentes, runners e terminais deste worktree para liberar a memória.";
+"Stops this workspace's agents, runners and terminals to free their memory." = "Para os agentes, runners e terminais deste workspace para liberar a memória.";
 "No agents, runners or terminals running on this Mac." = "Nenhum agente, runner ou terminal rodando neste Mac.";
 "Stops this card and everything it started to free its memory." = "Para este card e tudo que ele iniciou para liberar a memória.";
 "Hide details" = "Ocultar detalhes";
@@ -856,3 +853,11 @@
 "Used of monthly premium requests." = "O que já foi usado das requisições premium do mês.";
 "Used of monthly chat quota." = "O que já foi usado da cota mensal de bate-papo.";
 "%lld of %lld remaining." = "%1$lld de %2$lld restantes.";
+
+
+/* Workspaces */
+"Remove Workspace" = "Remover workspace";
+"Expand" = "Expandir";
+"Collapse" = "Recolher";
+"Shows the project's workspaces." = "Mostra os workspaces do projeto.";
+"Hides the project's workspaces." = "Esconde os workspaces do projeto.";

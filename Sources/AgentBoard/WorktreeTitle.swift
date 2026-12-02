@@ -8,37 +8,21 @@ enum WorktreeTitle {
     static let maxLength = 60
     static let maxBytes = 240
 
-    static func resolve(user: String?, agent: String?, folder: String, isMain: Bool) -> String {
-        user ?? agent ?? fallback(folder: folder, isMain: isMain)
+    static func resolve(user: String?, agent: String?, folder: String) -> String {
+        user ?? agent ?? fallback(folder: folder)
     }
 
-    /// The main checkout says so; another worktree shows its folder name with dashes and
-    /// underscores as spaces and the first letter capitalized. No word or dot is dropped.
-    static func fallback(folder: String, isMain: Bool) -> String {
-        if isMain { return mainLabel }
+    /// The folder name with dashes and underscores as spaces and the first letter capitalized.
+    /// No word or dot is dropped.
+    static func fallback(folder: String) -> String {
         let words = folder.replacingOccurrences(of: "-", with: " ").replacingOccurrences(of: "_", with: " ")
             .split(separator: " ").joined(separator: " ")
         return words.isEmpty ? folder : words.prefix(1).uppercased() + words.dropFirst()
     }
 
-    static var mainLabel: String { L("Main") }
-
     /// One line of visible text within the limits; see `DisplayText.clean`.
     static func clean(_ title: String) -> String? {
         DisplayText.clean(title, maxLength: maxLength, maxBytes: maxBytes)
-    }
-
-    /// Whether a title would pass for one the app shows itself (the main checkout's label), in
-    /// any case, accents, width or a lookalike script.
-    static func isReserved(_ title: String) -> Bool {
-        let reserved = ["Main checkout", "Main", mainLabel].map(skeleton)
-        return reserved.contains(skeleton(title))
-    }
-
-    private static func skeleton(_ text: String) -> String {
-        (text.applyingTransform(.toLatin, reverse: false) ?? text)
-            .folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
-            .filter { $0.isLetter || $0.isNumber }
     }
 
     enum RenameAction: Equatable {

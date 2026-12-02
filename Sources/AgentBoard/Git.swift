@@ -56,7 +56,7 @@ extension Git {
     /// `Git.host` set: the repository is read on this Mac.
     static func createWorktree(branch: String, in repository: String, on host: GitHost) throws -> CreatedWorktree {
         guard let origin = originURL(of: repository) else {
-            throw GitError(message: L("This project has no origin remote, so its worktrees can only be on this Mac."))
+            throw GitError(message: L("This project has no origin remote, so its workspaces can only be on this Mac."))
         }
         let local = worktreeStart(for: branch, in: repository)
         return try $host.withValue(host) {

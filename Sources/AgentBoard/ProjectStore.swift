@@ -13,17 +13,25 @@ final class ProjectStore {
     private(set) var organizationID: UUID = OrganizationHome.defaultID
     /// The current organization's projects.
     private(set) var projects: [Project] = []
-    /// Worktrees per project, this Mac's then those on the account's hosts; a missing entry
+    /// Workspaces per project, this Mac's then those on the account's hosts: the worktrees the
+    /// user made (see `workspaces`). The checkout itself (the project's folder, a host's clone) is
+    /// only where they are made from, and agents' own worktrees aren't listed. A missing entry
     /// means the project path is not a git repository.
     var worktrees: [Project.ID: [Worktree]] {
         let known = hosts?.account.hosts ?? []
-        var all = local
-        for project in projects where all[project.id] != nil {
-            // The first a host lists is its clone itself, which isn't shown.
-            for host in known { all[project.id]? += (hostWorktrees[host.id]?[project.path] ?? []).dropFirst() }
+        var all: [Project.ID: [Worktree]] = [:]
+        for project in projects {
+            // git lists the checkout first, a host its clone: neither is a workspace.
+            guard let listed = local[project.id] else { continue }
+            var found = Array(listed.dropFirst())
+            for host in known { found += (hostWorktrees[host.id]?[project.path] ?? []).dropFirst() }
+            let kept = workspaces[project.id] ?? []
+            all[project.id] = Self.ordered(found.filter { kept.contains($0.id) }, by: worktreePositions)
         }
-        return all.mapValues { Self.ordered($0, by: worktreePositions) }
+        return all
     }
+    /// The worktrees the user made as workspaces, by `Worktree.id`, per project.
+    private(set) var workspaces: [Project.ID: Set<String>] = [:]
     /// Where the user dragged worktrees in the sidebar, by `Worktree.id`.
     private(set) var worktreePositions: [String: Int] = [:]
 
@@ -83,7 +91,37 @@ final class ProjectStore {
         if let stored = AppDefaults.shared.string(forKey: Self.organizationKey).flatMap(UUID.init) {
             organizationID = stored
         }
+        if database?.madeWorkspaces == true { makeListedWorktreesWorkspaces() }
         reload()
+    }
+
+    /// Once, when workspaces came: the worktrees the sidebar listed until then (every one but the
+    /// checkout, on this Mac and on the hosts) stay listed, as workspaces.
+    private func makeListedWorktreesWorkspaces() {
+        guard let database else { return }
+        let cached = (try? database.hostWorktrees()) ?? [:]
+        for organization in (try? database.organizations()) ?? [] {
+            for project in (try? database.projects(in: organization.id)) ?? [] {
+                var found = Git.worktrees(at: project.path)?.dropFirst().map(\.self) ?? []
+                for clones in cached.values { found += (clones[project.path] ?? []).dropFirst() }
+                for worktree in found { try? database.addWorkspace(worktree.id, to: project.id) }
+            }
+        }
+    }
+
+    /// Lists the worktree as one of the project's workspaces. Worktrees agents make for themselves
+    /// aren't: they'd fill the sidebar.
+    func addWorkspace(_ worktree: Worktree, to project: Project) {
+        workspaces[project.id, default: []].insert(worktree.id)
+        do { try database?.addWorkspace(worktree.id, to: project.id) } catch { errorMessage = "\(error)" }
+    }
+
+    /// The project's own board (see `ProjectBoard`), which opens when the project is clicked.
+    func board(of project: Project) -> Worktree { ProjectBoard.worktree(of: project.id, in: organizationID) }
+
+    /// The shown project whose board is at `path`.
+    func project(ofBoard path: String) -> Project? {
+        projects.first { board(of: $0).path == path }
     }
 
     /// Adds the folder at `url` and returns the stored project.
@@ -123,8 +161,10 @@ final class ProjectStore {
     }
 
     func place(ofPath path: String) -> Place {
+        if let project = project(ofBoard: path) { return Place(project: project.name, worktree: displayName(ofPath: path)) }
         let project = MyBoard.isBoard(path) ? nil : projects.first { project in
-            project.path == path || worktrees[project.id]?.contains { $0.path == path } == true
+            project.path == path || local[project.id]?.contains { $0.path == path } == true
+                || worktrees[project.id]?.contains { $0.path == path } == true
         }
         return Place(project: project?.name, worktree: displayName(ofPath: path))
     }
@@ -134,14 +174,7 @@ final class ProjectStore {
         if MyBoard.isBoard(path) { return aliases[path] ?? MyBoard.defaultTitle }
         // NSString, not URL(fileURLWithPath:): that one asks the disk whether the path is a
         // folder, on every sidebar redraw, and a host's path (/home/…) waits on the automounter.
-        return WorktreeTitle.resolve(user: aliases[path], agent: agentTitles[path],
-                              folder: (path as NSString).lastPathComponent, isMain: isMainCheckout(path))
-    }
-
-    /// Whether `path` is a project's own checkout, in the shown organization.
-    func isMainCheckout(_ path: String) -> Bool {
-        // git's order, not the sidebar's: a worktree dragged to the top isn't the checkout.
-        local.values.contains { $0.first?.path == path }
+        return WorktreeTitle.resolve(user: aliases[path], agent: agentTitles[path], folder: (path as NSString).lastPathComponent)
     }
 
     /// Whether the user named the worktree (since an agent last titled it).
@@ -187,7 +220,7 @@ final class ProjectStore {
         // A host's worktrees are known for every organization, shown or not.
         let known = host.map { project(ofWorktree: path, on: $0, in: organization ?? organizationID) != nil }
         guard known ?? isWorktree(path, in: organization ?? organizationID) else { return .unknownWorktree }
-        guard let title = WorktreeTitle.clean(title), !WorktreeTitle.isReserved(title) else { return .invalid }
+        guard let title = WorktreeTitle.clean(title) else { return .invalid }
         guard let titleWriter else { return .failed("The app's database isn't open.") }
         let before = agentTitles[path], userBefore = aliases[path]
         agentTitles[path] = title
@@ -214,14 +247,11 @@ final class ProjectStore {
         return projects(in: organization).contains { Git.worktrees(at: $0.path)?.contains { $0.path == path } == true }
     }
 
-    /// Whether the worktree is the repository's own checkout, which can't be removed.
-    func isMain(_ worktree: Worktree, in project: Project) -> Bool {
-        local[project.id]?.first == worktree
-    }
-
-    /// Adds a worktree on `branch` to the project and returns it.
+    /// Adds a workspace on `branch` to the project and returns it.
     func addWorktree(branch: String, to project: Project) throws -> Worktree? {
-        worktree(at: try Git.addWorktree(branch: branch, to: project.path), in: project)
+        let worktree = worktree(at: try Git.addWorktree(branch: branch, to: project.path), in: project)
+        if let worktree { addWorkspace(worktree, to: project) }
+        return worktree
     }
 
     /// The project's worktree at `path`, after rereading the project's worktrees (only this
@@ -240,7 +270,7 @@ final class ProjectStore {
             Task {
                 do {
                     try await onHost(host) { try Git.removeWorktree(at: worktree.path, from: $0.clone(of: project.path), force: force) }
-                    try? database?.forgetWorktreeNames(path: worktree.path)
+                    forget(worktree)
                 } catch {
                     errorMessage = error.localizedDescription
                 }
@@ -250,8 +280,7 @@ final class ProjectStore {
         }
         do {
             try Git.removeWorktree(at: worktree.path, from: project.path, force: force)
-            // A worktree made again at this path starts without the old one's titles.
-            try? database?.forgetWorktreeNames(path: worktree.path)
+            forget(worktree)
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -269,7 +298,15 @@ final class ProjectStore {
             try await Task.detached { try Git.removeWorktree(at: worktree.path, from: repository, force: force) }.value
             reload()
         }
+        forget(worktree)
+    }
+
+    /// A worktree made again at this path starts without the old one's titles, and isn't a
+    /// workspace unless the user makes it one.
+    private func forget(_ worktree: Worktree) {
         try? database?.forgetWorktreeNames(path: worktree.path)
+        try? database?.removeWorkspace(worktree.id)
+        for project in workspaces.keys { workspaces[project]?.remove(worktree.id) }
     }
 
     /// Pulls the worktree's branch where the worktree is, off the main thread; git's own words
@@ -320,6 +357,7 @@ final class ProjectStore {
             projects = try database.projects(in: organizationID)
             watcher.watch(projects.map(\.path))
             MyBoard.prepare(in: organizationID)
+            for project in projects { ProjectBoard.prepare(board(of: project)) }
             // Names of paths missing on disk stay: a volume may be unmounted. Only removing the
             // worktree in the app forgets them.
             aliases = try database.aliases()
@@ -327,6 +365,7 @@ final class ProjectStore {
             local = projects.reduce(into: [:]) { $0[$1.id] = listing ? Git.worktrees(at: $1.path) : listedBefore[$1.id] ?? [] }
             hostWorktrees = try database.hostWorktrees()
             worktreePositions = try database.worktreePositions()
+            workspaces = try database.workspaces()
         } catch {
             errorMessage = "\(error)"
         }

@@ -84,7 +84,7 @@ struct RunnerDialog: View {
             if folder != worktree {
                 Button { folder = worktree } label: { Image(systemName: "arrow.uturn.backward") }
                     .buttonStyle(.borderless)
-                    .help(L("Back to the worktree's folder"))
+                    .help(L("Back to the workspace's folder"))
             }
             if files == nil {
                 Button(L("Change…"), action: chooseFolder)

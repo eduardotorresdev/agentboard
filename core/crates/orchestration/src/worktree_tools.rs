@@ -43,7 +43,7 @@ impl<'a> ToolProvider<Turn<'a>> for WorktreeTools {
             ToolDefinition::with_schema(
                 "worktree_remove",
                 "Removes a worktree of a project in the user's sidebar: its folder goes, its branch stays. \
-                 Never the one your card is in, nor a project's main checkout. One with uncommitted changes \
+                 Never the one your card is in, nor the folder a project's repository lives in. One with uncommitted changes \
                  or unpushed commits is kept unless `force`; the result says what would be lost. Needs the board open.",
                 json!({"type": "object", "properties": {
                     "path": {"type": "string", "description": "The worktree's folder, as project_list shows it."},

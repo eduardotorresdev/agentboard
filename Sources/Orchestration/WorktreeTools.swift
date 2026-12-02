@@ -64,7 +64,7 @@ final class WorktreeTools: ToolProvider {
                 name: "worktree_remove",
                 description: """
                     Removes a worktree of a project in the user's sidebar: its folder goes, its branch stays. \
-                    Never the one your card is in, nor a project's main checkout. One with uncommitted changes \
+                    Never the one your card is in, nor the folder a project's repository lives in. One with uncommitted changes \
                     or unpushed commits is kept unless `force`; the result says what would be lost. Needs the board open.
                     """,
                 inputSchema: ["type": "object", "properties": [
