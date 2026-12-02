@@ -1,5 +1,6 @@
 import AgentRuntime
 import Foundation
+import SQLite3
 import Orchestration
 import Testing
 @testable import AgentBoard
@@ -265,4 +266,64 @@ private func waitUntil(_ condition: () -> Bool) async throws {
     #expect(!(await tools.call("worktree_set_title", arguments: ["title": "Other"], caller: caller.id).isError))
     store.rename(board, to: "")
     #expect(store.displayName(of: board) == MyBoard.defaultTitle)
+}
+
+// MARK: Workspaces
+
+/// The sidebar lists only the worktrees made as workspaces; a database from before them keeps
+/// every worktree it listed (all but the checkout) as one, once.
+@MainActor @Test func onlyWorkspacesAreListedAndOldWorktreesBecomeOnes() throws {
+    let (store, project, workspace) = try storeWithWorktree()
+    #expect(store.worktrees[project.id] == [workspace])
+    // An agent's worktree, made straight through git: not a workspace.
+    let agents = try Git.addWorktree(branch: "agent-work", to: project.path)
+    store.reload()
+    #expect(store.worktrees[project.id] == [workspace])
+    #expect(store.place(ofPath: agents).project == project.name)
+
+    // A database from before workspaces: both become ones, the checkout doesn't.
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("abtitles-\(UUID().uuidString).sqlite")
+    _ = try Database(url: url)
+    try Database(url: url).insertProject(name: project.name, path: project.path, organization: store.organizationID)
+    var db: OpaquePointer?
+    #expect(sqlite3_open(url.path, &db) == SQLITE_OK)
+    #expect(sqlite3_exec(db, "DROP TABLE workspaces", nil, nil, nil) == SQLITE_OK)
+    sqlite3_close(db)
+    let migrated = ProjectStore(databaseURL: url)
+    let id = try #require(migrated.projects.first { $0.path == project.path }?.id)
+    #expect(Set(migrated.worktrees[id]?.map(\.branch) ?? []) == ["eduardo/fix-login", "agent-work"])
+    // Only once: a worktree made after that isn't one.
+    _ = try Git.addWorktree(branch: "later", to: project.path)
+    #expect(ProjectStore(databaseURL: url).worktrees[id]?.count == 2)
+}
+
+/// A project's board is its own canvas, outside the repository, and names the project.
+@MainActor @Test func aProjectsBoardIsItsOwnCanvas() throws {
+    let (store, project, _) = try storeWithWorktree()
+    let board = store.board(of: project)
+    #expect(!board.path.hasPrefix(project.path))
+    #expect(store.project(ofBoard: board.path) == project)
+    #expect(store.place(ofPath: board.path).project == project.name)
+}
+
+/// New workspaces start from the default branch, not from what the checkout is on.
+@Test func newBranchesStartFromTheDefaultBranch() throws {
+    let repository = FileManager.default.temporaryDirectory.appendingPathComponent("abtitles-\(UUID().uuidString)")
+    _ = isolatedGitConfig
+    try Git.createRepository(at: repository)
+    let main = try #require(Git.headCommit(in: repository.path))
+    let elsewhere = Process()
+    elsewhere.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+    elsewhere.arguments = ["-C", repository.path, "checkout", "-q", "-b", "side"]
+    try elsewhere.run()
+    elsewhere.waitUntilExit()
+    let commit = Process()
+    commit.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+    commit.arguments = ["-C", repository.path, "commit", "-q", "--allow-empty", "-m", "side"]
+    try commit.run()
+    commit.waitUntilExit()
+    #expect(Git.headCommit(in: repository.path) != main)
+    #expect(Git.worktreeStart(for: "fresh", in: repository.path) == .newBranch(from: "main"))
+    let made = try Git.createWorktree(branch: "fresh", in: repository.path)
+    #expect(Git.headCommit(in: made.path) == main)
 }
