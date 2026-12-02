@@ -73,6 +73,10 @@ private let clone = "/home/dev/agentboard/projects/repo"
         "git clone -- https://example.invalid/team/repo.git \(clone)",
         "git -C \(clone) for-each-ref --format=%(refname) refs/heads/topic",
         "git -C \(clone) for-each-ref --format=%(refname) refs/remotes/*/topic",
+        // Its default branch, unused: where it starts is decided here.
+        "git -C \(clone) symbolic-ref --quiet --short refs/remotes/origin/HEAD",
+        "git -C \(clone) for-each-ref --format=%(refname) refs/heads/main",
+        "git -C \(clone) for-each-ref --format=%(refname) refs/heads/master",
         "git -C \(clone) symbolic-ref --quiet --short HEAD",
         "sh -c mkdir -p \"$1\" sh \(clone)-worktrees",
         "git -C \(clone) worktree list --porcelain",

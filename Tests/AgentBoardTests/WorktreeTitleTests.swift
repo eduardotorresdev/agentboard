@@ -276,8 +276,9 @@ private func waitUntil(_ condition: () -> Bool) async throws {
     let (store, project, workspace) = try storeWithWorktree()
     #expect(store.worktrees[project.id] == [workspace])
     // An agent's worktree, made straight through git: not a workspace.
-    let agents = try Git.addWorktree(branch: "agent-work", to: project.path)
+    try Git.addWorktree(branch: "agent-work", to: project.path)
     store.reload()
+    let agents = try #require(Git.worktrees(at: project.path)?.last { $0.branch == "agent-work" }?.path)
     #expect(store.worktrees[project.id] == [workspace])
     #expect(store.place(ofPath: agents).project == project.name)
 

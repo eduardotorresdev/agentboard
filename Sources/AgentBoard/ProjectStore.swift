@@ -243,8 +243,12 @@ final class ProjectStore {
 
     /// Whether `path` is a worktree of one of `organization`'s projects.
     private func isWorktree(_ path: String, in organization: UUID) -> Bool {
-        if organization == organizationID, worktrees.values.contains(where: { $0.contains { $0.path == path } }) { return true }
-        return projects(in: organization).contains { Git.worktrees(at: $0.path)?.contains { $0.path == path } == true }
+        if organization == organizationID, local.values.contains(where: { $0.contains { $0.path == path } }) { return true }
+        // Agents' worktrees aren't workspaces, so not in `worktrees`: a host's are known from its list.
+        return projects(in: organization).contains { project in
+            hostWorktrees.values.contains { $0[project.path]?.contains { $0.path == path } == true }
+                || Git.worktrees(at: project.path)?.contains { $0.path == path } == true
+        }
     }
 
     /// Adds a workspace on `branch` to the project and returns it.

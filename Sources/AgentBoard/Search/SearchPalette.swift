@@ -78,7 +78,7 @@ extension SearchEntry {
         }
 
         // What ⌘N and ⌘T add, so their rows show the key (see ContentView's shortcuts).
-        let shortcutProject = projects.worktrees.first { $0.value.contains { $0.path == selection?.worktree.path } }?.key ?? projects.projects.first?.id
+        let shortcutProject = selection?.projectID ?? projects.projects.first?.id
         let lastAgent = AppDefaults.shared.string(forKey: BoardController.lastAgentKey) ?? "claude"
         if let selection {
             let name = projects.displayName(of: selection.worktree)
