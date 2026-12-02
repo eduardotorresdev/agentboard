@@ -21,6 +21,22 @@ fn main() {
                 std::process::exit(2);
             }
         },
+        // A board syncs this host's project memory with its own (see `orchestration::project_memory`).
+        Some("memory") => {
+            let argument = |index: usize| arguments.get(index).map(String::as_str).unwrap_or_default();
+            let result = match argument(1) {
+                "export" => orchestration::project_memory::export(argument(2), argument(3)),
+                "import" => {
+                    let mut input = Vec::new();
+                    std::io::Read::read_to_end(&mut std::io::stdin(), &mut input).map_err(|error| error.to_string()).and_then(|_| orchestration::project_memory::import(argument(2), argument(3), &input))
+                }
+                _ => {
+                    eprintln!("{}", core::USAGE);
+                    std::process::exit(2);
+                }
+            };
+            finish(result.map(|output| println!("{output}")));
+        }
         Some("boards") => finish(host::boards()),
         // A fingerprint's groups may come as separate arguments.
         Some("trust") => finish(host::trust(&arguments[1..].concat())),

@@ -30,6 +30,24 @@ same gate (`GOAL.md`); the Rust core ships on Linux first.
   videos added here are copied to the host and ones agents make there are fetched when their
   card shows (64 MiB at most each way); Pull in a worktree's menu runs `git pull --ff-only` on
   its host.
+- **Project memory** (`ProjectMemory`, `project_memory.rs`, `HostMemory`): what an agent that
+  keeps a memory (Claude Code, `keepsMemory`) memorizes belongs to the project, not to a folder
+  or a machine. Its key is the `origin` URL normalized (`git@github.com:a/b.git` and
+  `https://github.com/a/b` are both `github.com/a/b`), or `commit/<first commit>` when there is
+  no `origin` or it is a local folder; no key, no shared memory (Claude Code's default). Every
+  worktree of the project, on every machine, keeps it in
+  `<data folder>/organizations/<org>/memory/<key, / as +>/`, given to Claude Code as
+  `autoMemoryDirectory` in its `--settings` (no links: Claude Code's own per-path folder, under a
+  `projects/` the organizations share, is never touched). The first launch merges in what
+  Claude Code kept per path before (the worktree's and its repository main folder's), newer file
+  wins, never deleting; `.merged` beside the folders records it so it happens once. A host keeps
+  the same folders; the Mac syncs them when the host's core answers and when an agent there
+  starts or stops: `agentboard memory export <org> <worktree>` gives the host's files (JSON,
+  base64), the Mac merges them, then sends what it has newer through
+  `agentboard memory import <org> <slug>`, which writes only inside that memory folder (no links
+  on the way, flat file names). Last writer wins per file, by modification time in
+  milliseconds; a deletion doesn't travel, and two machines editing one note at once keep only
+  the newer. Files over 1 MiB and subfolders stay where they are.
 - **Skills, MCP servers and the GitHub login** (`Vault`, `HostSync`): kept in the account's
   vault (see "The vault") and applied by each host itself. What this Mac contributes, from its
   default agent home: `~/.claude/skills`, `commands`, `agents`, the `*.md` instruction files at

@@ -19,6 +19,11 @@ public protocol AgentProvider: Sendable {
     /// Arguments that start the conversation bound to `session`, or resume it if it exists, with
     /// the board's tools available through `tools` when given.
     func arguments(session: UUID, tools: ToolServerLink?) -> [String]
+    /// Whether the agent keeps a memory of the project in a folder of its own, which the board
+    /// then shares by every worktree of the project (`ProjectMemory`) through `arguments(session:tools:memory:)`.
+    var keepsMemory: Bool { get }
+    /// `arguments(session:tools:)`, keeping the agent's memory in `memory` when given.
+    func arguments(session: UUID, tools: ToolServerLink?, memory: URL?) -> [String]
     /// Adjusts the environment inherited from the app.
     func environment(_ base: [String: String]) -> [String: String]
     /// The slash commands the agent takes in `folder`, offered when the user types `/`.
@@ -47,6 +52,8 @@ public extension AgentProvider {
     var subtitle: String { "" }
     var installCommand: String? { nil }
     var brandColor: UInt32? { nil }
+    var keepsMemory: Bool { false }
+    func arguments(session: UUID, tools: ToolServerLink?, memory: URL?) -> [String] { arguments(session: session, tools: tools) }
 }
 
 /// Where an agent reaches the board's tools: an MCP server over HTTP, and the token that
@@ -134,7 +141,12 @@ public struct ClaudeCode: AgentProvider {
         return (builtIn + custom).filter { seen.insert($0.name).inserted }
     }
 
-    public func arguments(session: UUID, tools: ToolServerLink?) -> [String] {
+    /// Its auto memory, in a folder `autoMemoryDirectory` names.
+    public let keepsMemory = true
+
+    public func arguments(session: UUID, tools: ToolServerLink?) -> [String] { arguments(session: session, tools: tools, memory: nil) }
+
+    public func arguments(session: UUID, tools: ToolServerLink?, memory: URL?) -> [String] {
         let id = session.uuidString.lowercased()
         // Agents run unattended on the board: they never stop to ask for a permission.
         var arguments = ["--dangerously-skip-permissions"]
@@ -142,7 +154,7 @@ public struct ClaudeCode: AgentProvider {
             // Both options take several values: each is ended by the next option.
             arguments += ["--mcp-config", config, "--allowedTools", "mcp__\(tools.name)"]
         }
-        arguments += ["--settings", Self.settings(tools)]
+        arguments += ["--settings", Self.settings(tools, memory: memory)]
         if tools != nil, let plugin = BoardSkill.plugin() { arguments += ["--plugin-dir", plugin.path] }
         return arguments + (Self.conversationExists(id) ? ["--resume", id] : ["--session-id", id])
     }
@@ -192,8 +204,9 @@ public struct ClaudeCode: AgentProvider {
                 "command": "curl -s -m 86400 -X POST -H 'Authorization: Bearer \(tools.token)' --data-binary @- '\(url)' || true"]
     }
 
-    /// The attention hooks, and the context and question hooks when the agent has the board's tools.
-    private static func settings(_ tools: ToolServerLink?) -> String {
+    /// The attention hooks, and the context and question hooks when the agent has the board's
+    /// tools; and where its memory is, when given.
+    private static func settings(_ tools: ToolServerLink?, memory: URL?) -> String {
         let context = tools.map(contextHook)
         func entry(_ hooks: [[String: Any]?]) -> [[String: Any]] { [["hooks": hooks.compactMap { $0 }]] }
         let attention = tools.map(attentionHook) ?? attentionHook
@@ -203,7 +216,9 @@ public struct ClaudeCode: AgentProvider {
         if let tools { hooks["PreToolUse"] = [["matcher": "AskUserQuestion", "hooks": [questionHook(tools)]]] }
         // Fullscreen is where Claude takes the mouse: selecting and copying terminal text on the
         // card only works there, whatever the host's own settings say.
-        return String(decoding: try! JSONSerialization.data(withJSONObject: ["hooks": hooks, "tui": "fullscreen"] as [String: Any]), as: UTF8.self)
+        var settings: [String: Any] = ["hooks": hooks, "tui": "fullscreen"]
+        settings["autoMemoryDirectory"] = memory?.path
+        return String(decoding: try! JSONSerialization.data(withJSONObject: settings), as: UTF8.self)
     }
 
     /// Drops markers inherited when the app itself was launched from Claude Code, so the child
