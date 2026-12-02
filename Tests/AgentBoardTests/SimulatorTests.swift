@@ -173,9 +173,9 @@ struct SimulatorHostTests {
 
         try sidecar.post("button", ["card": card, "name": "home"])
         // A freshly booted device draws the home screen's icons a while after it says it is up:
-        // past 30 s on a loaded machine (a first boot, other suites running).
+        // past 90 s on a loaded machine (a first boot, the whole suite running).
         var elements: [[String: Any]] = []
-        let deadline = Date().addingTimeInterval(90)
+        let deadline = Date().addingTimeInterval(180)
         while !elements.contains(where: { $0["role"] as? String == "AXButton" }), Date() < deadline {
             Thread.sleep(forTimeInterval: 1)
             let snapshot = try sidecar.request("snapshot", ["card": card], events: &events)
