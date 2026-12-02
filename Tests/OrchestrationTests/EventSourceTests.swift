@@ -187,4 +187,34 @@ struct EventSourceTests {
         #expect(core.orchestrator.eventSource(sourceID)?.history.allSatisfy { $0.deliveredTo.first?.hasPrefix("Ada") == true } == true)
         client.disconnect()
     }
+
+    /// The line from a source to an agent outlives the core, and still takes the source's events to it.
+    @MainActor @Test func aLineFromTheSourceSurvivesARestart() async throws {
+        let first = try Core()
+        let ada = agent("Ada", in: first.folder)
+        first.orchestrator.insert(ada)
+        let sourceID = UUID()
+        first.orchestrator.addEventSource(EventSourceRecord(id: sourceID, worktree: first.folder.path, name: "Mail", frame: .zero))
+        let line = Connection(a: sourceID, b: ada.id)
+        #expect(first.orchestrator.bus.add(line))
+        first.stop()
+
+        let core = try Core(folder: first.folder)
+        defer { core.stop() }
+        #expect(core.orchestrator.bus.graph.connections.contains(line))
+        let client = try await board(core)
+        client.send(.open(id: ada.id, cols: 200, rows: 40, start: true))
+        try await waitUntil { core.screen(ada.id).contains("ready") }
+        let secret = try #require(core.orchestrator.eventSource(sourceID)?.secret)
+        let body = Data(#"{"channel":{"key":"inbox"},"items":[{"text":"invoice due"}]}"#.utf8)
+        let id = UUID().uuidString, timestamp = String(Int(Date().timeIntervalSince1970))
+        let reply = core.orchestrator.hook(sourceID.uuidString, headers: [
+            "webhook-id": id, "webhook-timestamp": timestamp,
+            "webhook-signature": StandardWebhook.sign(secret: secret, id: id, timestamp: timestamp, body: body),
+        ], body: body)
+        #expect(reply.status == 202)
+        try await waitUntil { core.screen(ada.id).contains("invoice due") }
+        #expect(core.screen(ada.id).contains("invoice due"))
+        client.disconnect()
+    }
 }

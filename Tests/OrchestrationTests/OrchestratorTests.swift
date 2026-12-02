@@ -26,16 +26,18 @@ struct EchoAgent: AgentProvider {
 /// A core with its own socket, data folder and tool server, and the way an agent calls its tools.
 @MainActor
 final class Core {
-    let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("abtest-\(UUID().uuidString.prefix(8))")
+    let folder: URL
     let path: String
     let server: CoreServer
     let orchestrator: Orchestrator
 
-    init() throws {
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    /// `folder`: another core's data folder, to start as it would after a restart.
+    init(folder: URL? = nil) throws {
+        self.folder = folder ?? URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("abtest-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: self.folder, withIntermediateDirectories: true)
         path = NSTemporaryDirectory() + "abcore-\(UUID().uuidString.prefix(8)).sock"
         server = CoreServer(socketPath: path, idleTimeout: 60, queue: .main)
-        orchestrator = Orchestrator(server: server, dataFolder: folder, providers: [EchoAgent()], searchPath: "/usr/bin:/bin")
+        orchestrator = Orchestrator(server: server, dataFolder: self.folder, providers: [EchoAgent()], searchPath: "/usr/bin:/bin")
         server.service = orchestrator
         try server.start()
     }

@@ -108,7 +108,7 @@ public final class Orchestrator: CoreService {
         let savedFileTrees = read({ try stored?.fileTrees() }, [])
         let savedEventSources = read({ try stored?.eventSources() }, [])
         let ids = Set(saved.map(\.id)).union(savedPostIts.map(\.id)).union(savedImages.map(\.id)).union(savedFileTrees.map(\.id))
-            .union(savedEventSources.filter { $0.deleted != true }.flatMap { $0.channels.map(\.id) })
+            .union(savedEventSources.filter { $0.deleted != true }.flatMap { [$0.id] + $0.channels.map(\.id) })
             .union(read({ try stored?.browserIDs() }, []))
         let lines = read({ try stored?.connections() }, []).filter { ids.contains($0.a) && ids.contains($0.b) }
         connectionsReadOnly = readFailed
