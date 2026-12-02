@@ -101,10 +101,23 @@ extension AgentStore {
                 let place = projects.place(ofPath: record.worktree)
                 let mention = BoardMention(name: record.name, type: "agent", id: record.id, provider: record.providerID)
                 found.append(RemoteAgent(project: place.project ?? RemoteAgent.project(ofFolder: record.worktree), worktree: place.worktree,
-                                         isBoard: MyBoard.isBoard(record.worktree), agent: mention, host: hostName))
+                                         isBoard: MyBoard.isBoard(record.worktree), agent: mention, host: hostName,
+                                         path: record.worktree, hostID: store.host?.id))
             }
         }
         return found.sorted { $0.shown.localizedStandardCompare($1.shown) == .orderedAscending }
+    }
+
+    /// The `@@` list for `query`: the agents of the composer's project by its board and
+    /// workspaces, then the rest (see `RemoteAgent.grouped`). On a board of no project, the rest alone.
+    func remoteItems(for id: UUID, matching query: String) -> [PickerItem] {
+        let agents = remoteAgents(for: id).filter { $0.matches(query) }
+        guard let here = record(id)?.worktree, let projects = projectTools?.projects,
+              let project = projects.project(ofPath: here) else { return agents.map(PickerItem.remote) }
+        let places = ([projects.board(of: project)] + (projects.worktrees[project.id] ?? [])).map {
+            RemoteGroup(title: projects.displayName(of: $0), path: $0.path, host: $0.host)
+        }
+        return RemoteAgent.grouped(agents, places: places, project: project.name)
     }
 
     /// The agents of the draft in another worktree or host than `id`'s, with their stores: the
@@ -647,9 +660,9 @@ final class ComposerTextView: NSTextView, NSTextViewDelegate {
             // Return on a command runs it, as in the agent's own input; Tab only completes it.
             if case .command = item { submit() }
         case #selector(moveDown(_:)) where open:
-            model.selected = min(model.selected + 1, model.matches.count - 1)
+            model.move(by: 1)
         case #selector(moveUp(_:)) where open:
-            model.selected = max(model.selected - 1, 0)
+            model.move(by: -1)
         case #selector(deleteBackward(_:)) where selectedRange().length == 0:
             // Backspace right after a token or the chip takes it whole: selected here, deleted by
             // the text view itself, which keeps its layout in step.
@@ -680,7 +693,7 @@ final class ComposerTextView: NSTextView, NSTextViewDelegate {
             guard cursor >= end, let store else { return closePicker() }
             mentionStart = chip.location
             let query = text.substring(with: NSRange(location: end, length: cursor - end))
-            return showPicker(store.remoteAgents(for: agent).filter { $0.matches(query) }.map(PickerItem.remote))
+            return showPicker(store.remoteItems(for: agent, matching: query))
         }
         guard let store else { return closePicker() }
         let contains = { (name: String, query: String) in query.isEmpty || name.lowercased().contains(query) }
@@ -745,8 +758,8 @@ final class ComposerTextView: NSTextView, NSTextViewDelegate {
 
     private func showPicker(_ matches: [PickerItem]) {
         picker.model.matches = matches
-        picker.model.selected = 0
-        if matches.isEmpty { return closePicker() }
+        picker.model.selected = matches.firstIndex { !$0.isHeader } ?? 0
+        if matches.allSatisfy(\.isHeader) { return closePicker() }
         if let window {
             // Below the field, where the composer leaves the canvas free.
             picker.show(below: window.convertToScreen(convert(bounds, to: nil)), in: window)
@@ -761,14 +774,14 @@ final class ComposerTextView: NSTextView, NSTextViewDelegate {
     /// Replaces the `@query` (or the `@@` chip and its query) with the element's token, or the
     /// `/query` with the command, and a space.
     private func pick(_ item: PickerItem) {
-        guard let start = mentionStart, let storage = textStorage else { return }
+        guard let start = mentionStart, let storage = textStorage, !item.isHeader else { return }
         let range = NSRange(location: start, length: selectedRange().location - start)
         let inserted = switch item {
         case .mention(let mention): NSMutableAttributedString(attributedString: Self.token(mention))
         // Where the agent is shows in its token.
-        case .remote(let remote):
+        case .remote(let remote), .member(let remote, _):
             NSMutableAttributedString(attributedString: Self.token(BoardMention(name: remote.shown, type: "agent", id: remote.agent.id)))
-        case .command: NSMutableAttributedString(string: item.title, attributes: Self.plain)
+        case .command, .header: NSMutableAttributedString(string: item.title, attributes: Self.plain)
         }
         inserted.append(NSAttributedString(string: " ", attributes: Self.plain))
         storage.replaceCharacters(in: range, with: inserted)
@@ -807,6 +820,9 @@ struct RemoteAgent: Hashable {
     let agent: BoardMention
     /// The host it runs on, when not the composer's.
     var host: String? = nil
+    /// Its worktree's folder, and the host that is on (nil: this Mac), to group it by place.
+    var path = ""
+    var hostID: UUID? = nil
 
     /// The project a folder git no longer lists under any project belongs to, by the
     /// `<project>-worktrees/<branch>` layout new worktrees get; else the folder itself.
@@ -826,18 +842,67 @@ struct RemoteAgent: Hashable {
     }
 }
 
+/// A place of the composer's project in the `@@` list: its board or a workspace, by folder.
+struct RemoteGroup: Equatable {
+    var title: String
+    var path: String
+    /// Nil: this Mac.
+    var host: UUID?
+
+    /// The agent works here, or in a worktree made inside this folder.
+    func holds(_ agent: RemoteAgent) -> Bool {
+        agent.hostID == host && (agent.path == path || agent.path.hasPrefix(path + "/"))
+    }
+}
+
+extension RemoteAgent {
+    /// `agents`, in their order, as the `@@` list shows them: first `project`'s, under a header
+    /// per place (`places` in order, then each other worktree of the project by its title), then
+    /// everyone else under "Other projects". A place without agents is left out.
+    static func grouped(_ agents: [RemoteAgent], places: [RemoteGroup], project: String) -> [PickerItem] {
+        var groups = places.map { (place: $0, agents: [RemoteAgent]()) }
+        var rest: [RemoteAgent] = []
+        for agent in agents {
+            if let index = groups.firstIndex(where: { $0.place.holds(agent) }) {
+                groups[index].agents.append(agent)
+            } else if agent.project == project, !agent.isBoard {
+                // A worktree of the project that isn't a workspace (an agent made it): a group of its own.
+                groups.append((RemoteGroup(title: agent.worktree, path: agent.path, host: agent.hostID), [agent]))
+            } else {
+                rest.append(agent)
+            }
+        }
+        var items: [PickerItem] = []
+        for group in groups where !group.agents.isEmpty {
+            items.append(.header([group.place.title, group.agents[0].host].compactMap(\.self).joined(separator: " · ")))
+            // A worktree inside the workspace names itself on its row.
+            items += group.agents.map { .member($0, detail: $0.path == group.place.path ? "" : $0.worktree) }
+        }
+        if !items.isEmpty, !rest.isEmpty { items.append(.header(L("Other projects"))) }
+        return items + rest.map(PickerItem.remote)
+    }
+}
+
 /// A row of the composer's picker: a board element after `@`, the agent's command after `/`, or
-/// another worktree's agent after `@@`.
+/// another worktree's agent after `@@`: of the composer's project under its place's header, else
+/// with its project and worktree.
 enum PickerItem: Hashable {
     case mention(BoardMention)
     case command(AgentCommand)
     case remote(RemoteAgent)
+    case member(RemoteAgent, detail: String)
+    /// Names the rows below it; never picked.
+    case header(String)
+
+    var isHeader: Bool { if case .header = self { true } else { false } }
 
     var title: String {
         switch self {
         case .mention(let mention): BoardName.clean(mention.name) ?? mention.type
         case .command(let command): "/" + command.name
         case .remote(let remote): remote.shown
+        case .member(let remote, _): BoardName.clean(remote.agent.name) ?? remote.agent.name
+        case .header(let title): title
         }
     }
 
@@ -845,7 +910,8 @@ enum PickerItem: Hashable {
         switch self {
         case .mention(let mention): mention.typeLabel
         case .command(let command): command.summary
-        case .remote: ""
+        case .member(_, let detail): detail
+        case .remote, .header: ""
         }
     }
 
@@ -862,7 +928,8 @@ enum PickerItem: Hashable {
             case .skill: "sparkles"
             case .command: "doc.text"
             }
-        case .remote(let remote): return CardFrame.agentIcon(provider: remote.agent.provider)
+        case .remote(let remote), .member(let remote, _): return CardFrame.agentIcon(provider: remote.agent.provider)
+        case .header: symbol = "square.dashed"
         }
         return .symbol(symbol, color: Theme.Hex.inkMuted)
     }
@@ -876,6 +943,13 @@ enum PickerItem: Hashable {
 final class MentionPickerModel {
     var matches: [PickerItem] = []
     var selected = 0
+
+    /// To the next row up or down that can be picked, past headers; stays at the ends.
+    func move(by step: Int) {
+        var index = selected + step
+        while matches.indices.contains(index), matches[index].isHeader { index += step }
+        if matches.indices.contains(index) { selected = index }
+    }
 }
 
 /// The `@` list, in a borderless panel of its own under the composer, so the card's view
@@ -940,7 +1014,14 @@ struct MentionPicker: View {
             ScrollViewReader { reader in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 2) {
-                        ForEach(Array(model.matches.enumerated()), id: \.element) { index, item in
+                        // By position: two places can share a title.
+                        ForEach(Array(model.matches.enumerated()), id: \.offset) { index, item in
+                            if case .header(let title) = item {
+                                Text(title).font(Theme.Font.caption.weight(.semibold)).foregroundStyle(Theme.inkMuted).lineLimit(1)
+                                    .padding(.horizontal, 8)
+                                    .frame(height: Self.row - 2, alignment: .bottomLeading)
+                                    .id(index)
+                            } else {
                             Button { pick(item) } label: {
                                 HStack {
                                     if case .remote(let remote) = item {
@@ -961,6 +1042,7 @@ struct MentionPicker: View {
                             }
                             .buttonStyle(.plain)
                             .id(index)
+                            }
                         }
                     }
                     .padding(6)

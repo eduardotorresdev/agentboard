@@ -161,12 +161,16 @@ final class ProjectStore {
     }
 
     func place(ofPath path: String) -> Place {
-        if let project = project(ofBoard: path) { return Place(project: project.name, worktree: displayName(ofPath: path)) }
-        let project = MyBoard.isBoard(path) ? nil : projects.first { project in
+        Place(project: project(ofPath: path)?.name, worktree: displayName(ofPath: path))
+    }
+
+    /// The shown project `path` belongs to: its board, checkout, a workspace or another worktree git lists.
+    func project(ofPath path: String) -> Project? {
+        if let project = project(ofBoard: path) { return project }
+        return MyBoard.isBoard(path) ? nil : projects.first { project in
             project.path == path || local[project.id]?.contains { $0.path == path } == true
                 || worktrees[project.id]?.contains { $0.path == path } == true
         }
-        return Place(project: project?.name, worktree: displayName(ofPath: path))
     }
 
     /// The same for a worktree that may not be in the shown organization (Needs you).

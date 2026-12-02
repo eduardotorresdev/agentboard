@@ -124,6 +124,52 @@ struct PickerQueryTests {
         #expect(agent.shown == "Shop › Checkout flow › Claude 2")
     }
 
+    /// `@@` shows the composer's project first, by place, then everyone else.
+    @Test func otherProjectsGroupTheProjectsAgentsByWorkspace() {
+        let host = UUID()
+        func agent(_ name: String, _ project: String?, _ worktree: String, _ path: String, host: UUID? = nil, isBoard: Bool = false) -> RemoteAgent {
+            RemoteAgent(project: project, worktree: worktree, isBoard: isBoard, agent: BoardMention(name: name, type: "agent", id: UUID()),
+                        host: host == nil ? nil : "Linux box", path: path, hostID: host)
+        }
+        let board = agent("On board", "Shop", "Board", "/data/projects/1/board")
+        let checkout = agent("In checkout", "Shop", "Checkout flow", "/src/shop-worktrees/checkout")
+        let nested = agent("Nested", "Shop", "Agent fix", "/src/shop-worktrees/checkout/.claude/worktrees/agent-1")
+        let remote = agent("On host", "Shop", "Checkout flow", "/src/shop-worktrees/checkout", host: host)
+        let own = agent("Own", "Shop", "Quick fix", "/src/shop-worktrees/quick-fix")
+        let other = agent("Elsewhere", "Blog", "Posts", "/src/blog-worktrees/posts")
+        let mine = agent("Mine", nil, "My Board", "/data/board", isBoard: true)
+        let places = [RemoteGroup(title: "Board", path: "/data/projects/1/board", host: nil),
+                      RemoteGroup(title: "Checkout flow", path: "/src/shop-worktrees/checkout", host: nil),
+                      RemoteGroup(title: "Checkout flow", path: "/src/shop-worktrees/checkout", host: host),
+                      RemoteGroup(title: "Billing", path: "/src/shop-worktrees/billing", host: nil)]
+        let items = RemoteAgent.grouped([board, checkout, nested, remote, own, other, mine], places: places, project: "Shop")
+        #expect(items == [
+            .header("Board"), .member(board, detail: ""),
+            .header("Checkout flow"), .member(checkout, detail: ""), .member(nested, detail: "Agent fix"),
+            .header("Checkout flow · Linux box"), .member(remote, detail: ""),
+            // Billing has no agents; an agent's own worktree gets its own group.
+            .header("Quick fix"), .member(own, detail: ""),
+            .header(L("Other projects")), .remote(other), .remote(mine),
+        ])
+        // Filtered down to other projects, no project header is left.
+        #expect(RemoteAgent.grouped([other, mine], places: places, project: "Shop") == [.remote(other), .remote(mine)])
+    }
+
+    @MainActor @Test func pickerArrowsSkipHeaders() {
+        let model = MentionPickerModel()
+        let row = PickerItem.remote(RemoteAgent(project: nil, worktree: "W", isBoard: false, agent: BoardMention(name: "A", type: "agent", id: UUID())))
+        model.matches = [.header("A"), row, .header("B"), .header("C"), row]
+        model.selected = 1
+        model.move(by: 1)
+        #expect(model.selected == 4)
+        model.move(by: 1)
+        #expect(model.selected == 4)
+        model.move(by: -1)
+        #expect(model.selected == 1)
+        model.move(by: -1)
+        #expect(model.selected == 1)
+    }
+
     /// Commands hand the keys to the terminal; a path at the start of a message isn't one.
     @Test func commandsAreTellFromPaths() {
         #expect(ComposerTextView.isCommand("/model"))
