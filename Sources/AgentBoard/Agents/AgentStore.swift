@@ -23,6 +23,9 @@ final class AgentStore {
     var images: [ImageRecord] = []
     /// The organizational groups of images and videos; the core lays their members out.
     var imageGroups: [ImageGroup] = []
+    /// What the user drew on the boards, under the cards (see AgentStore+Sketches.swift).
+    var sketches: [SketchItem] = []
+    @ObservationIgnored var sketchHistory = SketchHistory()
     /// File tree cards (see FileTreeStore); nil while the core hasn't answered or predates them.
     var fileTrees: [FileTreeRecord]?
     /// Event sources (see AgentStore+EventSources.swift).
@@ -321,6 +324,7 @@ final class AgentStore {
         postIts = state.postIts ?? []
         images = state.images ?? []
         imageGroups = state.imageGroups ?? []
+        sketches = state.sketches ?? []
         fileTrees = state.fileTrees
         eventSources = state.eventSources ?? []
         attention = state.attention ?? []
@@ -432,6 +436,10 @@ final class AgentStore {
             images[index] = record
         case .imageGroups(let groups):
             imageGroups = groups
+        case .sketch(let item):
+            if let index = sketches.firstIndex(where: { $0.id == item.id }) { sketches[index] = item } else { sketches.append(item) }
+        case .sketchesRemoved(let ids):
+            sketches.removeAll { ids.contains($0.id) }
         case .imageRemoved(let id):
             forgetHostMedia(of: id)
             imageMarks[id] = nil

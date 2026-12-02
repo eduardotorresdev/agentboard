@@ -74,6 +74,17 @@ struct WorktreeCanvas: View {
                     .padding(.trailing, 16)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
                     .transition(.opacity)
+            } else if showsSketchStyle {
+                SketchStylePanel(board: board)
+                    .padding(.trailing, 16)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+                    .transition(.opacity)
+            }
+            if !board.isZen {
+                SketchToolbar(board: board)
+                    .padding(.leading, board.leadingInset + 16)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    .transition(.opacity)
             }
             if !board.isZen {
                 HStack(spacing: 8) {
@@ -92,6 +103,7 @@ struct WorktreeCanvas: View {
         }
         .animation(.smooth(duration: 0.3), value: isEmpty)
         .animation(.snappy(duration: 0.25), value: board.postItFormat != nil)
+        .animation(.snappy(duration: 0.25), value: showsSketchStyle)
         .animation(.snappy(duration: 0.32), value: board.isZen)
         .animation(.smooth(duration: 0.3), value: notice)
         .animation(.smooth(duration: 0.3), value: agents.hostStats == nil)
@@ -127,9 +139,14 @@ struct WorktreeCanvas: View {
         agents.agents(in: worktree.path).isEmpty ? agents.notice : nil
     }
 
+    /// The sketch style panel shows while a tool draws or items are selected.
+    private var showsSketchStyle: Bool {
+        !board.isZen && (board.sketchTool.draws || board.sketchTool == .text || board.sketchSelection > 0)
+    }
+
     private var isEmpty: Bool {
         agents.isLoaded && agents.agents(in: worktree.path).isEmpty && agents.postIts(in: worktree.path).isEmpty
-            && agents.images(in: worktree.path).isEmpty
+            && agents.images(in: worktree.path).isEmpty && agents.sketches(in: worktree.path).isEmpty
             && browsers.browsers(in: worktree.path, on: worktree.host).isEmpty
             && simulators.simulators(in: worktree.path, on: worktree.host).isEmpty
             && fileTrees.trees(in: worktree.path, on: worktree.host).isEmpty

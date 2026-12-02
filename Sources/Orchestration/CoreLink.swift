@@ -185,6 +185,12 @@ extension BoardState {
                 if let index = state.fileTrees?.firstIndex(where: { $0.id == record.id }) { state.fileTrees?[index] = record }
             case .writePostIt(let id, let text):
                 if let index = state.postIts?.firstIndex(where: { $0.id == id }) { state.postIts?[index].write(text, by: nil) }
+            case .setSketch(let item):
+                var sketches = state.sketches ?? []
+                if let index = sketches.firstIndex(where: { $0.id == item.id }) { sketches[index] = item } else { sketches.append(item) }
+                state.sketches = sketches
+            case .removeSketches(let ids):
+                state.sketches?.removeAll { ids.contains($0.id) }
             case .connect(let connection) where !state.connections.contains { $0.joins(connection.a, connection.b) }:
                 state.connections.append(connection)
             case .disconnect(let id):

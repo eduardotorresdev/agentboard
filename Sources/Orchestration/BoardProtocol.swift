@@ -45,6 +45,9 @@ public enum BoardRequest: Codable, Sendable {
     case setImageGroup(ImageGroup)
     /// Forgets the group; its pictures stay where they are.
     case removeImageGroup(UUID)
+    /// Adds a sketch item or replaces the one with its id.
+    case setSketch(SketchItem)
+    case removeSketches([UUID])
     case addFileTree(FileTreeRecord)
     /// Its name or frame changed.
     case updateFileTree(FileTreeRecord)
@@ -111,6 +114,9 @@ public enum BoardEvent: Codable, Sendable {
     case imageRemoved(UUID)
     /// Every organizational group, after any change.
     case imageGroups([ImageGroup])
+    /// A sketch item was added or changed.
+    case sketch(SketchItem)
+    case sketchesRemoved([UUID])
     case fileTreeAdded(FileTreeRecord)
     case fileTreeUpdated(FileTreeRecord)
     case fileTreeRemoved(UUID)
@@ -158,11 +164,13 @@ public struct BoardState: Codable, Sendable {
     public var eventSources: [EventSourceRecord]?
     /// The organizational groups; nil when there are none or from a core that predates them.
     public var imageGroups: [ImageGroup]?
+    /// The sketch items; nil when there are none or from a core that predates them.
+    public var sketches: [SketchItem]?
 
     public init(cards: [AgentRecord], connections: [Connection], runners: RunnerReport, postIts: [PostItRecord] = [],
                 attention: [AttentionRequest] = [], images: [ImageRecord] = [], decisions: [Decision] = [],
                 elements: [ElementInfo]? = nil, fileTrees: [FileTreeRecord] = [], eventSources: [EventSourceRecord] = [],
-                imageGroups: [ImageGroup] = []) {
+                imageGroups: [ImageGroup] = [], sketches: [SketchItem] = []) {
         self.cards = cards
         self.connections = connections
         self.runners = runners
@@ -174,6 +182,7 @@ public struct BoardState: Codable, Sendable {
         self.fileTrees = fileTrees
         self.eventSources = eventSources
         self.imageGroups = imageGroups.isEmpty ? nil : imageGroups
+        self.sketches = sketches.isEmpty ? nil : sketches
     }
 }
 

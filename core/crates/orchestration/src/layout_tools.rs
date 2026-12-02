@@ -82,6 +82,14 @@ fn listing(turn: &Turn, caller: Uuid) -> String {
         let names = members.iter().map(|member| format!("“{}”", member.name)).collect::<Vec<_>>().join(", ");
         lines.push(format!("- “{}” (id: {}, {}, {}): {}; members in order: {names}", group.name, group.id, word(group.direction), group.color, place(panel)));
     }
+    if let Some(card) = turn.record(caller) {
+        let mut sketches: Vec<_> = turn.sketches.iter().filter(|item| item.worktree == card.worktree && item.organization_id() == card.organization_id()).collect();
+        sketches.sort_by(|a, b| a.z.total_cmp(&b.z));
+        if !sketches.is_empty() {
+            lines.push("Sketches (drawn by the user under the cards, bottom to top):".to_string());
+        }
+        lines.extend(sketches.iter().map(|item| item.layout_line()));
+    }
     lines.join("\n")
 }
 

@@ -28,6 +28,7 @@ use crate::l10n::l;
 use crate::file_tree::FileTreeRecord;
 use crate::post_it::PostItRecord;
 use crate::process_inspector::{RunnerStats, Sample};
+use crate::sketch::SketchItem;
 use crate::video_files::VideoTools;
 use crate::{browser_relay::BrowserRelay, simulator_relay::SimulatorRelay, card_tools::CardTools, image_tools::ImageTools, layout_tools::LayoutTools, post_it_tools::PostItTools, project_relay::ProjectRelay, runner_tools::RunnerTools, worktree_tools::WorktreeTools};
 
@@ -60,6 +61,8 @@ pub struct Store {
     pub(crate) images: Vec<ImageRecord>,
     /// The organizational groups of images (see image_group.rs).
     pub(crate) image_groups: Vec<ImageGroup>,
+    /// What the user drew on the boards, under the cards (see sketch.rs).
+    pub(crate) sketches: Vec<SketchItem>,
     /// The file tree cards; the board lists their files on the host.
     pub(crate) file_trees: Vec<FileTreeRecord>,
     /// The agents waiting on the developer, oldest first (see attention.rs).
@@ -215,6 +218,7 @@ impl Orchestrator {
         let saved_post_its = read(stored.map(CardDatabase::post_its), &mut read_failed).unwrap_or_default();
         let saved_images = read(stored.map(CardDatabase::images), &mut read_failed).unwrap_or_default();
         let saved_file_trees = read(stored.map(CardDatabase::file_trees), &mut read_failed).unwrap_or_default();
+        let saved_sketches = read(stored.map(CardDatabase::sketches), &mut read_failed).unwrap_or_default();
         let mut ids: HashSet<Uuid> = saved.iter().map(|card| card.id).chain(saved_post_its.iter().map(|note| note.id)).chain(saved_images.iter().map(|image| image.id)).chain(saved_file_trees.iter().map(|tree| tree.id)).collect();
         ids.extend(read(stored.map(CardDatabase::browser_ids), &mut read_failed).unwrap_or_default());
         let mut lines = read(stored.map(CardDatabase::connections), &mut read_failed).unwrap_or_default();
@@ -261,6 +265,7 @@ impl Orchestrator {
             post_its: saved_post_its,
             images: saved_images,
             image_groups,
+            sketches: saved_sketches,
             file_trees: saved_file_trees,
             attention: Vec::new(),
             pending_questions: HashMap::new(),
@@ -1011,6 +1016,7 @@ impl CoreService for Orchestrator {
             file_trees: Some(store.file_trees.clone()),
             event_sources: None,
             image_groups: (!store.image_groups.is_empty()).then(|| store.image_groups.clone()),
+            sketches: (!store.sketches.is_empty()).then(|| store.sketches.clone()),
         };
         Some(state.encoded())
     }
@@ -1242,6 +1248,22 @@ impl Turn<'_> {
             BoardRequest::RemoveImage(Unlabelled { value: id }) => self.remove_image(id, sender),
             BoardRequest::SetImageGroup(Unlabelled { value: group }) => self.set_image_group(group),
             BoardRequest::RemoveImageGroup(Unlabelled { value: id }) => self.remove_image_group(id),
+            BoardRequest::SetSketch(Unlabelled { value: item }) => {
+                if !item.is_valid() {
+                    return;
+                }
+                match self.sketches.iter_mut().find(|other| other.id == item.id) {
+                    Some(other) => *other = item.clone(),
+                    None => self.sketches.push(item.clone()),
+                }
+                self.save(|database| database.save_sketch(&item));
+                self.broadcast(&BoardEvent::Sketch(only(item)), sender);
+            }
+            BoardRequest::RemoveSketches(Unlabelled { value: ids }) => {
+                self.sketches.retain(|item| !ids.contains(&item.id));
+                self.save(|database| ids.iter().try_for_each(|id| database.delete_sketch(*id)));
+                self.broadcast(&BoardEvent::SketchesRemoved(only(ids)), sender);
+            }
             BoardRequest::AddFileTree(Unlabelled { value: record }) => {
                 if self.file_tree(record.id).is_none() {
                     self.save(|database| database.save_file_tree(&record));

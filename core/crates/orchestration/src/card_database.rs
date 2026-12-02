@@ -11,6 +11,7 @@ use crate::cards::{AgentRecord, RunnerSpec};
 use crate::image_card::ImageRecord;
 use crate::file_tree::FileTreeRecord;
 use crate::post_it::PostItRecord;
+use crate::sketch::SketchItem;
 
 pub type Result<T> = rusqlite::Result<T>;
 
@@ -100,6 +101,24 @@ impl CardDatabase {
                 x REAL NOT NULL, y REAL NOT NULL,
                 width REAL NOT NULL, height REAL NOT NULL,
                 organization TEXT
+            );
+            CREATE TABLE IF NOT EXISTS sketches (
+                id TEXT PRIMARY KEY,
+                worktree TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                points TEXT NOT NULL,
+                color TEXT NOT NULL,
+                width REAL NOT NULL,
+                text TEXT NOT NULL,
+                z REAL NOT NULL,
+                organization TEXT,
+                rotation REAL,
+                fill TEXT,
+                dash TEXT,
+                start_id TEXT,
+                end_id TEXT,
+                group_id TEXT,
+                locked INTEGER
             )",
         )?;
         // Before migrating notes blocks, which saves post-its with it.
@@ -234,6 +253,61 @@ impl CardDatabase {
 
     pub fn delete_post_it(&self, id: Uuid) -> Result<()> {
         self.db.execute("DELETE FROM postits WHERE id = ?", [id.to_string()]).map(|_| ())
+    }
+
+    /// Sketch items, in the order they were drawn. `points` is JSON: `[[x, y], …]`.
+    pub fn sketches(&self) -> Result<Vec<SketchItem>> {
+        self.rows("SELECT id, worktree, kind, points, color, width, text, z, organization, rotation, fill, dash, start_id, end_id, group_id, locked FROM sketches ORDER BY rowid", |row| {
+            Some(SketchItem {
+                id: uuid(row, 0)?,
+                worktree: text(row, 1)?,
+                kind: serde_json::from_value(serde_json::Value::String(text(row, 2)?)).ok()?,
+                points: serde_json::from_str(&text(row, 3)?).ok()?,
+                color: text(row, 4)?,
+                width: real(row, 5)?,
+                text: text(row, 6)?,
+                z: real(row, 7)?,
+                organization: uuid(row, 8),
+                rotation: real(row, 9),
+                fill: text(row, 10),
+                dash: text(row, 11),
+                start: uuid(row, 12),
+                end: uuid(row, 13),
+                group: uuid(row, 14),
+                locked: real(row, 15).map(|locked| locked != 0.0),
+            })
+        })
+    }
+
+    pub fn save_sketch(&self, item: &SketchItem) -> Result<()> {
+        let points = serde_json::to_string(&item.points).unwrap_or_else(|_| "[]".to_string());
+        self.db.execute(
+            "INSERT OR REPLACE INTO sketches (id, worktree, kind, points, color, width, text, z, organization, rotation, fill, dash, start_id, end_id, group_id, locked)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                item.id.to_string(),
+                item.worktree,
+                item.kind.name(),
+                points,
+                item.color,
+                item.width,
+                item.text,
+                item.z,
+                item.organization.map(|id| id.to_string()),
+                item.rotation,
+                item.fill,
+                item.dash,
+                item.start.map(|id| id.to_string()),
+                item.end.map(|id| id.to_string()),
+                item.group.map(|id| id.to_string()),
+                item.locked.map(i64::from),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_sketch(&self, id: Uuid) -> Result<()> {
+        self.db.execute("DELETE FROM sketches WHERE id = ?", [id.to_string()]).map(|_| ())
     }
 
     /// File tree cards, in the order they were added.

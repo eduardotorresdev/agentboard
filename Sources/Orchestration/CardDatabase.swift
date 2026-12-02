@@ -65,6 +65,24 @@ final class CardDatabase {
             CREATE TABLE IF NOT EXISTS eventsources (
                 id TEXT PRIMARY KEY,
                 data BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS sketches (
+                id TEXT PRIMARY KEY,
+                worktree TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                points TEXT NOT NULL,
+                color TEXT NOT NULL,
+                width REAL NOT NULL,
+                text TEXT NOT NULL,
+                z REAL NOT NULL,
+                organization TEXT,
+                rotation REAL,
+                fill TEXT,
+                dash TEXT,
+                start_id TEXT,
+                end_id TEXT,
+                group_id TEXT,
+                locked INTEGER
             )
             """)
         // Before migrating notes blocks, which saves post-its with it.
@@ -208,6 +226,68 @@ final class CardDatabase {
 
     func deletePostIt(id: UUID) throws {
         let stmt = try prepare("DELETE FROM postits WHERE id = ?")
+        defer { sqlite3_finalize(stmt) }
+        bind(stmt, 1, id.uuidString)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { throw error() }
+    }
+
+    /// Sketch items, in the order they were drawn. `points` is JSON: `[[x, y], …]`.
+    func sketches() throws -> [SketchItem] {
+        let stmt = try prepare("""
+            SELECT id, worktree, kind, points, color, width, text, z, organization, rotation, fill, dash, start_id, end_id, group_id, locked
+            FROM sketches ORDER BY rowid
+            """)
+        defer { sqlite3_finalize(stmt) }
+        func string(_ column: Int32) -> String? { sqlite3_column_text(stmt, column).map { String(cString: $0) } }
+        func uuid(_ column: Int32) -> UUID? { string(column).flatMap(UUID.init(uuidString:)) }
+        var result: [SketchItem] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let id = UUID(uuidString: String(cString: sqlite3_column_text(stmt, 0))),
+                  let kind = SketchItem.Kind(rawValue: String(cString: sqlite3_column_text(stmt, 2))),
+                  let points = try? JSONDecoder().decode([CGPoint].self, from: Data(String(cString: sqlite3_column_text(stmt, 3)).utf8)) else { continue }
+            result.append(SketchItem(
+                id: id,
+                worktree: String(cString: sqlite3_column_text(stmt, 1)),
+                kind: kind,
+                points: points,
+                color: String(cString: sqlite3_column_text(stmt, 4)),
+                width: sqlite3_column_double(stmt, 5),
+                text: String(cString: sqlite3_column_text(stmt, 6)),
+                z: sqlite3_column_double(stmt, 7),
+                organization: uuid(8),
+                rotation: sqlite3_column_type(stmt, 9) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 9),
+                fill: string(10), dash: string(11), start: uuid(12), end: uuid(13), group: uuid(14),
+                locked: sqlite3_column_type(stmt, 15) == SQLITE_NULL ? nil : sqlite3_column_int(stmt, 15) != 0))
+        }
+        return result
+    }
+
+    func saveSketch(_ item: SketchItem) throws {
+        let stmt = try prepare("""
+            INSERT OR REPLACE INTO sketches (id, worktree, kind, points, color, width, text, z, organization,
+                                             rotation, fill, dash, start_id, end_id, group_id, locked)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """)
+        defer { sqlite3_finalize(stmt) }
+        bind(stmt, 1, item.id.uuidString)
+        bind(stmt, 2, item.worktree)
+        bind(stmt, 3, item.kind.rawValue)
+        bind(stmt, 4, String(decoding: try JSONEncoder().encode(item.points), as: UTF8.self))
+        bind(stmt, 5, item.color)
+        sqlite3_bind_double(stmt, 6, item.width)
+        bind(stmt, 7, item.text)
+        sqlite3_bind_double(stmt, 8, item.z)
+        for (column, text) in [(Int32(9), item.organization?.uuidString), (11, item.fill), (12, item.dash), (13, item.start?.uuidString),
+                               (14, item.end?.uuidString), (15, item.group?.uuidString)] {
+            if let text { bind(stmt, column, text) } else { sqlite3_bind_null(stmt, column) }
+        }
+        if let rotation = item.rotation { sqlite3_bind_double(stmt, 10, rotation) } else { sqlite3_bind_null(stmt, 10) }
+        if let locked = item.locked { sqlite3_bind_int(stmt, 16, locked ? 1 : 0) } else { sqlite3_bind_null(stmt, 16) }
+        guard sqlite3_step(stmt) == SQLITE_DONE else { throw error() }
+    }
+
+    func deleteSketch(id: UUID) throws {
+        let stmt = try prepare("DELETE FROM sketches WHERE id = ?")
         defer { sqlite3_finalize(stmt) }
         bind(stmt, 1, id.uuidString)
         guard sqlite3_step(stmt) == SQLITE_DONE else { throw error() }

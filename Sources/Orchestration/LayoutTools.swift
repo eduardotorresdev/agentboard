@@ -139,7 +139,32 @@ final class LayoutTools: ToolProvider {
             return "- “\(group.name)” (id: \(group.id.uuidString), \(group.direction.rawValue), \(group.color)): \(place(panel)); members in order: "
                 + members.map { "“\($0.name)”" }.joined(separator: ", ")
         }
-        return (["Elements (board points; x grows right, y grows down):"] + lines + (groups.isEmpty ? [] : ["Groups:"] + groups)).joined(separator: "\n")
+        let sketches = store.record(caller).map { card in
+            store.sketches.filter { $0.worktree == card.worktree && $0.organizationID == card.organizationID }.sorted { $0.z < $1.z }.map(Self.sketchLine)
+        } ?? []
+        return (["Elements (board points; x grows right, y grows down):"] + lines + (groups.isEmpty ? [] : ["Groups:"] + groups)
+                + (sketches.isEmpty ? [] : ["Sketches (drawn by the user under the cards, bottom to top):"] + sketches)).joined(separator: "\n")
+    }
+
+    /// One sketch item as `element_layout` lists it; the Rust core's `sketch_line` writes the same.
+    static func sketchLine(_ item: SketchItem) -> String {
+        func point(_ point: CGPoint) -> String { "(\(Int(point.x)), \(Int(point.y)))" }
+        let box = item.bounds
+        func attached(_ id: UUID?) -> String { id.map { " (attached to id \($0.uuidString))" } ?? "" }
+        let group = item.group.map { ", group \($0.uuidString)" } ?? ""
+        let head = "- \(item.kind.rawValue) (id: \(item.id.uuidString), \(item.color)\(group)): "
+        let place: String
+        switch item.kind {
+        case .text:
+            place = "at \(point(box.origin))"
+        case .arrow, .line:
+            place = "from \(point(item.points.first ?? .zero))\(attached(item.start)) to \(point(item.points.last ?? .zero))\(attached(item.end))"
+        default:
+            place = "x \(Int(box.minX)), y \(Int(box.minY)), width \(Int(box.width)), height \(Int(box.height))"
+        }
+        let rotation = item.rotation.map { $0 == 0 ? "" : ", rotated \(Int(($0 * 180 / .pi).rounded()))°" } ?? ""
+        let text = item.text.isEmpty ? "" : ", \(item.kind == .frame ? "name" : "text") “\(item.text)”"
+        return head + place + rotation + text
     }
 
     private func move(_ arguments: [String: Any], for caller: UUID) async -> ToolResult {

@@ -129,6 +129,21 @@ final class BoardController {
     var leadingInset: CGFloat = 0
     /// Only the canvas and the Needs you button show: no sidebar, bars or zoom controls.
     var isZen = false
+    /// What a press on the board draws or does.
+    var sketchTool: SketchTool = .select {
+        didSet { if sketchTool != oldValue { view?.sketch.cancel() } }
+    }
+    /// How the next item is drawn; the style panel shows the selection's.
+    var sketchStyle = SketchStyle()
+    /// How many sketch items are selected.
+    var sketchSelection = 0
+    /// Changes the style of the next item and of the selected ones.
+    func setSketchStyle(_ change: @escaping (inout SketchStyle) -> Void) {
+        change(&sketchStyle)
+        view?.sketch.restyle(change)
+    }
+    func undoSketch() { view?.sketch.undo() }
+    func redoSketch() { view?.sketch.redo() }
 }
 
 struct DeviceRequest: Identifiable {
@@ -229,6 +244,8 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
     weak var controller: BoardController?
 
     private let root = CALayer()
+    /// What was drawn on the board, under the cards, and its handles above them.
+    fileprivate let sketch: SketchCanvas
     private let linksLayer = CALayer()
     private let cardsLayer = CALayer()
     /// Above the cards: the line being drawn from a handle.
@@ -398,8 +415,10 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
         self.chats = chats
         presenter = MTLCreateSystemDefaultDevice().flatMap { TerminalPresenter(device: $0) }
         surface = presenter.map { SharedSurface(device: $0.device) }
+        sketch = SketchCanvas(store: store)
         super.init(frame: .zero)
         root.isGeometryFlipped = true
+        root.addSublayer(sketch.ink)
         // The camera transform scales about the top-left corner, not the center.
         for layer in [linksLayer, cardsLayer, overlayLayer] {
             layer.anchorPoint = .zero
@@ -416,6 +435,11 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
         marqueeLayer.strokeColor = nil
         marqueeLayer.isHidden = true
         overlayLayer.addSublayer(marqueeLayer)
+        root.addSublayer(sketch.chrome)
+        sketch.view = self
+        sketch.cardFrame = { [weak self] id in self?.frame(of: id) }
+        sketch.cardAt = { [weak self] point in self?.item(at: point) }
+        sketch.cardFrames = { [weak self] in self?.itemFrames.map(\.frame) ?? [] }
         layer = root
         wantsLayer = true
         store.onSessionChange = { [weak self] id in self?.sessionChanged(id) }
@@ -744,6 +768,9 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
             layer.frame = bounds
             layer.sublayerTransform = camera
         }
+        sketch.controller = controller
+        sketch.worktree = worktree
+        sketch.update(bounds: bounds, scale: scale, zoom: zoom, pan: pan)
 
         let records = store.agents(in: worktree)
         let ids = Set(records.map(\.id))
@@ -1550,6 +1577,19 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
         let point = convert(event.locationInWindow, from: nil)
         let location = world(point)
         window?.makeFirstResponder(self)
+        if controller?.sketchTool == .hand {
+            focusedID = nil
+            return beginPanDrag(at: point)
+        }
+        if sketch.mouseDown(at: location, event: event, overCard: item(at: location) != nil) {
+            // A press the sketch takes leaves the cards: none focused, none selected.
+            focusedID = nil
+            if !event.modifierFlags.contains(.shift) { selection = [] }
+            endAddressEditing()
+            endPostItEditing()
+            endCardRename()
+            return syncLayers()
+        }
         if let id = item(at: location), id != focusedID, !event.modifierFlags.intersection([.shift, .command]).isEmpty, handle(at: location) == nil {
             // Shift- or Command-clicking a card adds it to the selection or takes it out; the focused
             // card keeps those clicks for its own text selection.
@@ -1643,6 +1683,7 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
                 let base = event.modifierFlags.contains(.shift) ? selection : []
                 selection = base
                 marquee = (location, location, base)
+                sketch.beginMarquee(adding: event.modifierFlags.contains(.shift))
             }
             syncLayers()
             return
@@ -1701,11 +1742,13 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
             return
         }
         if panDrag != nil { return continuePanDrag(to: point) }
+        if sketch.mouseDragged(to: world(point), event: event) { return }
         if var box = marquee {
             box.current = world(point)
             marquee = box
             let rect = Self.rect(box.start, box.current)
             selection = CanvasSelection.hits(itemFrames, in: rect, adding: box.base)
+            sketch.marquee(rect)
             return syncLayers()
         }
         if var drag = linkDrag {
@@ -1783,6 +1826,7 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
             return
         }
         if panDrag != nil { return endPanDrag() }
+        if sketch.mouseUp(at: world(convert(event.locationInWindow, from: nil))) { return syncLayers() }
         if marquee != nil {
             marquee = nil
             return syncLayers()
@@ -1847,6 +1891,7 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
 
     override func mouseMoved(with event: NSEvent) {
         let point = world(convert(event.locationInWindow, from: nil))
+        if let cursor = sketch.cursor { cursor.set() }
         var hovered: UUID?
         let card = card(at: point)
         if let card, CardMetrics.close(of: card.frame).target(zoom: zoom).contains(point) {
@@ -2062,6 +2107,8 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
     override func keyDown(with event: NSEvent) {
         // Escape closes an annotation's balloon, then puts the marker down.
         if event.keyCode == 53, markHosts.values.contains(where: { $0.state.escape() }) { return }
+        // With no card focused, letters pick sketch tools; Delete and Escape go on to selected cards too.
+        if focusedID == nil, sketch.keyDown(event), selection.isEmpty || ![51, 117, 53].contains(event.keyCode) { return syncLayers() }
         if !selection.isEmpty, focusedID == nil {
             switch event.keyCode {
             case 51, 117: return confirmDeleteSelection()  // Delete, Forward Delete
@@ -2103,6 +2150,10 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
         }
         if flags == .command, event.charactersIgnoringModifiers == "v", focusedSession != nil, window?.firstResponder === self {
             paste(nil)
+            return true
+        }
+        if focusedID == nil, window?.firstResponder === self, sketch.keyEquivalent(event) {
+            syncLayers()
             return true
         }
         // With no terminal focused and no text being edited, a pasted picture becomes a card.

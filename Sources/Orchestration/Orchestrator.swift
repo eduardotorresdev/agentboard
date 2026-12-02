@@ -26,6 +26,8 @@ public final class Orchestrator: CoreService {
     var eventSources: [EventSourceRecord] = []
     /// The organizational groups of images and videos (see ImageGroup).
     var imageGroups: [ImageGroup] = []
+    /// What the user drew on the boards, under the cards (see Sketch.swift).
+    private(set) var sketches: [SketchItem] = []
     var eventTraffic = EventTraffic()
     /// The agents waiting on the developer, oldest first (see Attention.swift).
     var attention: [AttentionRequest] = [] { didSet { releaseHeldMessages() } }
@@ -127,6 +129,7 @@ public final class Orchestrator: CoreService {
         fileTrees = savedFileTrees.map { var tree = $0; tree.name = BoardName.named(tree.name, else: "Files"); return tree }
         eventSources = savedEventSources
         imageGroups = (try? JSONDecoder().decode([ImageGroup].self, from: Data(contentsOf: Self.imageGroupsFile(in: dataFolder)))) ?? []
+        sketches = read({ try stored?.sketches() }, [])
         catalog.add(RunnerTools(store: self))
         // Early, so an agent that cuts its instructions short still learns how to ask.
         catalog.add(DecisionTools(store: self))
@@ -335,7 +338,7 @@ public final class Orchestrator: CoreService {
         boards.insert(board)
         return BoardState(cards: cards, connections: bus.graph.connections, runners: reportedRunners, postIts: postIts,
                           attention: attention, images: images, decisions: decisions, elements: Array(elements.values),
-                          fileTrees: fileTrees, eventSources: visibleEventSources, imageGroups: imageGroups).encoded
+                          fileTrees: fileTrees, eventSources: visibleEventSources, imageGroups: imageGroups, sketches: sketches).encoded
     }
 
     public func input(_ bytes: [UInt8], to id: UUID) -> [UInt8] {
@@ -456,6 +459,15 @@ public final class Orchestrator: CoreService {
             setImageGroup(group)
         case .removeImageGroup(let id):
             removeImageGroup(id)
+        case .setSketch(let item):
+            guard item.isValid else { return }
+            if let index = sketches.firstIndex(where: { $0.id == item.id }) { sketches[index] = item } else { sketches.append(item) }
+            try? database?.saveSketch(item)
+            broadcast(.sketch(item), except: board)
+        case .removeSketches(let ids):
+            sketches.removeAll { ids.contains($0.id) }
+            for id in ids { try? database?.deleteSketch(id: id) }
+            broadcast(.sketchesRemoved(ids), except: board)
         case .addFileTree(let record):
             guard fileTree(record.id) == nil else { return }
             fileTrees.append(record)

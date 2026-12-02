@@ -25,6 +25,14 @@ struct BoardFixtures {
     private static var plain: AgentRecord {
         AgentRecord(id: ids[2], worktree: "/work/tree", providerID: "codex", name: "Bob", frame: CGRect(x: 0, y: 500, width: 640, height: 420))
     }
+    private static var sketch: SketchItem {
+        SketchItem(id: ids[6], worktree: "/work/tree", kind: .arrow, points: [CGPoint(x: 10.5, y: -4), CGPoint(x: 300, y: 120)], color: "accent",
+                   width: 3, text: "next “step”", z: 2, organization: ids[7], rotation: 0.5, fill: "semi", dash: "dashed", start: ids[0],
+                   end: ids[3], group: ids[8], locked: true)
+    }
+    private static var stroke: SketchItem {
+        SketchItem(id: ids[5], worktree: "/work/tree", kind: .pen, points: [CGPoint(x: 0, y: 0), CGPoint(x: 4.25, y: 2), CGPoint(x: 9, y: 7)])
+    }
     private static var postIt: PostItRecord {
         PostItRecord(id: ids[3], worktree: "/work/tree", name: "Plan", frame: CGRect(x: 10, y: 20, width: 340, height: 320),
                      text: "# Plan\n\n- “first”\n- second ✅", editor: ids[0], editorName: "Ada", edited: date, organization: ids[7])
@@ -144,6 +152,8 @@ struct BoardFixtures {
             ("setImageGroup", .setImageGroup(group)),
             ("setImageGroup_new", .setImageGroup(ImageGroup(id: ids[6], direction: .horizontal, members: [ids[5]]))),
             ("removeImageGroup", .removeImageGroup(ids[6])),
+            ("setSketch", .setSketch(Self.sketch)),
+            ("removeSketches", .removeSketches([ids[6], ids[5]])),
         ]
         for (name, request) in requests { try write(request, "request_" + name) }
         let message = Message(id: ids[8], from: ids[0], to: ids[2], text: "Run the tests", date: Self.date)
@@ -173,11 +183,14 @@ struct BoardFixtures {
             ("fileTreeUpdated", .fileTreeUpdated(Self.bareFileTree)),
             ("fileTreeRemoved", .fileTreeRemoved(ids[8])),
             ("imageGroups", .imageGroups([group])),
+            ("sketch", .sketch(Self.stroke)),
+            ("sketchesRemoved", .sketchesRemoved([ids[6]])),
         ]
         for (name, event) in events { try write(event, "event_" + name) }
         let state = BoardState(cards: [Self.agent, Self.runner, Self.plain], connections: Self.lines, runners: Self.runners,
                                postIts: [Self.postIt, Self.emptyPostIt], attention: Self.attention, images: [Self.image, Self.video],
-                               decisions: Self.decisions, elements: [element], fileTrees: [Self.fileTree, Self.bareFileTree], imageGroups: [group])
+                               decisions: Self.decisions, elements: [element], fileTrees: [Self.fileTree, Self.bareFileTree], imageGroups: [group],
+                               sketches: [Self.stroke, Self.sketch])
         try write(state, "state")
         // What a core that predates post-its, attention and images sends.
         var old = BoardState(cards: [Self.plain], connections: [], runners: RunnerReport())
@@ -199,6 +212,7 @@ struct BoardFixtures {
         for note in [Self.postIt, Self.emptyPostIt] { try database.savePostIt(note) }
         for image in [Self.image, Self.video] { try database.saveImage(image) }
         for tree in [Self.fileTree, Self.bareFileTree] { try database.saveFileTree(tree) }
+        for item in [Self.stroke, Self.sketch] { try database.saveSketch(item) }
         try database.saveConnections(Self.lines)
     }
 
@@ -215,6 +229,7 @@ struct BoardFixtures {
         #expect(try database.postIts() == [Self.postIt, Self.emptyPostIt])
         #expect(try database.images() == [Self.image, Self.video])
         #expect(try database.fileTrees() == [Self.fileTree, Self.bareFileTree])
+        #expect(try database.sketches() == [Self.stroke, Self.sketch])
         #expect(try database.connections() == Self.lines)
     }
 }

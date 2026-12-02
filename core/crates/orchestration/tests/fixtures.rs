@@ -97,6 +97,48 @@ fn video() -> ImageRecord {
     }
 }
 
+fn sketch() -> SketchItem {
+    SketchItem {
+        id: id(7),
+        worktree: "/work/tree".into(),
+        kind: SketchKind::Arrow,
+        points: vec![[10.5, -4.0], [300.0, 120.0]],
+        color: "accent".into(),
+        width: 3.0,
+        text: "next “step”".into(),
+        z: 2.0,
+        organization: Some(id(8)),
+        rotation: Some(0.5),
+        fill: Some("semi".into()),
+        dash: Some("dashed".into()),
+        start: Some(id(1)),
+        end: Some(id(4)),
+        group: Some(id(9)),
+        locked: Some(true),
+    }
+}
+
+fn stroke() -> SketchItem {
+    SketchItem {
+        id: id(6),
+        worktree: "/work/tree".into(),
+        kind: SketchKind::Pen,
+        points: vec![[0.0, 0.0], [4.25, 2.0], [9.0, 7.0]],
+        color: "ink".into(),
+        width: 3.0,
+        text: String::new(),
+        z: 0.0,
+        organization: None,
+        rotation: None,
+        fill: None,
+        dash: None,
+        start: None,
+        end: None,
+        group: None,
+        locked: None,
+    }
+}
+
 fn file_tree() -> FileTreeRecord {
     FileTreeRecord { id: id(9), worktree: "/work/tree".into(), name: "Files".into(), frame: Rect::new(-1100.0, 0.5, 1040.0, 680.0), organization: Some(id(8)) }
 }
@@ -116,10 +158,13 @@ fn requests_encode_as_swift_does() {
         "addPostIt", "updatePostIt", "removePostIt", "writePostIt", "addImage", "updateImage", "removeImage", "dismissAttention", "answerQuestions", "answerQuestions_in_the_terminal", "deliver",
         "prompt", "deliverHeld", "deliver_to_one", "answerDecision_ok", "answerDecision_option", "answerDecision_useRecommended", "answerDecision_redirect",
         "createProject", "createProject_clone", "createWorktree", "addFileTree", "updateFileTree", "removeFileTree", "setImageGroup", "setImageGroup_new", "removeImageGroup",
+        "setSketch", "removeSketches",
     ];
     let requests: Vec<BoardRequest> = names.iter().map(|name| round_trip(&format!("request_{name}"))).collect();
-    assert_eq!(requests[names.len() - 3], BoardRequest::SetImageGroup(only(group())));
-    assert_eq!(requests[names.len() - 2], BoardRequest::SetImageGroup(only(ImageGroup { id: id(7), ..ImageGroup::new(Direction::Horizontal, "blue", vec![id(6)]) })));
+    assert_eq!(requests[names.len() - 2], BoardRequest::SetSketch(only(sketch())));
+    assert_eq!(requests[names.len() - 1], BoardRequest::RemoveSketches(only(vec![id(7), id(6)])));
+    assert_eq!(requests[names.len() - 5], BoardRequest::SetImageGroup(only(group())));
+    assert_eq!(requests[names.len() - 4], BoardRequest::SetImageGroup(only(ImageGroup { id: id(7), ..ImageGroup::new(Direction::Horizontal, "blue", vec![id(6)]) })));
     let created = names.iter().position(|name| *name == "createProject").unwrap();
     assert_eq!(requests[created], BoardRequest::CreateProject { request: id(8), name: Some("shop".into()), clone: None });
     assert_eq!(requests[created + 1], BoardRequest::CreateProject { request: id(8), name: None, clone: Some("git@github.com:owner/shop.git".into()) });
@@ -159,6 +204,7 @@ fn events_encode_as_swift_does() {
     let names = [
         "cardAdded", "cardUpdated", "cardRemoved", "connections", "message", "runners", "runners_none", "toolCall", "postItAdded", "postItUpdated", "postItRemoved", "imageAdded", "imageUpdated",
         "imageRemoved", "attention", "held", "promptReturned", "elements", "decisions", "created", "created_refused", "fileTreeAdded", "fileTreeUpdated", "fileTreeRemoved", "imageGroups",
+        "sketch", "sketchesRemoved",
     ];
     let events: Vec<BoardEvent> = names.iter().map(|name| round_trip(&format!("event_{name}"))).collect();
     assert_eq!(events[0], BoardEvent::CardAdded(only(runner())));
@@ -193,6 +239,8 @@ fn events_encode_as_swift_does() {
     assert_eq!(events[21], BoardEvent::FileTreeAdded(only(file_tree())));
     assert_eq!(events[22], BoardEvent::FileTreeUpdated(only(bare_file_tree())));
     assert_eq!(events[23], BoardEvent::FileTreeRemoved(only(id(9))));
+    assert_eq!(events[25], BoardEvent::Sketch(only(stroke())));
+    assert_eq!(events[26], BoardEvent::SketchesRemoved(only(vec![id(7)])));
 }
 
 #[test]
@@ -207,12 +255,14 @@ fn the_state_encodes_as_swift_does() {
     assert_eq!(state.elements.map(|list| list.iter().map(|info| info.id).collect::<Vec<_>>()), Some(vec![id(5)]));
     assert_eq!(state.decisions.map(|list| list.len()), Some(3));
     assert_eq!(state.image_groups, Some(vec![group()]));
+    assert_eq!(state.sketches, Some(vec![stroke(), sketch()]));
     let old: BoardState = round_trip("state_of_an_older_core");
     assert_eq!((old.post_its, old.attention, old.images, old.elements), (None, None, None, None));
     assert_eq!(old.decisions, None);
     assert_eq!(old.file_trees, None);
     assert_eq!(old.event_sources, None);
     assert_eq!(old.image_groups, None);
+    assert_eq!(old.sketches, None);
 }
 
 /// A data folder the Swift core used serves this one.
@@ -225,6 +275,7 @@ fn a_database_written_by_swift_reads() {
     assert_eq!(database.post_its().unwrap(), [post_it(), empty_post_it()]);
     assert_eq!(database.images().unwrap(), [image(), video()]);
     assert_eq!(database.file_trees().unwrap(), [file_tree(), bare_file_tree()]);
+    assert_eq!(database.sketches().unwrap(), [stroke(), sketch()]);
     assert_eq!(database.connections().unwrap(), lines());
     assert!(database.browser_ids().unwrap().is_empty());
 }
@@ -241,6 +292,7 @@ fn a_database_round_trips() {
         [post_it(), empty_post_it()].iter().for_each(|note| database.save_post_it(note).unwrap());
         [image(), video()].iter().for_each(|image| database.save_image(image).unwrap());
         [file_tree(), bare_file_tree()].iter().for_each(|tree| database.save_file_tree(tree).unwrap());
+        [stroke(), sketch()].iter().for_each(|item| database.save_sketch(item).unwrap());
         database.save_connections(&lines()).unwrap();
     }
     let mut database = CardDatabase::open(&path).unwrap();
@@ -248,6 +300,7 @@ fn a_database_round_trips() {
     assert_eq!(database.post_its().unwrap(), [post_it(), empty_post_it()]);
     assert_eq!(database.images().unwrap(), [image(), video()]);
     assert_eq!(database.file_trees().unwrap(), [file_tree(), bare_file_tree()]);
+    assert_eq!(database.sketches().unwrap(), [stroke(), sketch()]);
     assert_eq!(database.connections().unwrap(), lines());
 
     let scratch = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("scratch.sqlite");
@@ -257,6 +310,8 @@ fn a_database_round_trips() {
     database_copy.delete_post_it(id(5)).unwrap();
     database_copy.delete_image(id(6)).unwrap();
     database_copy.delete_file_tree(id(7)).unwrap();
+    database_copy.delete_sketch(id(7)).unwrap();
+    assert_eq!(database_copy.sketches().unwrap(), [stroke()]);
     assert_eq!(database_copy.file_trees().unwrap(), [file_tree()]);
     database_copy.save_connections(&lines()[1..]).unwrap();
     assert_eq!(database_copy.agents().unwrap(), [agent(), runner()]);

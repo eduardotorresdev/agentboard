@@ -21,6 +21,7 @@ use crate::image_card::ImageRecord;
 use crate::image_group::ImageGroup;
 use crate::post_it::PostItRecord;
 use crate::process_inspector::RunnerStats;
+use crate::sketch::SketchItem;
 
 /// Board → core.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -65,6 +66,9 @@ pub enum BoardRequest {
     /// Makes or changes an organizational group of images (see image_group.rs).
     SetImageGroup(Unlabelled<ImageGroup>),
     RemoveImageGroup(Unlabelled<Uuid>),
+    /// Adds a sketch item or replaces the one with its id.
+    SetSketch(Unlabelled<SketchItem>),
+    RemoveSketches(Unlabelled<Vec<Uuid>>),
     AddFileTree(Unlabelled<FileTreeRecord>),
     /// Its name or frame changed.
     UpdateFileTree(Unlabelled<FileTreeRecord>),
@@ -135,6 +139,9 @@ pub enum BoardEvent {
     ImageRemoved(Unlabelled<Uuid>),
     /// Every organizational group, after any of them changed.
     ImageGroups(Unlabelled<Vec<ImageGroup>>),
+    /// A sketch item was added or changed.
+    Sketch(Unlabelled<SketchItem>),
+    SketchesRemoved(Unlabelled<Vec<Uuid>>),
     FileTreeAdded(Unlabelled<FileTreeRecord>),
     FileTreeUpdated(Unlabelled<FileTreeRecord>),
     FileTreeRemoved(Unlabelled<Uuid>),
@@ -215,6 +222,9 @@ pub struct BoardState {
     /// The organizational groups of images; none when there are none or from a core that predates them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_groups: Option<Vec<ImageGroup>>,
+    /// The sketch items; none when there are none or from a core that predates them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sketches: Option<Vec<SketchItem>>,
 }
 
 /// What the running runners serve and cost, and when each started.
