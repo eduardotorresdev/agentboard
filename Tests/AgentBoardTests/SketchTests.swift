@@ -4,7 +4,7 @@ import Testing
 @testable import AgentBoard
 
 /// A filled box, hit inside and turned, and an arrow attached to it that stops at its edge.
-@Test func sketchRendererHitsAttachesAndDrawsOffscreen() {
+@MainActor @Test func sketchRendererHitsAttachesAndDrawsOffscreen() {
     let box = SketchItem(worktree: "/w", kind: .rect, points: [CGPoint(x: 0, y: 0), CGPoint(x: 100, y: 50)], fill: "solid")
     let arrow = SketchItem(worktree: "/w", kind: .arrow, points: [CGPoint(x: 300, y: 25), CGPoint(x: 200, y: 25)], end: box.id)
     let frames: SketchRenderer.Frames = { $0 == box.id ? box.bounds : nil }

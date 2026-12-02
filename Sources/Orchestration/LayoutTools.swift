@@ -147,7 +147,7 @@ final class LayoutTools: ToolProvider {
     }
 
     /// One sketch item as `element_layout` lists it; the Rust core's `sketch_line` writes the same.
-    static func sketchLine(_ item: SketchItem) -> String {
+    nonisolated static func sketchLine(_ item: SketchItem) -> String {
         func point(_ point: CGPoint) -> String { "(\(Int(point.x)), \(Int(point.y)))" }
         let box = item.bounds
         func attached(_ id: UUID?) -> String { id.map { " (attached to id \($0.uuidString))" } ?? "" }

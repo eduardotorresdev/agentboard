@@ -265,6 +265,13 @@ fn the_state_encodes_as_swift_does() {
     assert_eq!(old.sketches, None);
 }
 
+/// `element_layout` lists sketch items word for word as Swift's core does.
+#[test]
+fn sketches_list_as_swift_does() {
+    let lines: Vec<String> = round_trip("layout_sketches");
+    assert_eq!(lines, [stroke().layout_line(), sketch().layout_line()]);
+}
+
 /// A data folder the Swift core used serves this one.
 #[test]
 fn a_database_written_by_swift_reads() {

@@ -1,0 +1,4 @@
+[
+  "- pen (id: 00000006-ABCD-4EF0-8A1B-000000000006, ink): x 0, y 0, width 9, height 7",
+  "- arrow (id: 00000007-ABCD-4EF0-8A1B-000000000007, accent, group 00000009-ABCD-4EF0-8A1B-000000000009): from (10, -4) (attached to id 00000001-ABCD-4EF0-8A1B-000000000001) to (300, 120) (attached to id 00000004-ABCD-4EF0-8A1B-000000000004), rotated 29°, text “next “step””"
+]

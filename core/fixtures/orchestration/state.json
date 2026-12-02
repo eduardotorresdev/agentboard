@@ -460,5 +460,57 @@
         "processes" : 3
       }
     ]
-  }
+  },
+  "sketches" : [
+    {
+      "color" : "ink",
+      "id" : "00000006-ABCD-4EF0-8A1B-000000000006",
+      "kind" : "pen",
+      "points" : [
+        [
+          0,
+          0
+        ],
+        [
+          4.25,
+          2
+        ],
+        [
+          9,
+          7
+        ]
+      ],
+      "text" : "",
+      "width" : 3,
+      "worktree" : "\/work\/tree",
+      "z" : 0
+    },
+    {
+      "color" : "accent",
+      "dash" : "dashed",
+      "end" : "00000004-ABCD-4EF0-8A1B-000000000004",
+      "fill" : "semi",
+      "group" : "00000009-ABCD-4EF0-8A1B-000000000009",
+      "id" : "00000007-ABCD-4EF0-8A1B-000000000007",
+      "kind" : "arrow",
+      "locked" : true,
+      "organization" : "00000008-ABCD-4EF0-8A1B-000000000008",
+      "points" : [
+        [
+          10.5,
+          -4
+        ],
+        [
+          300,
+          120
+        ]
+      ],
+      "rotation" : 0.5,
+      "start" : "00000001-ABCD-4EF0-8A1B-000000000001",
+      "text" : "next “step”",
+      "width" : 3,
+      "worktree" : "\/work\/tree",
+      "z" : 2
+    }
+  ]
 }
