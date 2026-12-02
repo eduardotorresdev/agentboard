@@ -30,8 +30,11 @@ public final class MessagingTools: ToolProvider {
                 name: "list_peers",
                 description: "Lists every element on your board (agents, runners, post-its, images, browsers, file trees…) with its type, id, who made it and whether it is connected to you. Only connected agents can receive your messages, and the element tools only reach connected elements."),
             ToolDefinition(
+                name: "list_foreign_agents",
+                description: "Lists the agents in other projects and worktrees, with their id and worktree. Use it only when asked to reach an agent outside your board; send_message reaches them by that id, without a line."),
+            ToolDefinition(
                 name: "send_message",
-                description: "Sends a message to a connected agent. It arrives in their terminal as a prompt from you; their reply, if any, arrives in yours the same way.",
+                description: "Sends a message to a connected agent, or by id to an agent from list_foreign_agents. It arrives in their terminal as a prompt from you; their reply, if any, arrives in yours the same way.",
                 inputSchema: [
                     "type": "object",
                     "properties": [
@@ -47,6 +50,13 @@ public final class MessagingTools: ToolProvider {
         switch name {
         case "list_peers":
             return .text(peerList(for: caller))
+        case "list_foreign_agents":
+            let lines = bus.foreignAgents(of: caller).map { agent in
+                // The board is the worktree path, optionally followed by NUL and its organization.
+                let worktree = agent.board.map { String($0.split(separator: "\u{0}", omittingEmptySubsequences: false)[0]) } ?? "unknown"
+                return "- \(BoardName.quoted(agent.name)) (id: \(agent.id.uuidString), worktree: \(worktree))"
+            }
+            return .text(lines.isEmpty ? "No agents outside your board." : lines.joined(separator: "\n"))
         case "send_message":
             do {
                 let message = try bus.send(arguments["message"] as? String ?? "", from: caller, to: arguments["to"] as? String ?? "")

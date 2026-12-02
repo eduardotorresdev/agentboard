@@ -90,6 +90,24 @@ fn messages_travel_only_along_lines() {
     assert!(board.received(tester).is_empty());
 }
 
+/// Agents on other boards are listed apart and reached by id only, with no line.
+#[test]
+fn foreign_agents_are_reached_by_id() {
+    let mut board = TestBoard::default();
+    let on = |path: &str, name: &str, board: &mut TestBoard| {
+        board.add(Element { endpoint: Some(Endpoint::default()), board: Some(path.into()), ..Element::new(Uuid::new(), name, ElementKind::agent()) })
+    };
+    let (dev, neighbour, po) = (on("/app", "Dev", &mut board), on("/app", "Neighbour", &mut board), on("/product", "PO", &mut board));
+
+    assert_eq!(board.bus.foreign_agents(dev, &board.inboxes).iter().map(|agent| agent.id).collect::<Vec<_>>(), [po]);
+    assert!(matches!(board.send("Spec this", dev, "PO"), Err(MessageError::NotConnected { .. })));
+    assert!(matches!(board.send("Hi", dev, &neighbour.to_string()), Err(MessageError::NotConnected { .. })));
+    board.send("Spec this", dev, &po.to_string()).unwrap();
+    board.send("Done", po, &dev.to_string()).unwrap();
+    assert_eq!(board.received(po), [("Spec this", "Dev")]);
+    assert_eq!(board.received(dev), [("Done", "PO")]);
+}
+
 /// An element that takes no messages itself (a browser) can still send along its lines.
 #[test]
 fn any_connected_element_can_deliver() {
@@ -190,7 +208,7 @@ fn sends_through_the_bus() {
 
     let list = call(&mut tools, &mut board, "tools/list", json!({}), a);
     let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["list_peers", "send_message"]);
+    assert_eq!(names, ["list_peers", "list_foreign_agents", "send_message"]);
 
     assert!(text(&call(&mut tools, &mut board, "tools/call", json!({"name": "list_peers"}), a)).contains("- “Claude 2”"));
     // As the listing quotes it: the quotes aren't part of the name.
@@ -354,7 +372,7 @@ fn serves_tools_to_token_holders() {
 
     let (status, list) = post(port, token, json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
     assert_eq!(status, 200);
-    assert_eq!(list["result"]["tools"][1]["inputSchema"]["required"], json!(["to", "message"]));
+    assert_eq!(list["result"]["tools"][2]["inputSchema"]["required"], json!(["to", "message"]));
 
     let (_, peers) = post(port, token, json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_peers"}}));
     assert_eq!(text(&peers), format!("You are “A”. On the board:\n- “B” (agent, id: {b}, made by: the user, connected: true)"));

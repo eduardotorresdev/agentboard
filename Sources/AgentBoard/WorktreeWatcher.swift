@@ -3,10 +3,11 @@ import Foundation
 
 /// Tells when a worktree is added to or removed from one of the repositories, by watching their
 /// `.git/worktrees` folders: git run from a terminal inside the board leaves the app active, so
-/// it never relists on its own. Lives as long as the app's project store, so it never stops for good.
+/// it never relists on its own. Stops when it goes, so no callback reaches a freed watcher.
 @MainActor
 final class WorktreeWatcher {
-    private var stream: FSEventStreamRef?
+    // nonisolated(unsafe): only touched on the main actor, and by deinit once nothing else holds it.
+    private nonisolated(unsafe) var stream: FSEventStreamRef?
     private var watched: [String] = []
     private let changed: @MainActor () -> Void
 
@@ -40,11 +41,17 @@ final class WorktreeWatcher {
         self.stream = stream
     }
 
+    deinit { Self.end(stream) }
+
     private func stop() {
+        Self.end(stream)
+        stream = nil
+    }
+
+    private nonisolated static func end(_ stream: FSEventStreamRef?) {
         guard let stream else { return }
         FSEventStreamStop(stream)
         FSEventStreamInvalidate(stream)
         FSEventStreamRelease(stream)
-        self.stream = nil
     }
 }

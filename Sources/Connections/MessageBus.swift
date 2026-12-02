@@ -164,6 +164,14 @@ public final class MessageBus {
         return (x.count == 1 || y.count == 1) && x[0] == y[0]
     }
 
+    /// Agents on other boards (other projects or worktrees) that take messages, by board then name.
+    public func foreignAgents(of id: UUID) -> [any BoardElement] {
+        let board = elements[id]?.board
+        return elements.values
+            .filter { $0 is any MessageEndpoint && !Self.sameBoard(board, $0.board) }
+            .sorted { ($0.board ?? "", $0.name.lowercased()) < ($1.board ?? "", $1.name.lowercased()) }
+    }
+
     /// The connected elements of `kind`, e.g. the browsers a caller may drive.
     public func peers(of id: UUID, kind: ElementKind) -> [any BoardElement] {
         peers(of: id).filter { $0.kind == kind }
@@ -177,6 +185,11 @@ public final class MessageBus {
         let peers = peers(of: sender)
         let wanted = address.trimmingCharacters(in: .whitespaces)
         guard let target = findElement(wanted, among: peers) else {
+            // An agent on another board is reached by id only: names repeat across boards.
+            let id = UUID(uuidString: wanted.trimmingCharacters(in: CharacterSet(charactersIn: "“”\"")))
+            if let foreign = foreignAgents(of: sender).first(where: { $0.id == id }) {
+                return try post(text, from: sender, to: foreign.id)
+            }
             throw MessageError.notConnected(to: wanted, peers: peers.map(\.name))
         }
         return try deliver(text, from: sender, to: target.id)
@@ -186,12 +199,20 @@ public final class MessageBus {
     /// connected element `recipient`, which must take messages.
     @discardableResult
     public func deliver(_ text: String, from sender: UUID, to recipient: UUID) throws -> Message {
+        guard elements[sender] != nil else { throw MessageError.unknownSender }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw MessageError.emptyMessage }
+        guard graph.connection(between: sender, recipient) != nil, elements[recipient] != nil else {
+            throw MessageError.notConnected(to: elements[recipient]?.name ?? recipient.uuidString, peers: peers(of: sender).map(\.name))
+        }
+        return try post(text, from: sender, to: recipient)
+    }
+
+    /// Delivers to `recipient` without checking for a line between them.
+    private func post(_ text: String, from sender: UUID, to recipient: UUID) throws -> Message {
         guard let source = elements[sender] else { throw MessageError.unknownSender }
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw MessageError.emptyMessage }
-        guard graph.connection(between: sender, recipient) != nil, let target = elements[recipient] else {
-            throw MessageError.notConnected(to: elements[recipient]?.name ?? recipient.uuidString, peers: peers(of: sender).map(\.name))
-        }
+        guard let target = elements[recipient] else { throw MessageError.notConnected(to: recipient.uuidString, peers: []) }
         guard let target = target as? any MessageEndpoint else { throw MessageError.notAnEndpoint(name: target.name) }
         if let reason = target.unavailableReason { throw MessageError.unavailable(name: target.name, reason: reason) }
         let message = Message(from: sender, to: target.id, text: text)

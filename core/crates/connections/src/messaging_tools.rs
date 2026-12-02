@@ -36,9 +36,13 @@ impl<S: Board> ToolProvider<S> for MessagingTools {
                 "list_peers",
                 "Lists every element on your board (agents, runners, post-its, images, browsers, file trees…) with its type, id, who made it and whether it is connected to you. Only connected agents can receive your messages, and the element tools only reach connected elements.",
             ),
+            ToolDefinition::new(
+                "list_foreign_agents",
+                "Lists the agents in other projects and worktrees, with their id and worktree. Use it only when asked to reach an agent outside your board; send_message reaches them by that id, without a line.",
+            ),
             ToolDefinition::with_schema(
                 "send_message",
-                "Sends a message to a connected agent. It arrives in their terminal as a prompt from you; their reply, if any, arrives in yours the same way.",
+                "Sends a message to a connected agent, or by id to an agent from list_foreign_agents. It arrives in their terminal as a prompt from you; their reply, if any, arrives in yours the same way.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -58,6 +62,18 @@ impl<S: Board> ToolProvider<S> for MessagingTools {
             "list_peers" => {
                 let connected = bus.peers(caller, elements).into_iter().map(|peer| peer.id).collect();
                 ToolResult::text(listing(&bus.elements_on_board_of(caller, elements), &connected, caller, &bus.makers))
+            }
+            "list_foreign_agents" => {
+                let lines: Vec<String> = bus
+                    .foreign_agents(caller, elements)
+                    .iter()
+                    .map(|agent| {
+                        // The board is the worktree path, optionally followed by NUL and its organization.
+                        let worktree = agent.board.as_deref().and_then(|board| board.split('\0').next()).unwrap_or("unknown");
+                        format!("- {} (id: {}, worktree: {worktree})", BoardName::quoted(&agent.name), agent.id)
+                    })
+                    .collect();
+                ToolResult::text(if lines.is_empty() { "No agents outside your board.".to_string() } else { lines.join("\n") })
             }
             "send_message" => match bus.send(text("message"), caller, text("to"), elements) {
                 Ok(message) => {

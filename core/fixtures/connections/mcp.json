@@ -158,7 +158,17 @@
               "name" : "list_peers"
             },
             {
-              "description" : "Sends a message to a connected agent. It arrives in their terminal as a prompt from you; their reply, if any, arrives in yours the same way.",
+              "description" : "Lists the agents in other projects and worktrees, with their id and worktree. Use it only when asked to reach an agent outside your board; send_message reaches them by that id, without a line.",
+              "inputSchema" : {
+                "properties" : {
+
+                },
+                "type" : "object"
+              },
+              "name" : "list_foreign_agents"
+            },
+            {
+              "description" : "Sends a message to a connected agent, or by id to an agent from list_foreign_agents. It arrives in their terminal as a prompt from you; their reply, if any, arrives in yours the same way.",
               "inputSchema" : {
                 "properties" : {
                   "message" : {

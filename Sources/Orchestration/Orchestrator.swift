@@ -864,7 +864,10 @@ final class AgentEndpoint: MessageEndpoint {
     }
 
     func receive(_ message: Message, from sender: any BoardElement) {
-        let name = BoardName.quoted(sender.name)
+        // From another board, only its id reaches it back (names repeat across boards).
+        let name = MessageBus.sameBoard(board, sender.board)
+            ? BoardName.quoted(sender.name)
+            : "\(BoardName.quoted(sender.name)) (id \(sender.id.uuidString))"
         outbox.append(Queued(text: message.text, fromUser: false, sender: sender.id, from: name))
         // Agents answering at once (a broadcast's replies) reach it as one prompt, not a row of them.
         if !gathering {

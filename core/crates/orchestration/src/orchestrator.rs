@@ -573,8 +573,14 @@ impl Elements for BoardView<'_> {
     }
 
     fn receive(&mut self, message: &Message, sender: &Element) {
-        let name = BoardName::quoted(&sender.name);
         let id = message.to;
+        let receiver_board = self.element(id).and_then(|element| element.board);
+        // From another board, only its id reaches it back (names repeat across boards).
+        let name = if MessageBus::same_board(receiver_board.as_deref(), sender.board.as_deref()) {
+            BoardName::quoted(&sender.name)
+        } else {
+            format!("{} (id {})", BoardName::quoted(&sender.name), sender.id)
+        };
         let Some(endpoint) = self.store.agent_endpoints.get_mut(&id) else { return };
         endpoint.outbox.push_back(Queued { text: message.text.clone(), from_user: false, sender: Some(sender.id), from: Some(name), decision: None });
         // Agents answering at once (a broadcast's replies) reach it as one prompt, not a row of them.

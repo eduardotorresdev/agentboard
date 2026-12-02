@@ -113,7 +113,7 @@ struct MessagingToolsTests {
         #expect(b.received.isEmpty)
 
         let names = (try await call(tools, "tools/list", caller: a.id)["result"] as? [String: Any])?["tools"] as? [[String: Any]]
-        #expect(names?.compactMap { $0["name"] as? String } == ["list_peers", "send_message"])
+        #expect(names?.compactMap { $0["name"] as? String } == ["list_peers", "list_foreign_agents", "send_message"])
 
         #expect(text(try await call(tools, "tools/call", ["name": "list_peers"], caller: a.id))?.contains("- “Claude 2”") == true)
         // As the listing quotes it: the quotes aren't part of the name.

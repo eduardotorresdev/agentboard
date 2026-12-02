@@ -206,6 +206,18 @@ impl MessageBus {
         (x.len() == 1 || y.len() == 1) && x[0] == y[0]
     }
 
+    /// Agents on other boards (other projects or worktrees) that take messages, by board then name.
+    pub fn foreign_agents(&self, id: Uuid, elements: &dyn Elements) -> Vec<Element> {
+        let board = elements.element(id).and_then(|element| element.board);
+        let mut all: Vec<Element> = elements
+            .elements()
+            .into_iter()
+            .filter(|element| element.endpoint.is_some() && !Self::same_board(board.as_deref(), element.board.as_deref()))
+            .collect();
+        all.sort_by_cached_key(|element| (element.board.clone(), element.name.to_lowercase()));
+        all
+    }
+
     /// The connected elements of `kind`, e.g. the browsers a caller may drive.
     pub fn peers_of_kind(&self, id: Uuid, kind: &ElementKind, elements: &dyn Elements) -> Vec<Element> {
         self.peers(id, elements).into_iter().filter(|element| &element.kind == kind).collect()
@@ -220,6 +232,11 @@ impl MessageBus {
         let peers = self.peers(sender, elements);
         let wanted = address.trim_matches(is_inline_space);
         let Some(target) = find_element(wanted, &peers) else {
+            // An agent on another board is reached by id only: names repeat across boards.
+            let id = Uuid::parse(wanted.trim_matches(['“', '”', '"']));
+            if let Some(foreign) = self.foreign_agents(sender, elements).into_iter().find(|element| Some(element.id) == id) {
+                return self.post(text, sender, foreign.id, elements);
+            }
             return Err(MessageError::NotConnected { to: wanted.to_string(), peers: peers.into_iter().map(|peer| peer.name).collect() });
         };
         self.deliver(text, sender, target.id, elements)
@@ -228,17 +245,28 @@ impl MessageBus {
     /// Sends `text` from any element (a browser relaying a page's call, …) to the connected
     /// element `recipient`, which must take messages.
     pub fn deliver(&mut self, text: &str, sender: Uuid, recipient: Uuid, elements: &mut dyn Elements) -> Result<Message, MessageError> {
+        elements.element(sender).ok_or(MessageError::UnknownSender)?;
+        if text.trim().is_empty() {
+            return Err(MessageError::EmptyMessage);
+        }
+        if self.graph.connection_between(sender, recipient).is_none() {
+            return Err(MessageError::NotConnected {
+                to: elements.element(recipient).map_or_else(|| recipient.to_string(), |element| element.name),
+                peers: self.peers(sender, elements).into_iter().map(|peer| peer.name).collect(),
+            });
+        }
+        self.post(text, sender, recipient, elements)
+    }
+
+    /// Delivers to `recipient` without checking for a line between them.
+    fn post(&mut self, text: &str, sender: Uuid, recipient: Uuid, elements: &mut dyn Elements) -> Result<Message, MessageError> {
         let source = elements.element(sender).ok_or(MessageError::UnknownSender)?;
         let text = text.trim();
         if text.is_empty() {
             return Err(MessageError::EmptyMessage);
         }
-        let target = elements.element(recipient);
-        let Some(target) = target.filter(|_| self.graph.connection_between(sender, recipient).is_some()) else {
-            return Err(MessageError::NotConnected {
-                to: elements.element(recipient).map_or_else(|| recipient.to_string(), |element| element.name),
-                peers: self.peers(sender, elements).into_iter().map(|peer| peer.name).collect(),
-            });
+        let Some(target) = elements.element(recipient) else {
+            return Err(MessageError::NotConnected { to: recipient.to_string(), peers: Vec::new() });
         };
         let Some(endpoint) = target.endpoint else { return Err(MessageError::NotAnEndpoint { name: target.name }) };
         if let Some(reason) = endpoint.unavailable_reason {

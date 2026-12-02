@@ -1002,7 +1002,7 @@ fn the_tools_are_listed_with_their_instructions() {
     assert!(parts[6].contains("an iOS Simulator (on this Mac) or an Android emulator") && parts[6].contains("adb -s"), "{}", parts[6]);
     let tools = rpc("tools/list")["tools"].clone();
     let names: Vec<&str> = tools.as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
-    let expected = "list_peers send_message runner_start runner_list runner_logs runner_stop runner_restart runner_input runner_close postit_create postit_read postit_write postit_edit \
+    let expected = "list_peers list_foreign_agents send_message runner_start runner_list runner_logs runner_stop runner_restart runner_input runner_close postit_create postit_read postit_write postit_edit \
                     image_create image_read image_replace image_resize image_remove video_create video_read video_replace video_resize video_remove browser_open browser_list browser_navigate browser_snapshot \
                     browser_screenshot browser_click browser_type browser_press browser_scroll browser_evaluate browser_console browser_wait simulator_open simulator_list \
                     simulator_snapshot simulator_screenshot simulator_tap simulator_swipe simulator_type simulator_press simulator_wait simulator_close project_list project_create chat_send \
@@ -1012,11 +1012,11 @@ fn the_tools_are_listed_with_their_instructions() {
     assert_eq!(names, expected.split_whitespace().collect::<Vec<_>>());
     let open = tools.as_array().unwrap().iter().find(|tool| tool["name"] == "simulator_open").unwrap();
     assert_eq!(open["inputSchema"]["properties"]["platform"]["enum"], json!(["ios", "android"]));
-    let start = &tools[2]["inputSchema"];
+    let start = &tools[3]["inputSchema"];
     assert_eq!(start["required"], json!(["command"]));
     assert_eq!(start["properties"].as_object().unwrap().keys().collect::<Vec<_>>(), ["command", "directory", "name", "timeout", "wait"]);
-    assert_eq!(tools[4]["inputSchema"]["properties"]["runner"]["description"], "Which connected runner, by name or id (as list_peers shows it). Needed only when several are connected.");
-    assert_eq!(tools[18]["inputSchema"]["properties"]["path"]["description"], "The video file: absolute, with `~`, or relative to your worktree. MP4, MOV or M4V, up to 200 MB.");
+    assert_eq!(tools[5]["inputSchema"]["properties"]["runner"]["description"], "Which connected runner, by name or id (as list_peers shows it). Needed only when several are connected.");
+    assert_eq!(tools[19]["inputSchema"]["properties"]["path"]["description"], "The video file: absolute, with `~`, or relative to your worktree. MP4, MOV or M4V, up to 200 MB.");
 }
 
 /// Cards and lines are kept on disk by the core, and a new core loads them; its agents keep
