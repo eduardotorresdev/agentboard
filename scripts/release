@@ -23,7 +23,11 @@ PUBLISH=true; [ "${2:-}" = "--no-publish" ] && PUBLISH=false
 IDENTITY=$(security find-identity -v -p codesigning | grep '"Developer ID Application: ' | head -1 | awk '{print $2}')
 [ -n "$IDENTITY" ] || { echo "release: no Developer ID Application certificate in the keychain (see the top of this script)." >&2; exit 1; }
 xcrun notarytool history --keychain-profile "$PROFILE" >/dev/null 2>&1 || { echo "release: no notarytool profile \"$PROFILE\" (see the top of this script)." >&2; exit 1; }
-if $PUBLISH && ! git diff --quiet HEAD; then echo "release: commit your changes first; the release is tagged on HEAD." >&2; exit 1; fi
+if $PUBLISH; then
+    git diff --quiet HEAD || { echo "release: commit your changes first; the release is tagged on HEAD." >&2; exit 1; }
+    git fetch -q origin
+    [ -n "$(git branch -r --contains HEAD)" ] || { echo "release: push HEAD first (e.g. to main); the release is tagged on it." >&2; exit 1; }
+fi
 
 STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT
@@ -49,6 +53,5 @@ xcrun stapler staple "$DMG"
 spctl --assess --type open --context context:primary-signature -v "$DMG"
 
 $PUBLISH || { echo "release: $DMG is ready (not published)."; exit 0; }
-git push origin HEAD
 gh release create "v$VERSION" "$DMG" --target "$(git rev-parse HEAD)" --title "AgentBoard $VERSION" --generate-notes
 echo "release: https://github.com/eduardotorresdev/agentboard/releases/latest/download/AgentBoard.dmg"
