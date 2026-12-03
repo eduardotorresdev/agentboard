@@ -74,8 +74,23 @@ final class ChatStore {
         return nil
     }
 
-    /// `chat_send`: the caller's answer, in the chat card connected to it.
+    /// Removes the messages with `agent` from `chat`.
+    func clear(_ chat: UUID, with agent: UUID) {
+        withAnimation(.smooth) { messages[chat]?.removeAll { $0.agent == agent } }
+        waiting.remove([chat, agent])
+        save(chat)
+    }
+
+    /// `chat_send`: the caller's answer, in the chat card connected to it. `chat_clear`, sent by the
+    /// core when `agent_clear` wipes an agent: every card of this board forgets its messages with it.
     private func call(_ name: String, _ arguments: [String: Any], caller: UUID, host: UUID?) -> ToolResult {
+        if name == "chat_clear" {
+            guard let agent = (arguments["agent"] as? String).flatMap(UUID.init(uuidString:)) else { return .error("`agent` is missing.") }
+            for chat in stored where chat.host == host && messages[chat.record.id]?.contains(where: { $0.agent == agent }) == true {
+                clear(chat.record.id, with: agent)
+            }
+            return .text("Cleared.")
+        }
         guard name == "chat_send" else { return .error("Unknown tool \(name).") }
         let text = (arguments["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return .error("`text` is empty.") }

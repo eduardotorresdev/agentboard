@@ -128,6 +128,12 @@ fn answer(turn: &mut Turn, name: &str, arguments: &Map<String, Value>, caller: U
             let clear = name == "agent_clear";
             let command = context_command(&provider, clear);
             turn.board.prompt(id, command);
+            if clear {
+                // The chat cards' tabs with this agent start over with it; with no board open they keep their messages.
+                let mut arguments = Map::new();
+                arguments.insert("agent".to_string(), Value::String(id.to_string()));
+                turn.relay("chat_clear", &arguments, caller, Reply::new(|_| {}));
+            }
             let whom = if id == caller { "your".to_string() } else { format!("{}'s", BoardName::quoted(&card_name)) };
             Ok(format!("Sent {command}: {whom} conversation will be {} once it can take input.", if clear { "cleared" } else { "compacted" }))
         }

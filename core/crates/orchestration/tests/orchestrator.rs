@@ -1298,6 +1298,9 @@ fn agents_add_and_close_cards() {
     assert!(!failed && compacted.starts_with("Sent /compact"), "{compacted}");
     core.shows(helper.id, "/compact");
     assert!(core.call("agent_clear", json!({"agent": "nobody"}), a.id).1);
+    // With no board open the chats can't be told, and the clear still goes through.
+    let (cleared, failed) = core.call("agent_clear", json!({"agent": "Helper"}), a.id);
+    assert!(!failed && cleared.starts_with("Sent /clear"), "{cleared}");
 
     let (several, failed) = core.call("agent_close", json!({}), a.id);
     assert!(failed && several.contains("Bob") && several.contains("Helper"), "{several}");

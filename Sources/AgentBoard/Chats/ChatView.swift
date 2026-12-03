@@ -11,6 +11,8 @@ struct ChatView: View {
     @State private var selected: UUID?
     @State private var draft = ""
     @State private var notice: String?
+    /// The agent whose conversation the user asked to clear, while the confirmation is open.
+    @State private var clearing: AgentRecord?
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -42,9 +44,24 @@ struct ChatView: View {
             }
             Spacer(minLength: 8)
             if agents.count > 1 { tabs(agents, current: current.id) }
+            Button { clearing = current } label: {
+                Image(systemName: "trash").font(Theme.Font.label).foregroundStyle(Theme.ink)
+                    .frame(width: 26, height: 26)
+                    .background(Theme.surface, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled((chats.messages[id] ?? []).allSatisfy { $0.agent != current.id })
+            .help(L("Clears this conversation from the card. The agent keeps its own."))
+            .accessibilityLabel(L("Clear conversation"))
         }
         .padding(.horizontal, 12).frame(height: 46)
         .background(Theme.surfaceDeep)
+        .alert(L("Clear this conversation?"), isPresented: Binding(get: { clearing != nil }, set: { if !$0 { clearing = nil } }), presenting: clearing) { agent in
+            Button(L("Clear"), role: .destructive) { chats.clear(id, with: agent.id) }
+            Button(L("Cancel"), role: .cancel) {}
+        } message: { agent in
+            Text(L("The messages with \(agent.name) leave this card. This can't be undone."))
+        }
     }
 
     private func tabs(_ agents: [AgentRecord], current: UUID) -> some View {

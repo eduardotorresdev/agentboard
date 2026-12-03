@@ -49,6 +49,7 @@ struct SketchStylePanel: View {
     var body: some View {
         let style = board.sketchStyle
         VStack(spacing: 2) {
+            grid {
             ForEach(SketchItem.colors, id: \.self) { name in
                 Button { board.setSketchStyle { $0.color = name } } label: {
                     Circle().fill(Theme.color(SketchRenderer.hex(name))).frame(width: 16, height: 16)
@@ -56,6 +57,7 @@ struct SketchStylePanel: View {
                 .buttonStyle(ToolbarButtonStyle(icon: true, active: style.color == name))
                 .accessibilityLabel(Self.colorName(name))
                 .help(Self.colorName(name))
+            }
             }
             group {
                 choice(style.fill == nil, "square", L("No fill"), L("No fill: only the outline.")) { $0.fill = nil }
@@ -90,7 +92,13 @@ struct SketchStylePanel: View {
     }
 
     private func group<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        VStack(spacing: 2) { content() }.padding(.top, 8)
+        grid(content).padding(.top, 8)
+    }
+
+    /// Two columns, so the panel fits short windows.
+    private func grid<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.fixed(36), spacing: 2), count: 2), spacing: 2) { content() }
+            .frame(width: 74)
     }
 
     private func choice(_ on: Bool, _ symbol: String, _ name: String, _ help: String, _ change: @escaping (inout SketchStyle) -> Void) -> some View {
