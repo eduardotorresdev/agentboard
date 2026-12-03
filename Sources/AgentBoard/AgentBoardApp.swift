@@ -103,6 +103,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         terminate.resume()
         terminationSource = terminate
+        _ = AppUpdate.shared
         if let path = ProcessInfo.processInfo.environment["AGENTBOARD_SCREENS"] { writeScreens(to: path) }
         if let folder = ProcessInfo.processInfo.environment["AGENTBOARD_SHOTS"] { writeShots(to: folder) }
     }

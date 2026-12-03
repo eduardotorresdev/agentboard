@@ -1,0 +1,54 @@
+#!/bin/bash
+# Builds AgentBoard.app signed with your Developer ID, notarizes it inside AgentBoard.dmg, and
+# publishes the dmg as a GitHub release. The latest one downloads from
+# https://github.com/eduardotorresdev/agentboard/releases/latest/download/AgentBoard.dmg
+#
+# Once per Mac:
+#   1. A "Developer ID Application" certificate in the keychain (Xcode > Settings > Accounts >
+#      Manage Certificates > + > Developer ID Application).
+#   2. xcrun notarytool store-credentials agentboard --apple-id <id> --team-id <team>
+#      (asks for an app-specific password from account.apple.com).
+# Usage: scripts/release <x.y.z> [--no-publish]
+# The version is the app's and the tag's (vx.y.z); the app's updater offers a higher one.
+# NOTARY_PROFILE picks another stored profile; --no-publish stops after the dmg (in dist/).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+unset AGENTBOARD_TEST AGENTBOARD_LOCAL AGENTBOARD_BENCH_DB
+PROFILE="${NOTARY_PROFILE:-agentboard}"
+export VERSION=${1:-}
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "usage: scripts/release <x.y.z> [--no-publish]" >&2; exit 1; }
+PUBLISH=true; [ "${2:-}" = "--no-publish" ] && PUBLISH=false
+
+# By hash: codesign doesn't find a name with accents (é) as find-identity prints it.
+IDENTITY=$(security find-identity -v -p codesigning | grep '"Developer ID Application: ' | head -1 | awk '{print $2}')
+[ -n "$IDENTITY" ] || { echo "release: no Developer ID Application certificate in the keychain (see the top of this script)." >&2; exit 1; }
+xcrun notarytool history --keychain-profile "$PROFILE" >/dev/null 2>&1 || { echo "release: no notarytool profile \"$PROFILE\" (see the top of this script)." >&2; exit 1; }
+if $PUBLISH && ! git diff --quiet HEAD; then echo "release: commit your changes first; the release is tagged on HEAD." >&2; exit 1; fi
+
+STAGE=$(mktemp -d)
+trap 'rm -rf "$STAGE"' EXIT
+APP="$STAGE/dmg/AgentBoard.app"
+mkdir -p "$STAGE/dmg"
+scripts/build-app "$APP"
+# Nested programs first, then the app; hardened runtime and a timestamp are what notarization asks.
+for program in "$APP"/Contents/MacOS/*; do
+    [ "$program" = "$APP/Contents/MacOS/AgentBoard" ] && continue
+    codesign --force --options runtime --timestamp --sign "$IDENTITY" "$program"
+done
+codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP"
+codesign --verify --strict --deep "$APP"
+
+ln -s /Applications "$STAGE/dmg/Applications"
+mkdir -p dist
+DMG=dist/AgentBoard.dmg
+rm -f "$DMG"
+hdiutil create -volname AgentBoard -srcfolder "$STAGE/dmg" -format UDZO "$DMG"
+codesign --sign "$IDENTITY" --timestamp "$DMG"
+xcrun notarytool submit "$DMG" --keychain-profile "$PROFILE" --wait
+xcrun stapler staple "$DMG"
+spctl --assess --type open --context context:primary-signature -v "$DMG"
+
+$PUBLISH || { echo "release: $DMG is ready (not published)."; exit 0; }
+git push origin HEAD
+gh release create "v$VERSION" "$DMG" --target "$(git rev-parse HEAD)" --title "AgentBoard $VERSION" --generate-notes
+echo "release: https://github.com/eduardotorresdev/agentboard/releases/latest/download/AgentBoard.dmg"

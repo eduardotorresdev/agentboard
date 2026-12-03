@@ -14,6 +14,7 @@ struct SidebarFooter: View {
 
     var body: some View {
         VStack(spacing: 8) {
+            UpdateButton()
             HStack(spacing: 8) {
                 CaffeinateButton()
                 ZenButton(board: board).frame(width: 86)
@@ -59,6 +60,49 @@ private struct CaffeinateButton: View {
             : L("Caffeinate: keeps the Mac and its display awake while agents work."))
         .accessibilityLabel(L("Caffeinate"))
         .accessibilityValue(isOn ? L("On") : L("Off"))
+    }
+}
+
+/// A newer release is out: one click installs it and reopens the board with the agents still
+/// running. Shows only while there is one (see AppUpdate).
+private struct UpdateButton: View {
+    private let update = AppUpdate.shared
+    @State private var isHovered = false
+
+    var body: some View {
+        let state = update.state
+        if state != .idle {
+            let failed = if case .failed = state { true } else { false }
+            Button { update.install() } label: {
+                HStack(spacing: 6) {
+                    if state == .installing {
+                        ProgressView().controlSize(.small).tint(Theme.onAccent)
+                    } else {
+                        Image(systemName: failed ? "exclamationmark.arrow.circlepath" : "arrow.down.circle.fill")
+                            .accessibilityHidden(true)
+                    }
+                    Text(state == .installing ? L("Updating…") : failed ? L("Update failed, try again") : L("Update available"))
+                        .lineLimit(1)
+                }
+                .font(Theme.Font.label)
+                .foregroundStyle(failed ? Theme.ink : Theme.onAccent)
+                .frame(maxWidth: .infinity)
+                .frame(height: 38)
+                .background(failed ? (isHovered ? Theme.surface : Theme.surfaceDeep) : Theme.accent, in: blockShape)
+                .contentShape(blockShape)
+            }
+            .buttonStyle(.plain)
+            .disabled(state == .installing)
+            .onHover { inside in withAnimation(.snappy(duration: 0.15)) { isHovered = inside } }
+            .help(Self.help(state))
+            .transition(.opacity)
+        }
+    }
+
+    private static func help(_ state: AppUpdate.State) -> String {
+        // update.sh's reasons are keys in Localizable.strings.
+        if case .failed(let reason) = state { return L(String.LocalizationValue(reason)) }
+        return L("Installs the new version and reopens; agents keep running.")
     }
 }
 

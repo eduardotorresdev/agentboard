@@ -740,6 +740,17 @@
 "Caffeinated" = "Onda do Pilão";
 "Relaxed" = "Relaxado";
 "Zen" = "Zen";
+"Updating…" = "Atualizando…";
+"Update failed, try again" = "Falhou, tentar de novo";
+"Update available" = "Atualização disponível";
+"Couldn't download the new version." = "Não foi possível baixar a nova versão.";
+"Couldn't open the downloaded version." = "Não foi possível abrir a versão baixada.";
+"The downloaded version isn't signed properly." = "A versão baixada não está assinada corretamente.";
+"The downloaded version isn't signed by the same developer." = "A versão baixada não foi assinada pelo mesmo desenvolvedor.";
+"macOS doesn't trust the downloaded version." = "O macOS não confia na versão baixada.";
+"No permission to write next to the app." = "Sem permissão para gravar na pasta do app.";
+"The new version couldn't take the agents over; this one stays." = "A nova versão não conseguiu assumir os agentes; esta continua.";
+"Installs the new version and reopens; agents keep running." = "Instala a nova versão e reabre; os agentes continuam rodando.";
 "Mem" = "Mem";
 "of %@" = "de %@";
 "%@ of %@" = "%1$@ de %2$@";
@@ -836,6 +847,11 @@
 "The chat isn't on the board." = "O bate-papo não está no board.";
 "Not sent." = "Não enviado.";
 "Copies the message." = "Copia a mensagem.";
+"Clears this conversation from the card. The agent keeps its own." = "Limpa esta conversa do cartão. O agente mantém a dele.";
+"Clear conversation" = "Limpar conversa";
+"Clear this conversation?" = "Limpar esta conversa?";
+"Clear" = "Limpar";
+"The messages with %@ leave this card. This can't be undone." = "As mensagens com %@ saem deste cartão. Isso não pode ser desfeito.";
 
 /* Agent usage */
 "Loading…" = "Carregando…";

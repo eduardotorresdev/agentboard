@@ -11,5 +11,6 @@ cp Assets/AppIcon.icns "$APP/Contents/Resources/"
 cp "$BIN/AgentBoard" "$BIN/AgentBoardCore" "$BIN/libBrowserInjection.dylib" "$BIN/simulator-host" "$APP/Contents/MacOS/"
 # Its own name: "agentboard" is the app executable's name on a case-insensitive disk.
 cp "$HOST" "$APP/Contents/MacOS/agentboard-host"
-# Where SwiftPM's resource accessors look: the bundle's root.
-cp -R "$BIN"/AgentBoard_*.bundle "$APP/"
+# SwiftPM's resource accessors look in Bundle.main.resourceURL first; the bundle's root would
+# break codesign (unsealed contents), which a notarized build needs.
+cp -R "$BIN"/AgentBoard_*.bundle "$APP/Contents/Resources/"

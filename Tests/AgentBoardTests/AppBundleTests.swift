@@ -26,5 +26,5 @@ import Testing
     let programs = app.appendingPathComponent("Contents/MacOS")
     #expect(try String(contentsOf: programs.appendingPathComponent("AgentBoard"), encoding: .utf8) == "the AgentBoard program")
     #expect(try String(contentsOf: programs.appendingPathComponent("agentboard-host"), encoding: .utf8) == "the host program")
-    #expect(FileManager.default.fileExists(atPath: app.appendingPathComponent("AgentBoard_AgentBoard.bundle").path))
+    #expect(FileManager.default.fileExists(atPath: app.appendingPathComponent("Contents/Resources/AgentBoard_AgentBoard.bundle").path))
 }
