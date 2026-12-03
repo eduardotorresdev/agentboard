@@ -9,4 +9,17 @@ final class ChatMarkdownTests: XCTestCase {
             .bullet("one", marker: "•"), .bullet("two", marker: "2."), .quote("note"), .code("let x = 1\n"),
         ])
     }
+
+    func testLocalFilesFindsEscapedPathsAndDropsMissingOnes() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("chat files \(UUID())")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("a b.pdf")
+        try Data("x".utf8).write(to: file)
+        let text = "see \(AgentStore.typed([file.path]))and /nope/missing.png, done"
+        XCTAssertEqual(MarkdownBlocks.localFiles(in: text).map(\.path), [file.path])
+        let plain = folder.appendingPathComponent("c.txt")
+        try Data("x".utf8).write(to: plain)
+        XCTAssertEqual(MarkdownBlocks.localFiles(in: "at \(AgentStore.typed([plain.path]).dropLast()).").map(\.path), [plain.path])
+    }
 }

@@ -842,7 +842,7 @@
 "Attaches pictures, videos or other files to the message." = "Anexa imagens, vídeos ou outros arquivos à mensagem.";
 "typing…" = "digitando…";
 "Message" = "Mensagem";
-"Sends the message to the agent (⌘↩)." = "Envia a mensagem ao agente (⌘↩).";
+"Sends the message to the agent (↩). Shift-Return breaks the line." = "Envia a mensagem ao agente (↩). Shift-Return quebra a linha.";
 "Shows the conversation with this agent and sends to it." = "Mostra a conversa com este agente e envia para ele.";
 "The chat isn't on the board." = "O bate-papo não está no board.";
 "Not sent." = "Não enviado.";

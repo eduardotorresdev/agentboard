@@ -1,5 +1,6 @@
 import AppKit
 import Orchestration
+import PDFKit
 import SwiftUI
 
 /// A chat card's content, laid out like a messaging app: who you talk to on top, the
@@ -125,14 +126,27 @@ struct ChatView: View {
                     .textFieldStyle(.plain).font(Theme.Font.reading).foregroundStyle(Theme.ink)
                     .lineLimit(1...8)
                     .focused($focused)
-                    // Return breaks the line; Command-Return sends.
+                    // Return sends; Shift-Return breaks the line.
                     .onKeyPress(.return, phases: .down) { press in
-                        if press.modifiers.contains(.command) {
-                            send(to: agent)
-                        } else {
+                        if press.modifiers.contains(.shift) {
                             NSApp.sendAction(#selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)), to: nil, from: nil)
+                        } else {
+                            send(to: agent)
                         }
                         return .handled
+                    }
+                    // Command-V with files or a picture on the pasteboard attaches them; text pastes as usual.
+                    .task(id: focused ? agent : nil) {
+                        guard focused else { return }
+                        let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+                            guard event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+                                  event.charactersIgnoringModifiers == "v",
+                                  let sources = Self.pasted(from: .general) else { return event }
+                            MainActor.assumeIsolated { add(sources, for: agent) }
+                            return nil
+                        }
+                        while !Task.isCancelled { try? await Task.sleep(for: .seconds(3600)) }
+                        if let monitor { NSEvent.removeMonitor(monitor) }
                     }
                     .padding(.horizontal, 12).padding(.vertical, 8)
                     .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
@@ -140,13 +154,13 @@ struct ChatView: View {
                 let empty = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 Button { send(to: agent) } label: { Round(symbol: "arrow.up", on: !empty) }
                     .buttonStyle(.plain).disabled(empty)
-                    .help(L("Sends the message to the agent (⌘↩)."))
+                    .help(L("Sends the message to the agent (↩). Shift-Return breaks the line."))
                     .accessibilityLabel(L("Send"))
             }
         }
         .padding(10)
         .dropDestination(for: URL.self) { urls, _ in
-            add(urls, for: agent)
+            add(urls.map(ImageSource.file), for: agent)
             return true
         }
     }
@@ -164,14 +178,22 @@ struct ChatView: View {
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         guard panel.runModal() == .OK else { return }
-        add(panel.urls, for: agent)
+        add(panel.urls.map(ImageSource.file), for: agent)
+    }
+
+    /// What Command-V attaches: copied files, else a picture when there is no text to paste.
+    static func pasted(from pasteboard: NSPasteboard) -> [ImageSource]? {
+        let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        if !urls.isEmpty { return urls.map(ImageSource.file) }
+        if pasteboard.string(forType: .string) != nil { return nil }
+        return ImageSource.read(from: pasteboard).map { [$0] }
     }
 
     /// Files go in as their paths on the agent's machine, copied to its host first.
-    private func add(_ urls: [URL], for agent: UUID) {
-        guard let store = chats.agentStore(of: id), !urls.isEmpty else { return }
+    private func add(_ sources: [ImageSource], for agent: UUID) {
+        guard let store = chats.agentStore(of: id), !sources.isEmpty else { return }
         Task {
-            let paths = await store.attachmentPaths(urls.map(ImageSource.file), for: agent)
+            let paths = await store.attachmentPaths(sources, for: agent)
             guard !paths.isEmpty else { return }
             draft += (draft.isEmpty || draft.hasSuffix(" ") ? "" : " ") + AgentStore.typed(paths)
         }
@@ -265,8 +287,8 @@ private struct Bubble: View {
         VStack(alignment: .trailing, spacing: 3) {
             VStack(alignment: .leading, spacing: 6) {
                 MarkdownBlocks(text: message.text, mine: mine)
-                ForEach(Self.imagePaths(in: message.text), id: \.self) { path in
-                    if let image = NSImage(contentsOfFile: path) {
+                ForEach(Self.previewPaths(in: message.text), id: \.self) { path in
+                    if let image = Self.preview(of: path) {
                         Image(nsImage: image).resizable().scaledToFit().frame(maxWidth: 240, maxHeight: 180)
                             .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                             .onTapGesture { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
@@ -315,17 +337,20 @@ private struct Bubble: View {
         })
     }
 
-    /// Paths of pictures the text names that exist on this Mac.
-    // shortcut: pictures on another host show as their path only; fetch them over the host link to preview.
-    static func imagePaths(in text: String) -> [String] {
-        let pattern = #"(/[^\s'"`()\[\]]+\.(?:png|jpe?g|gif|webp|heic|tiff?))"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return [] }
+    /// Paths of pictures and PDFs the text names that exist on this Mac.
+    // shortcut: files on another host show as their path only; fetch them over the host link to preview.
+    static func previewPaths(in text: String) -> [String] {
         var seen = Set<String>()
-        return regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { match in
-            guard let range = Range(match.range, in: text) else { return nil }
-            let path = String(text[range])
-            return FileManager.default.fileExists(atPath: path) && seen.insert(path).inserted ? path : nil
+        return MarkdownBlocks.localFiles(in: text).map(\.path).filter { path in
+            ["png", "jpg", "jpeg", "gif", "webp", "heic", "tif", "tiff", "pdf"].contains((path as NSString).pathExtension.lowercased())
+                && seen.insert(path).inserted
         }
+    }
+
+    /// A picture as it is; a PDF as its first page.
+    static func preview(of path: String) -> NSImage? {
+        guard path.lowercased().hasSuffix(".pdf") else { return NSImage(contentsOfFile: path) }
+        return PDFDocument(url: URL(fileURLWithPath: path))?.page(at: 0)?.thumbnail(of: CGSize(width: 480, height: 360), for: .mediaBox)
     }
 }
 
@@ -432,6 +457,28 @@ struct MarkdownBlocks: View {
                   result[lower..<upper].link == nil else { continue }
             result[lower..<upper].link = url
         }
+        // Paths of files on this Mac open in their default app.
+        let current = String(result.characters)
+        for file in localFiles(in: current) {
+            guard let lower = AttributedString.Index(file.range.lowerBound, within: result),
+                  let upper = AttributedString.Index(file.range.upperBound, within: result),
+                  result[lower..<upper].link == nil else { continue }
+            result[lower..<upper].link = URL(fileURLWithPath: file.path)
+        }
         return result
+    }
+
+    /// Absolute paths in `text`, shell-escaped or not, of files that exist on this Mac.
+    static func localFiles(in text: String) -> [(range: Range<String.Index>, path: String)] {
+        guard let regex = try? NSRegularExpression(pattern: #"(?<![\w.])/(?:\\.|[^\s'"`()\[\]<>*])+"#) else { return [] }
+        return regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { match in
+            guard let range = Range(match.range, in: text) else { return nil }
+            var path = String(text[range]).replacingOccurrences(of: #"\\(.)"#, with: "$1", options: .regularExpression)
+            // A sentence's closing punctuation isn't part of the path.
+            while let last = path.last, ".,:;!?".contains(last), !FileManager.default.fileExists(atPath: path) { path.removeLast() }
+            var folder: ObjCBool = false
+            guard path.count > 1, FileManager.default.fileExists(atPath: path, isDirectory: &folder), !folder.boolValue else { return nil }
+            return (range, path)
+        }
     }
 }
