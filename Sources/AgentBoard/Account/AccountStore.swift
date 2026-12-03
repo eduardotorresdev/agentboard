@@ -70,7 +70,15 @@ struct TokenVault: Sendable {
     static var standard: TokenVault { standard("account", file: "account.token") }
 
     /// The same place, for this Mac's own key (see "Board identity" in docs/hosts.md).
-    static var standardBoardKey: TokenVault { standard("board key", file: "board.key") }
+    static var standardBoardKey: TokenVault {
+        let vault = standard("board key", file: "board.key")
+        // The key an unsigned build kept in the file is the one hosts already trust: a signed
+        // build takes it over instead of the one it may have made, or hosts stop letting it in.
+        if isSignedWithAnIdentity, let kept = file(DataFolder.url.appendingPathComponent("board.key")).read(), vault.read() != kept {
+            _ = vault.write(kept)
+        }
+        return vault
+    }
 
     /// And for the key of the account's vault (see "The vault" in docs/hosts.md).
     static var standardVaultKey: TokenVault { standard("vault key", file: "vault.key") }

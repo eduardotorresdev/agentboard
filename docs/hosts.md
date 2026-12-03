@@ -65,7 +65,8 @@ same gate (`GOAL.md`); the Rust core ships on Linux first.
   ever asking: a token the Keychain won't give without a dialog (saved by another build) opens
   the sign-in dialog saying so, to sign in again.
   This Mac's own key (see "Board identity") is kept the same way, in its own Keychain item
-  or in `board.key` of the data folder, and stays after signing out.
+  or in `board.key` of the data folder, and stays after signing out. A signed build finding
+  `board.key` takes that key into its Keychain item: hosts already trust it.
 - **Path**: a host's row in the account menu and its stats' tooltip say whether it is reached
   directly or relayed; while relayed, the direct path is tried again every minute.
 
