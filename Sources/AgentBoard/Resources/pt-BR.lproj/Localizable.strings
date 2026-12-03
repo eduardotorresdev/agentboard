@@ -924,3 +924,7 @@
 "Diamond" = "Losango";
 "Triangle" = "Triângulo";
 "Star" = "Estrela";
+"Checking…" = "Verificando…";
+"Up to date (%@)" = "Atualizado (%@)";
+"Check for updates (%@)" = "Procurar atualização (%@)";
+"Looks for a newer version now and installs it if there is one; agents keep running." = "Procura agora uma versão nova e instala se houver; os agentes continuam rodando.";

@@ -36,6 +36,10 @@ final class AppUpdate {
         return (info as? [String: Any])?[kSecCodeInfoTeamIdentifier as String] as? String
     }()
 
+    /// This app checks for updates: a release, signed by a team. Builds from a checkout don't.
+    static var checks: Bool { version != nil && team != nil }
+    static var current: String { version ?? "" }
+
     private init() {
         guard Self.version != nil, Self.team != nil else { return }
         Task { await check() }

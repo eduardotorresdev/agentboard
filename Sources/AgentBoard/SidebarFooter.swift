@@ -68,10 +68,40 @@ private struct CaffeinateButton: View {
 private struct UpdateButton: View {
     private let update = AppUpdate.shared
     @State private var isHovered = false
+    @State private var checking = false
+    @State private var upToDate = false
 
     var body: some View {
         let state = update.state
-        if state != .idle {
+        if state == .idle, AppUpdate.checks {
+            // Checks now and, when there is a newer release, installs it straight away.
+            Button {
+                checking = true
+                Task {
+                    await update.check()
+                    checking = false
+                    if case .available = update.state { update.install() } else { withAnimation(.snappy) { upToDate = true } }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    if checking { ProgressView().controlSize(.small) } else {
+                        Image(systemName: upToDate ? "checkmark.circle" : "arrow.triangle.2.circlepath").accessibilityHidden(true)
+                    }
+                    Text(checking ? L("Checking…") : upToDate ? L("Up to date (\(AppUpdate.current))") : L("Check for updates (\(AppUpdate.current))"))
+                        .lineLimit(1)
+                }
+                .font(Theme.Font.label)
+                .foregroundStyle(Theme.ink)
+                .frame(maxWidth: .infinity)
+                .frame(height: 30)
+                .background(isHovered ? Theme.surface : Theme.surfaceDeep, in: blockShape)
+                .contentShape(blockShape)
+            }
+            .buttonStyle(.plain)
+            .disabled(checking)
+            .onHover { inside in withAnimation(.snappy(duration: 0.15)) { isHovered = inside; if !inside { upToDate = false } } }
+            .help(L("Looks for a newer version now and installs it if there is one; agents keep running."))
+        } else if state != .idle {
             let failed = if case .failed = state { true } else { false }
             Button { update.install() } label: {
                 HStack(spacing: 6) {
