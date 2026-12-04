@@ -63,7 +63,15 @@ final class ProjectStore {
     /// (see `Database.hostWorktrees`): an offline host's worktrees still show.
     private(set) var hostWorktrees: [UUID: [String: [Worktree]]] = [:]
     /// The account's hosts and their stores, set by the app; without it there is only this Mac.
-    @ObservationIgnored weak var hosts: HostStores?
+    @ObservationIgnored weak var hosts: HostStores? {
+        // This Mac's core says when a project's worktrees changed, whichever board changed them.
+        didSet {
+            hosts?.local.onWorktrees = { [weak self] repository, listed in
+                guard let self, let project = projects.first(where: { $0.path == repository }) else { return }
+                local[project.id] = listed.map { Worktree(path: $0.path, branch: $0.branch) }
+            }
+        }
+    }
     /// User-given names for worktrees, keyed by worktree path.
     private(set) var aliases: [String: String] = [:]
     /// Titles agents gave worktrees (see `WorktreeTitle`), keyed by worktree path.
@@ -286,6 +294,18 @@ final class ProjectStore {
             }
             return
         }
+        if let core = localIntents {
+            Task {
+                do {
+                    _ = try await core.ask("worktree.remove", IntentArgs(project: project.path, worktree: worktree.path, force: force))
+                    forget(worktree)
+                } catch {
+                    errorMessage = error.localizedDescription
+                }
+                reload()
+            }
+            return
+        }
         do {
             try Git.removeWorktree(at: worktree.path, from: project.path, force: force)
             forget(worktree)
@@ -302,6 +322,9 @@ final class ProjectStore {
         if let host = worktree.host {
             try await removeOnHost(worktree, from: repository, on: host, force: force)
             await listHostWorktrees(of: repository, on: host)
+        } else if let core = localIntents {
+            _ = try await core.ask("worktree.remove", IntentArgs(project: repository, worktree: worktree.path, force: force))
+            reload()
         } else {
             try await Task.detached { try Git.removeWorktree(at: worktree.path, from: repository, force: force) }.value
             reload()
@@ -329,6 +352,8 @@ final class ProjectStore {
                     } else {
                         try await onHost(host) { _ in try Git.pull(at: worktree.path) }
                     }
+                } else if let core = localIntents {
+                    _ = try await core.ask("git.pull", IntentArgs(worktree: worktree.path))
                 } else {
                     try await Task.detached { try Git.pull(at: worktree.path) }.value
                 }
@@ -419,6 +444,12 @@ final class ProjectStore {
         return store
     }
 
+    /// This Mac's core when it takes intents, connected now; nil does git here, as before.
+    var localIntents: AgentStore? {
+        guard let store = hosts?.local, store.speaksIntents else { return nil }
+        return store
+    }
+
     /// The arguments that find the project at `repository` (on this Mac) on `host`: its folder
     /// and, for another host, the origin its clone is made from.
     func intentArgs(_ repository: String, on host: UUID?, worktree: String? = nil, force: Bool? = nil) async -> IntentArgs {
@@ -453,11 +484,12 @@ final class ProjectStore {
 
     /// What removing the worktree would lose, asked where it is.
     func pendingWork(_ worktree: Worktree) async -> Git.PendingWork? {
-        guard let host = worktree.host else { return await Task.detached { Git.pendingWork(at: worktree.path) }.value }
-        if let core = await intentCore(host) {
+        let core = if let host = worktree.host { await intentCore(host) } else { localIntents }
+        if let core {
             guard let answer = try? await core.ask("worktree.pendingWork", IntentArgs(worktree: worktree.path)) else { return nil }
             return Git.PendingWork(changedFiles: answer.changedFiles ?? 0, unpushedCommits: answer.unpushedCommits ?? 0)
         }
+        guard let host = worktree.host else { return await Task.detached { Git.pendingWork(at: worktree.path) }.value }
         return try? await onHost(host) { _ in Git.pendingWork(at: worktree.path) }
     }
 
