@@ -135,7 +135,7 @@ private struct FileContent: View {
             do {
                 let result = try await link.ask("fs.read", ["path": path, "range": ["offset": 0, "length": Self.limit]])
                 let data = (result["data"] as? String).flatMap { Data(base64Encoded: $0) } ?? Data()
-                guard let text = String(data: data, encoding: .utf8) else {
+                guard !data.contains(0), let text = String(data: data, encoding: .utf8) else {
                     problem = "This file isn't text."
                     return
                 }
