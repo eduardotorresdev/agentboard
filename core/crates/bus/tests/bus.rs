@@ -46,9 +46,9 @@ fn fixtures_match_their_bytes() {
                     number => number.as_u64().and_then(|n| Lane::from_u8(n as u8)),
                 }
                 .unwrap_or_else(|| panic!("{path:?}: bad lane"));
-                let payload = if let Some(hex) = frame["payloadHex"].as_str() {
+                let payload = if let Some(hex) = frame["payloadHex"].as_str().or(frame["payload_hex"].as_str()) {
                     unhex(hex)
-                } else if let Some(b64) = frame["payloadBase64"].as_str() {
+                } else if let Some(b64) = frame["payloadBase64"].as_str().or(frame["payload_base64"].as_str()) {
                     base64::engine::general_purpose::STANDARD.decode(b64).unwrap()
                 } else {
                     frame["payloadUtf8"].as_str().unwrap_or_else(|| panic!("{path:?}: no payload")).as_bytes().to_vec()
@@ -59,10 +59,14 @@ fn fixtures_match_their_bytes() {
         let binary = std::fs::read(path.with_extension("bin")).unwrap();
         let decoded = decode_all(&binary);
         // A fixture with unknown lanes or flags lists only the frames that survive decoding.
-        if decoded.iter().all(Option::is_some) {
+        // Compressed fixtures list the payload after decompressing, so only decoding is compared.
+        let compressed = decoded.iter().flatten().any(|f| f.flags & flags::COMPRESSED != 0);
+        if decoded.iter().all(Option::is_some) && !compressed {
             assert_eq!(encode_all(&frames), binary, "{path:?}: encoding differs");
         }
-        assert_eq!(decoded.into_iter().flatten().collect::<Vec<_>>(), frames, "{path:?}: decoding differs");
+        let mut codec = LaneCodec::default();
+        let opened: Vec<Frame> = decoded.into_iter().flatten().map(|f| codec.open(f).unwrap()).collect();
+        assert_eq!(opened, frames, "{path:?}: decoding differs");
         checked += 1;
     }
     assert!(checked >= 5, "fixtures missing in {dir:?}");
@@ -204,4 +208,13 @@ fn session_key_is_hkdf_sha256_without_salt() {
     let mut t1 = Hmac::<sha2::Sha256>::new_from_slice(&prk).unwrap();
     t1.update(b"agentboard bus session\x01");
     assert_eq!(session_key(&ikm), <[u8; 32]>::from(t1.finalize().into_bytes()));
+}
+
+#[test]
+fn session_proof_matches_the_swift_fixture() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/bus");
+    let fixture: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("session.json")).unwrap()).unwrap();
+    let key = session_key(&unhex(fixture["channel_key_hex"].as_str().unwrap()));
+    assert_eq!(key.to_vec(), unhex(fixture["session_key_hex"].as_str().unwrap()));
+    assert_eq!(join_proof(&key, fixture["session"].as_str().unwrap()), fixture["proof"].as_str().unwrap());
 }
