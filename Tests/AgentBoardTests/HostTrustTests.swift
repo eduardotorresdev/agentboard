@@ -149,33 +149,6 @@ private let otherKey = "B" + String(repeating: "A", count: 42) + "="
     #expect(store.pins[builder] != nil && store.hosts.contains { $0.id == builder })
 }
 
-// MARK: The path
-
-@MainActor @Test func aRelayedHostMovesToTheDirectPathWhenItOpens() async throws {
-    let rig = try await Rig()
-    defer { rig.cleanUp() }
-    let store = rig.hosts.store(for: rig.host)
-    try await waitUntil { store.isLoaded }
-    let relayed = try #require(store.core)
-    store.hostPath = RelayTransport.id
-
-    // The direct path doesn't open: everything stays as it is, and the user who asked hears so.
-    #expect(await rig.hosts.retryDirect(only: rig.host) == false)
-    #expect(store.core === relayed)
-
-    // It opens: asking for another host leaves this one, asking for this one moves it.
-    let socket = rig.socket
-    rig.hosts.openDirect = { _ in try? UnixSocket.connect(to: socket) }
-    #expect(await rig.hosts.retryDirect(only: UUID()) == false)
-    #expect(store.core === relayed)
-    #expect(await rig.hosts.retryDirect(only: rig.host))
-    try await waitUntil { store.core != nil && store.core !== relayed }
-    try await waitUntil { store.hostPath == DirectTransport.id }
-    #expect(store.notice == nil)
-    let ran = try #require(await store.run("sh", ["-c", "printf %s direct"]))
-    #expect(String(decoding: ran.output, as: UTF8.self) == "direct")
-}
-
 // MARK: Clones and git on a host
 
 @Test func theSameRepositoryIsRecognizedHoweverItsAddressIsWritten() {

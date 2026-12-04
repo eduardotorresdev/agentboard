@@ -8,7 +8,6 @@ public struct TailscaleTransport: HostTransport {
     public static let title = "Tailscale"
     public var id: String { Self.id }
     public var title: String { Self.title }
-    public var needsTicket: Bool { true }
     public var unreachable: String { "Not reachable over \(title). Is the host signed in to the same tailnet?" }
     /// This device's interfaces that are up: name and numeric address (tests give their own).
     let interfaces: @Sendable () -> [(name: String, address: String)]

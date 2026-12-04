@@ -1,7 +1,7 @@
 # Account server
 
-A Cloudflare Worker: GitHub sign-in, the hosts of each account (D1) and the relay between a board
-and a host (one Durable Object per host). The contract is in `docs/hosts.md`.
+A Cloudflare Worker: GitHub sign-in, the hosts of each account (D1), and each host's `listen`
+line, which tickets go out on (one Durable Object per host). The contract is in `docs/hosts.md`.
 
 ```sh
 npm install

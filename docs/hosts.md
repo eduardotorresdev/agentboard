@@ -67,8 +67,8 @@ same gate (`GOAL.md`); the Rust core ships on Linux first.
   This Mac's own key (see "Board identity") is kept the same way, in its own Keychain item
   or in `board.key` of the data folder, and stays after signing out. A signed build finding
   `board.key` takes that key into its Keychain item: hosts already trust it.
-- **Path**: a host's row in the account menu and its stats' tooltip say whether it is reached
-  directly or relayed; while relayed, the direct path is tried again every minute.
+- **Path**: boards reach a host over a transport (Tailscale today; docs/transports.md), never
+  through the account server.
 
 - **Sandbox**: on a host, each worktree's agents and runners run in a sandbox of their own
   (bubblewrap): the system is read-only, and they see neither the other worktrees under
@@ -103,15 +103,17 @@ same gate (`GOAL.md`); the Rust core ships on Linux first.
   `swift test` stops at the data folder's guard), against a real Ubuntu host through the
   deployed account server: programs and git on the host, its stats, a runner mirrored here, a
   second board seeing the same screen, a sandboxed runner in a git worktree. A key's echo takes
-  8 ms at the median on the direct path over a LAN, 350 to 380 ms through the relay from Brazil.
+  8 ms at the median straight to the host over a LAN, 350 to 380 ms through the old relay from
+  Brazil (since removed).
 - Not yet: the app's own screens against a real host (nobody has looked at them), and anything
   on macOS as a host.
 
 ## How it is built
 
 ```
-Mac board ──wss──▶ account server (Cloudflare Worker) ◀──wss── agentboard (host)
-   CoreClient        relays bytes, sealed end to end             └─ unix socket ─▶ core
+Mac board ──https──▶ account server (Cloudflare Worker) ◀──wss── agentboard (host)
+   │                  sign-in, hosts, tickets                     ▲  └─ unix socket ─▶ core
+   └──────────── Tailscale, sealed end to end ────────────────────┘
 ```
 
 - `core/`: the Rust workspace, mirroring the Swift modules it ports:
@@ -121,7 +123,7 @@ Mac board ──wss──▶ account server (Cloudflare Worker) ◀──wss─�
   - `crates/orchestration` ← `Sources/Orchestration` (cards, tools, runners, attention).
   - `crates/agentboard`: the binary: `core` (the daemon), `login`, `setup`, `status`.
 - `server/`: the account server, a Cloudflare Worker (D1 for accounts and hosts, a Durable Object
-  per host for the relay).
+  per host for its `listen` line).
 - The Rust core is plain threads and channels, as the Swift one is queues: no async runtime.
 
 ### Wire compatibility
@@ -156,18 +158,15 @@ All JSON; `Authorization: Bearer <token>` except the two login calls.
 | `GET /v1/account` | → `{id, login, name, avatar_url}` |
 | `POST /v1/logout` | Forgets the token. |
 | `POST /v1/logout/boards` | Forgets every board's token of the account, the caller's included; hosts stay. |
-| `GET /v1/hosts` | → `[{id, name, platform, version, public_key, online, last_seen}]` |
-| `PUT /v1/hosts/:id` `{name, platform, version, public_key}` | A host registers itself (`id`: a UUID it made up and keeps). |
+| `GET /v1/hosts` | → `[{id, name, platform, version, public_key, online, last_seen, paths}]` |
+| `PUT /v1/hosts/:id` `{name, platform, version, public_key, paths}` | A host registers itself (`id`: a UUID it made up and keeps). |
 | `DELETE /v1/hosts/:id` | Forgets a host. |
-| `POST /v1/hosts/:id/ticket` | A pass for one direct connection (see "The direct path"). |
-| `GET /v1/hosts/:id/listen` (WebSocket) | The host's standing line; while open the host is online. The server sends `{"connect":"<channel>"}` when a board wants in, and answers `ping` with `pong`. |
-| `GET /v1/hosts/:id/accept/:channel` (WebSocket) | The host's end of one board's channel. |
-| `GET /v1/hosts/:id/spare/:channel` (WebSocket) | The host's end of a channel no board asked for yet (`channel`: a UUID it makes up). The next board to `connect` is paired with it at once, with no notice on `listen`; the host keeps two open, each replaced after two minutes, and the server hands out none older than 100 seconds. |
-| `GET /v1/hosts/:id/connect` (WebSocket) | A board's end; binary messages are piped to the host's `accept` and back, in order. Closes with 4404 when the host is offline, and when the other end closes. |
+| `POST /v1/hosts/:id/ticket` | A pass for one connection (see "Reaching the host"). |
+| `GET /v1/hosts/:id/listen` (WebSocket) | The host's standing line; while open the host is online. The server sends tickets on it, and answers `ping` with `pong`. |
 
 Tokens are 32 random bytes, stored hashed. A board's lasts 90 days or until `logout`; a host's until `logout` or until the host is forgotten. A host signs in saying
 which host it is (`host`), and its session serves that host only: it registers it, listens and
-accepts for it, and can do nothing else (403 `wrong_session`), so a token read on one host
+nothing else (403 `wrong_session`), so a token read on one host
 reaches no other. Only a host's session speaks as the host: a board's can't register a key or
 take a host's line. A host belongs to the
 account that registered it; every call on it from another account is 404.
@@ -177,20 +176,17 @@ account that registered it; every call on it from another account is 404.
 - Errors are `{"error": "<code>"}` with the status: 400 `invalid_*`, 401 `unauthorized`, 403
   `too_many_hosts`, 404 `not_found`, 429 `rate_limited`, 502 `github`.
 - An account's `id` is GitHub's numeric id; `name` and `avatar_url` may be null. `last_seen` is
-  Unix seconds, null until the host first listens. Host and channel ids come back lowercase:
+  Unix seconds, null until the host first listens. Host ids come back lowercase:
   compare them as UUIDs.
 - After `slow_down`, poll 5 seconds slower (the reply carries no new interval).
 - A host says `alive` (text) on its `listen` socket every minute: one silent for 150 seconds
   reads offline even if its socket's close never arrived.
-- Close codes: 4404 host offline or forgotten, 4408 the host didn't accept within 15 seconds,
-  4409 a newer `listen` replaced this one, 4429 the host already has 64 channels, 1000 the other
-  end closed.
-- Limits: 60 login calls a minute per address, 50 hosts per account, 1 MiB buffered before the
-  host accepts.
+- Close codes on `listen`: 4404 host forgotten, 4409 a newer `listen` replaced this one.
+- Limits: 60 login calls a minute per address, 50 hosts per account.
 
 ### The channel
 
-A channel carries one byte stream, sealed so the server only relays. After the handshake below,
+A channel carries one byte stream, sealed end to end. After the handshake below,
 the board's sealed message after its proof (see "Board identity") says which, as text: `core` for the core's own frame stream
 (`CoreProtocol`), or `tcp:<port>` for a connection to that port on the host's loopback (how a
 browser on the board reaches what a runner serves on the host). The host connects accordingly and
@@ -203,7 +199,7 @@ bridges; anything else, or a port it can't connect to, closes the channel.
 3. Both derive two keys with HKDF-SHA256 (input: the X25519 shared secret; salt: `board key ‖
    host key`; info: `agentboard channel v1`; 64 bytes: first half board→host, second half
    host→board).
-4. Every later WebSocket message is a chunk of the stream (at most 64 KiB) sealed with
+4. Every later message is a chunk of the stream (at most 64 KiB) sealed with
    ChaCha20-Poly1305: ciphertext then the 16-byte tag, no associated data. The nonce is the
    message's number in its direction, from 0, as 12 bytes little-endian.
 
@@ -219,7 +215,7 @@ itself trusts. A lying server, or a stolen token, gets "pending" at most.
 - **Proof.** After the handshake of "The channel", the board's first sealed message is its
   proof: `board identity key (32) ‖ signature (64) ‖ its name (UTF-8, at most 64 bytes, for
   display only)`, the signature over `agentboard board v1 ‖ board ephemeral key ‖ host
-  ephemeral key ‖ host identity key`. On the direct path the ticket still comes first, then
+  ephemeral key ‖ host identity key`. The ticket comes first (see "Reaching the host"), then
   the proof. There is no channel without a proof: a host that gets anything else (a signature that
   doesn't hold, fewer than 96 bytes, a name over 64) closes with no verdict and records
   nothing.
@@ -364,26 +360,23 @@ copying from a Mac to each host.
   chunks, puts the manifest, and tells its connected hosts to pull. Entries that only work on
   a Mac are rewritten or left out there, before sealing (see `HostSync`).
 
-### The direct path
+### Reaching the host
 
-The relay runs where the account server's provider puts it, which can be a continent away from
-both ends (it adds about 220 ms to every key from Brazil). So a board first tries the host
-itself, and uses the relay only when it can't reach it:
+Boards reach a host straight over a transport (docs/transports.md); the account server only
+says where and hands out tickets.
 
-- The host listens on a TCP port (47470, or any free one) and registers where
-  (`addresses` in `PUT /v1/hosts/:id`: up to 8 `address:port`, its LAN and global addresses).
+- The host listens on a TCP port (47470, or any free one) and admits connections from
+  Tailscale sources only (100.64.0.0/10, fd7a:115c:a1e0::/48). It registers what each
+  transport needs (`paths` in `PUT /v1/hosts/:id`, by transport id).
 - The board asks `POST /v1/hosts/:id/ticket` → `{ticket}`: 32 random bytes (base64) the server
   also tells the host on its `listen` socket (`{"ticket":"…"}`) and keeps no copy of. The host
-  takes each ticket once, within 30 seconds of hearing it. The server adds the address it
-  sees the host come from, at the host's port, to `addresses`.
-- The board connects to every address at once, 400 ms at most, and uses the first that answers.
-  Over TCP each message of the channel is a 4-byte big-endian length, then the message. The
+  takes each ticket once, within 30 seconds of hearing it. Every attempt gets its own.
+- Over TCP each message of the channel is a 4-byte big-endian length, then the message. The
   handshake is the channel's; the board's first sealed message is then the ticket's 32 bytes,
   its second its proof (see "Board identity"), and once trusted its third says what the
-  channel carries. A wrong, used or late ticket closes the
-  connection, as does a handshake not finished within 5 seconds.
-- 404 `offline` from `ticket`, no address answering, or the host refusing: the relay. A board
-  that just failed to reach a host directly goes straight to the relay for the next 45 seconds.
+  channel carries. A wrong, used or late ticket closes the connection, as does a handshake not
+  finished within 10 seconds.
+- 404 `offline` from `ticket`, or nothing answering: the host is unreachable from this board.
 
 The server decides who may ask (it authenticates the account) and the host who gets in (see
 "Board identity"): a server that lies gets a waiting entry at most.

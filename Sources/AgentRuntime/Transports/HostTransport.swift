@@ -8,8 +8,6 @@ public protocol HostTransport: Sendable {
     /// Display name, defined once by the transport (e.g. `TailscaleTransport.title`); every
     /// user-facing sentence about the transport is built from it.
     var title: String { get }
-    /// Whether the host's handshake needs a ticket on this transport (the relay's doesn't).
-    var needsTicket: Bool { get }
     /// Whether this board can use it now, and if not, why (shown in the host's row).
     func availability() -> TransportAvailability
     /// A connected byte stream to `host`, from what the host registered for this transport
@@ -31,14 +29,11 @@ public enum TransportAvailability: Sendable, Equatable {
 /// What a transport needs to know of a host: what it registered.
 public struct HostRecord: Sendable, Equatable {
     public var id: UUID
-    /// "address:port", as older hosts register them (the `direct` transport).
-    public var addresses: [String]
     /// What each transport needs to dial the host, by transport id.
     public var paths: [String: HostPath]
 
-    public init(id: UUID, addresses: [String] = [], paths: [String: HostPath] = [:]) {
+    public init(id: UUID, paths: [String: HostPath] = [:]) {
         self.id = id
-        self.addresses = addresses
         self.paths = paths
     }
 }
@@ -63,38 +58,5 @@ public struct HostPath: Codable, Sendable, Equatable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         addresses = try? container.decode([String].self, forKey: .addresses)
         dnsName = try? container.decode(String.self, forKey: .dnsName)
-    }
-}
-
-/// Today's direct path: a TCP connection to one of the addresses the host registered.
-public struct DirectTransport: HostTransport {
-    public static let id = "direct"
-    public var id: String { Self.id }
-    public var title: String { "Direct" }
-    public var needsTicket: Bool { true }
-    public init() {}
-    public func availability() -> TransportAvailability { .ready }
-    public func dial(_ host: HostRecord, timeout: Double) -> HostChannel.Line? {
-        HostChannel.reach(host.addresses, within: min(timeout, 1)).map(HostChannel.framed)
-    }
-}
-
-/// The account server's relay: a WebSocket it pairs with one the host opens.
-public struct RelayTransport: HostTransport {
-    public static let id = "relay"
-    public var id: String { Self.id }
-    public var title: String { "Relay" }
-    public var needsTicket: Bool { false }
-    let server: URL
-    let token: String
-
-    public init(server: URL, token: String) {
-        self.server = server
-        self.token = token
-    }
-
-    public func availability() -> TransportAvailability { .ready }
-    public func dial(_ host: HostRecord, timeout: Double) -> HostChannel.Line? {
-        HostChannel.relayed(server: server, token: token, host: host.id)
     }
 }

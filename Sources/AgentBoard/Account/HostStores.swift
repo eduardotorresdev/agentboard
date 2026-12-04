@@ -94,9 +94,6 @@ final class HostStores {
         }
         return .some(ran)
     }
-    /// Opens a channel to a host straight to it, or gives nothing: what `retryDirect` tries.
-    @ObservationIgnored var openDirect: (UUID) async -> Int32? = { _ in nil }
-    @ObservationIgnored private var retrying: Task<Void, Never>?
     @ObservationIgnored private var listing: Task<Void, Never>?
     @ObservationIgnored private let network = NWPathMonitor()
     @ObservationIgnored private var wake: NSObjectProtocol?
@@ -150,8 +147,6 @@ final class HostStores {
     /// What the threads that connect share with the main actor.
     private final class Channels: @unchecked Sendable {
         let lock = NSLock()
-        /// Channels `retryDirect` opened, for the next connection to each host.
-        var ready: [UUID: Int32] = [:]
         /// Which transport each host's core was reached over, by id.
         var took: (@Sendable (UUID, String) -> Void)?
         /// When each host last said it doesn't trust this Mac yet.
@@ -192,15 +187,7 @@ final class HostStores {
             }
         }
         apart = given
-        self.connect = { host in
-            let connect = given(host)
-            return {
-                // A direct channel opened meanwhile is the one to use.
-                guard let direct = channels.lock.withLock({ channels.ready.removeValue(forKey: host) }) else { return connect() }
-                channels.took?(host, DirectTransport.id)
-                return CoreClient.open(on: direct)
-            }
-        }
+        self.connect = given
         channels.took = { [weak self] host, path in
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.remote[host]?.hostPath = path } }
         }
@@ -254,26 +241,9 @@ final class HostStores {
             self?.remote.values.forEach { $0.explainDown() }
             self?.knock()
         }
-        guard connect == nil else { return }
-        openDirect = { [weak account] host in
-            guard let target = account?.channel(to: host), !target.host.addresses.isEmpty else { return nil }
-            return await Task.detached {
-                HostChannel.open(server: target.server, token: target.token, host: target.host, hostKey: target.key, board: target.board,
-                                 transports: [DirectTransport()], timeout: 5).channel
-            }.value
-        }
-        // Without `direct` in the order there is no direct path to move onto.
-        guard HostChannel.ids().contains(DirectTransport.id) else { return }
-        retrying = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(60))
-                await self?.retryDirect()
-            }
-        }
     }
 
     deinit {
-        retrying?.cancel()
         listing?.cancel()
     }
 
@@ -386,20 +356,6 @@ final class HostStores {
         for host in account.hosts where host.online && !account.identityChanged(host.id) && waiting[host.id] == nil {
             _ = await changeBoard(key, on: host.id, forget: true)
         }
-    }
-
-    /// For each host reached through the relay (or `only` that one, when the user asks), tries
-    /// the direct path again; a store whose host answers there reconnects onto it. One that
-    /// doesn't is left as it is. Says whether any moved.
-    @discardableResult func retryDirect(only: UUID? = nil) async -> Bool {
-        var moved = false
-        for (host, store) in remote where store.core != nil && (only == nil || only == host) {
-            guard store.hostPath == RelayTransport.id, let channel = await openDirect(host) else { continue }
-            if let stale = channels.lock.withLock({ channels.ready.updateValue(channel, forKey: host) }) { close(stale) }
-            store.reconnect()
-            moved = true
-        }
-        return moved
     }
 
     /// The user's answer to `vaultQuestion`: yes keeps this Mac's skills, servers and GitHub

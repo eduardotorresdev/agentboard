@@ -166,21 +166,19 @@ impl Carrying {
     }
 }
 
-/// One board's channel, from the handshake to either side leaving. With `tickets`, the board
-/// came straight to this host and must show one before anything else is done for it. Nothing
-/// is carried for a board that isn't on the list in `boards` ("Board identity").
-pub fn serve(mut wire: Wire, identity: &SigningKey, tickets: Option<(&Tickets, &dyn Fn())>, core: &Path, boards: &Path) -> Result<(), String> {
+/// One board's channel, from the handshake to either side leaving. The board must show one of
+/// `tickets` before anything else is done for it, and `admitted` is called once it is trusted.
+/// Nothing is carried for a board that isn't on the list in `boards` ("Board identity").
+pub fn serve(mut wire: Wire, identity: &SigningKey, tickets: &Tickets, admitted: &dyn Fn(), core: &Path, boards: &Path) -> Result<(), String> {
     let next = |wire: &mut Wire| wire.incoming.next().ok_or("the board left before the channel was set up");
     let Accepted { answer, ephemerals, mut from_board, mut to_board, session_key } = accept(identity, &next(&mut wire)?)?;
     if !wire.outgoing.send(answer.to_vec()) {
         return Err("the board left before the channel was set up".into());
     }
-    if let Some((tickets, _)) = tickets {
-        let mut ticket = Zeroizing::new(next(&mut wire)?);
-        from_board.open(&mut ticket)?;
-        if !tickets.take(&ticket) {
-            return Err("not a ticket this host was told of".into());
-        }
+    let mut ticket = Zeroizing::new(next(&mut wire)?);
+    from_board.open(&mut ticket)?;
+    if !tickets.take(&ticket) {
+        return Err("not a ticket this host was told of".into());
     }
     let mut proof = next(&mut wire)?;
     from_board.open(&mut proof)?;
@@ -203,9 +201,7 @@ pub fn serve(mut wire: Wire, identity: &SigningKey, tickets: Option<(&Tickets, &
         wire.outgoing.finish();
         return Ok(());
     }
-    if let Some((_, admitted)) = tickets {
-        admitted();
-    }
+    admitted();
     let mut kind = next(&mut wire)?;
     from_board.open(&mut kind)?;
     let carrying = Carrying::parse(&kind).ok_or("the board asked for something this host doesn't carry")?;

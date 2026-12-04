@@ -2,8 +2,8 @@ import CryptoKit
 import Darwin
 import Foundation
 
-/// A board's end of a channel to another host's core, made straight to the host or relayed by
-/// the account server, and sealed end to end either way (see "The channel" in docs/hosts.md). What comes out is a descriptor carrying the
+/// A board's end of a channel to another host's core, made straight to the host over a
+/// transport and sealed end to end (see "The channel" in docs/hosts.md). What comes out is a descriptor carrying the
 /// core's own frame stream, which `CoreClient.open(on:)` reads like its socket.
 public enum HostChannel {
     static let info = Data("agentboard channel v1".utf8)
@@ -82,19 +82,8 @@ public enum HostChannel {
         return nil
     }
 
-    /// The transports a board tries: the hidden user default `transports` (ids separated by
-    /// commas; `tailscale` when unset), so a build can be pointed back to `direct,relay` while
-    /// Tailscale settles (docs/transports.md, "Rollout"). Unknown ids are skipped.
-    public static func transports(server: URL, token: String, order: String? = nil) -> [HostTransport] {
-        ids(order).compactMap { id -> HostTransport? in
-            switch id {
-            case TailscaleTransport.id: TailscaleTransport()
-            case DirectTransport.id: DirectTransport()
-            case RelayTransport.id: RelayTransport(server: server, token: token)
-            default: nil
-            }
-        }
-    }
+    /// The transports a board tries, in order (docs/transports.md).
+    public static func transports() -> [HostTransport] { [TailscaleTransport()] }
 
     /// The ids in `order`, or in the `transports` user default when nil.
     public static func ids(_ order: String? = nil) -> [String] {
@@ -103,26 +92,17 @@ public enum HostChannel {
     }
 
     /// Opens a channel to `host`, whose identity key is `hostKey` (the `public_key` it
-    /// registered), as `board`, carrying `carrying`, over `transports` (`transports(server:token:)`
-    /// when nil); `took` hears the id of the one that carried it. Blocks until the host proved
+    /// registered), as `board`, carrying `carrying`, over `transports` (`transports()` when nil); `took` hears the id of the one that carried it. Blocks until the host proved
     /// who it is and said whether it trusts this board, or `timeout`: call it off the main thread.
     public static func open(server: URL, token: String, host: HostRecord, hostKey: Data, board: Board, carrying: Carrying = .core,
                             transports: [HostTransport]? = nil, timeout: Double = 15, took: ((String) -> Void)? = nil) -> Opened {
-        open(host: host, hostKey: hostKey, board: board, carrying: carrying, transports: transports ?? self.transports(server: server, token: token),
+        open(host: host, hostKey: hostKey, board: board, carrying: carrying, transports: transports ?? self.transports(),
              timeout: timeout, took: took) { ticket(server: server, token: token, host: host.id) }
-    }
-
-    /// As before transports: the host's `addresses` directly, then the relay (pilots, end-to-end tests).
-    public static func open(server: URL, token: String, host: UUID, hostKey: Data, board: Board, carrying: Carrying = .core,
-                            addresses: [String] = [], timeout: Double = 15, took: ((String) -> Void)? = nil) -> Opened {
-        let transports: [HostTransport] = (addresses.isEmpty ? [] : [DirectTransport()]) + [RelayTransport(server: server, token: token)]
-        return open(server: server, token: token, host: HostRecord(id: host, addresses: addresses), hostKey: hostKey, board: board,
-                    carrying: carrying, transports: transports, timeout: timeout, took: took)
     }
 
     /// Dials every transport that is ready and not skipped at once, runs one handshake per
     /// stream, and keeps the first the host answers on (trusted or pending); the others are
-    /// closed, their tickets wasted. `ticket` gives one ticket, asked once per attempt that needs it.
+    /// closed, their tickets wasted. `ticket` gives one ticket, asked once per attempt.
     static func open(host: HostRecord, hostKey: Data, board: Board, carrying: Carrying, transports: [HostTransport], timeout: Double,
                      took: ((String) -> Void)?, ticket: @escaping @Sendable () -> Data?) -> Opened {
         // Boards, vault and ports ride lanes of one `bus` channel; a host too old for it, a channel each.
@@ -159,12 +139,8 @@ public enum HostChannel {
         let race = Race(count: ready.count)
         for (index, transport) in ready.enumerated() {
             Thread.detachNewThread {
-                var pass: Data?
-                if transport.needsTicket {
-                    // None: the host is offline or the server slow, which says nothing of this transport.
-                    guard let given = ticket() else { return race.finish(index, .failed) }
-                    pass = given
-                }
+                // None: the host is offline or the server slow, which says nothing of this transport.
+                guard let pass = ticket() else { return race.finish(index, .failed) }
                 guard let line = transport.dial(host, timeout: timeout) else {
                     unreachable.note(host.id, transport.id)
                     return race.finish(index, .failed)
@@ -403,20 +379,6 @@ public enum HostChannel {
 
     // MARK: Lines
 
-    /// A WebSocket on the account server's relay, which pairs it with one the host opens.
-    static func relayed(server: URL, token: String, host: UUID) -> Line? {
-        guard var components = URLComponents(url: server.appendingPathComponent("v1/hosts/\(host.uuidString)/connect"),
-                                             resolvingAgainstBaseURL: false) else { return nil }
-        components.scheme = components.scheme == "http" ? "ws" : "wss"
-        guard let url = components.url else { return nil }
-        var request = URLRequest(url: url)
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        let task = URLSession.shared.webSocketTask(with: request)
-        task.resume()
-        return Line(send: { send($0, on: task, timeout: $1) }, receive: { receive(on: task, timeout: $0) },
-                    close: { task.cancel(with: .goingAway, reason: nil) }, dispose: {})
-    }
-
     /// A pass for one connection, which the server also tells the host. Nil when the host is
     /// offline or the server is slow.
     static func ticket(server: URL, token: String, host: UUID) -> Data? {
@@ -543,31 +505,6 @@ public enum HostChannel {
         var bytes = Data(count: 12)
         withUnsafeBytes(of: counter.littleEndian) { bytes.replaceSubrange(0..<8, with: $0) }
         return try! ChaChaPoly.Nonce(data: bytes)
-    }
-
-    private static func send(_ data: Data, on task: URLSessionWebSocketTask, timeout: Double) -> Bool {
-        let done = DispatchSemaphore(value: 0)
-        let sent = Box(false)
-        task.send(.data(data)) { error in
-            sent.value = error == nil
-            done.signal()
-        }
-        return done.wait(timeout: .now() + timeout) == .success && sent.value
-    }
-
-    private static func receive(on task: URLSessionWebSocketTask, timeout: Double?) -> Data? {
-        let done = DispatchSemaphore(value: 0)
-        let received = Box<Data?>(nil)
-        task.receive { result in
-            if case .success(.data(let data)) = result { received.value = data }
-            done.signal()
-        }
-        if let timeout {
-            guard done.wait(timeout: .now() + timeout) == .success else { return nil }
-        } else {
-            done.wait()
-        }
-        return received.value
     }
 
     private static func writeAll(_ data: Data, to fd: Int32) -> Bool {

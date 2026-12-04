@@ -41,14 +41,6 @@ struct AccountControl: View {
     }
 }
 
-/// How a host is reached (a transport id), for its row and its stats; nil where that needs no word.
-func pathNote(_ path: String?) -> String? {
-    switch path {
-    case DirectTransport.id: L("Direct")
-    case RelayTransport.id: L("Relayed, slower")
-    default: nil
-    }
-}
 
 /// Asked once per account, before anything of this Mac is kept in it: what is kept, who can
 /// read it, and where it lands.

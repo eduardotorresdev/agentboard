@@ -121,15 +121,11 @@ struct Host: Codable, Equatable, Identifiable {
     var online: Bool
     /// Unix seconds; nil until it first came online.
     var lastSeen: Double?
-    /// Where a board may reach it directly, as "address:port"; a server that doesn't say has none.
-    var directAddresses: [String]?
-    var addresses: [String] { directAddresses ?? [] }
     /// What each transport needs to reach it, by transport id; older hosts register none.
     var paths: [String: HostPath]?
 
     enum CodingKeys: String, CodingKey {
         case id, name, platform, version, online, paths
-        case directAddresses = "addresses"
         case publicKey = "public_key"
         case lastSeen = "last_seen"
     }
@@ -424,9 +420,6 @@ final class AccountStore {
         }
     }
 
-    /// Where a host may be reached directly: what it registered (another in tests).
-    @ObservationIgnored var directAddresses: (Host) -> [String] = { $0.addresses }
-
     /// A key (base64) as people compare it, the same way the host prints its own and each
     /// board's: see `HostChannel.fingerprint`.
     nonisolated static func fingerprint(of key: String) -> String {
@@ -438,7 +431,7 @@ final class AccountStore {
     func channel(to host: UUID) -> (server: URL, token: String, key: Data, host: HostRecord, board: HostChannel.Board)? {
         guard let token, let board, let known = hosts.first(where: { $0.id == host }), known.online,
               let pin = pins[host], pin.key == known.publicKey, let key = Data(base64Encoded: pin.key) else { return nil }
-        return (server, token, key, HostRecord(id: host, addresses: directAddresses(known), paths: known.paths ?? [:]), board)
+        return (server, token, key, HostRecord(id: host, paths: known.paths ?? [:]), board)
     }
 
     /// Whether `host`, as it is pinned, ever let this Mac in.
