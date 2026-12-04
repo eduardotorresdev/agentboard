@@ -141,7 +141,7 @@ struct Sidebar: View {
         if let host = worktree.host {
             // Asked on its host; one that can't be reached says so when the removal fails.
             Task {
-                let work = try? await store.onHost(host) { _ in Git.pendingWork(at: worktree.path) }
+                let work = await store.pendingWork(worktree)
                 confirm(PendingRemoval(worktree: worktree, project: project, work: work ?? Git.PendingWork(changedFiles: 0, unpushedCommits: 0)))
             }
             return

@@ -1,0 +1,18 @@
+{
+  "answer" : {
+    "id" : "00000008-ABCD-4EF0-8A1B-000000000008",
+    "ok" : {
+      "entries" : [
+        {
+          "kind" : "folder",
+          "name" : "src"
+        },
+        {
+          "kind" : "file",
+          "name" : "a.txt",
+          "size" : 12
+        }
+      ]
+    }
+  }
+}

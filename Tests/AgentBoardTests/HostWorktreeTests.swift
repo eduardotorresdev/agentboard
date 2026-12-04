@@ -306,6 +306,7 @@ struct Rig {
         }
         // Not the home of whoever runs the tests.
         hosts.homes[host] = home.path
+        Intents.home = home.path
         projects = ProjectStore(databaseURL: folder.appendingPathComponent("board.sqlite"))
         projects.hosts = hosts
         let hosts = hosts, projects = projects

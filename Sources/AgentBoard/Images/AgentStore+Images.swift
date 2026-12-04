@@ -240,7 +240,23 @@ extension AgentStore {
         mediaNotes[file] = L("Fetching from \(host.name)…")
         Task {
             var note: String? = L("Couldn't fetch this from \(host.name).")
-            if let folder = await hostMediaFolder(),
+            if let asked = await intent("media.get", IntentArgs(hash: file), patience: HostFiles.patience(sending: limit)) {
+                switch asked {
+                // shortcut: the core takes ImageFiles.maximumBytes; a smaller `limit` is checked once the bytes are here.
+                case .failure(let error) where error.code == "tooLarge":
+                    note = L("Larger than \(limit / 1024 / 1024) MB: too large to bring from \(host.name).")
+                case .success(let got) where (got.data?.count ?? 0) > limit:
+                    note = L("Larger than \(limit / 1024 / 1024) MB: too large to bring from \(host.name).")
+                case .success(let got) where got.data != nil:
+                    let data = got.data ?? Data()
+                    let saved = await Task.detached {
+                        try? FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        return (try? data.write(to: destination, options: .atomic)) != nil
+                    }.value
+                    if saved { note = nil }
+                default: break
+                }
+            } else if let folder = await hostMediaFolder(),
                let ran = await run("sh", ["-c", Self.fetchScript, "sh", folder + "/" + file, String(limit)], bulk: true, patience: HostFiles.patience(sending: limit)) {
                 if ran.status == 3 {
                     note = L("Larger than \(limit / 1024 / 1024) MB: too large to bring from \(host.name).")

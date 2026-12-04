@@ -158,13 +158,26 @@ fn requests_encode_as_swift_does() {
         "addPostIt", "updatePostIt", "removePostIt", "writePostIt", "addImage", "updateImage", "removeImage", "dismissAttention", "answerQuestions", "answerQuestions_in_the_terminal", "deliver",
         "prompt", "deliverHeld", "deliver_to_one", "answerDecision_ok", "answerDecision_option", "answerDecision_useRecommended", "answerDecision_redirect",
         "createProject", "createProject_clone", "createWorktree", "addFileTree", "updateFileTree", "removeFileTree", "setImageGroup", "setImageGroup_new", "removeImageGroup",
-        "setSketch", "removeSketches",
+        "setSketch", "removeSketches", "intent_worktree.list", "intent_worktree.check", "intent_worktree.create", "intent_worktree.remove",
+        "intent_worktree.pendingWork", "intent_git.status", "intent_git.pull", "intent_git.commitAndPush", "intent_fs.list", "intent_fs.stat", "intent_fs.read",
+        "intent_fs.write", "intent_media.get",
     ];
     let requests: Vec<BoardRequest> = names.iter().map(|name| round_trip(&format!("request_{name}"))).collect();
-    assert_eq!(requests[names.len() - 2], BoardRequest::SetSketch(only(sketch())));
-    assert_eq!(requests[names.len() - 1], BoardRequest::RemoveSketches(only(vec![id(7), id(6)])));
-    assert_eq!(requests[names.len() - 5], BoardRequest::SetImageGroup(only(group())));
-    assert_eq!(requests[names.len() - 4], BoardRequest::SetImageGroup(only(ImageGroup { id: id(7), ..ImageGroup::new(Direction::Horizontal, "blue", vec![id(6)]) })));
+    let at = |name: &str| names.iter().position(|each| *each == name).unwrap();
+    assert_eq!(requests[at("setSketch")], BoardRequest::SetSketch(only(sketch())));
+    assert_eq!(requests[at("removeSketches")], BoardRequest::RemoveSketches(only(vec![id(7), id(6)])));
+    assert_eq!(requests[at("setImageGroup")], BoardRequest::SetImageGroup(only(group())));
+    let intent = |name: &str| match &requests[at(&format!("intent_{name}"))] {
+        BoardRequest::Intent { id: asked, intent, args } if *asked == id(8) && intent == name => args.clone(),
+        other => panic!("not the {name} intent: {other:?}"),
+    };
+    assert_eq!(intent("worktree.create"), IntentArgs { project: Some("/Users/me/shop".into()), origin: Some("git@github.com:me/shop.git".into()), branch: Some("fix-login".into()), base: Some("main".into()), ..Default::default() });
+    assert_eq!(intent("worktree.remove").force, Some(true));
+    assert_eq!(intent("fs.stat").paths, Some(vec!["/Users/me/shop/a.txt".to_string(), "/Users/me/shop/gone".into()]));
+    assert_eq!(intent("fs.read").range, Some(IntentRange { offset: 4, length: 8 }));
+    assert_eq!(intent("fs.write").data.map(|data| data.0), Some(b"hi".to_vec()));
+    assert_eq!(intent("media.get").hash.as_deref(), Some("a.png"));
+    assert_eq!(requests[at("setImageGroup_new")], BoardRequest::SetImageGroup(only(ImageGroup { id: id(7), ..ImageGroup::new(Direction::Horizontal, "blue", vec![id(6)]) })));
     let created = names.iter().position(|name| *name == "createProject").unwrap();
     assert_eq!(requests[created], BoardRequest::CreateProject { request: id(8), name: Some("shop".into()), clone: None });
     assert_eq!(requests[created + 1], BoardRequest::CreateProject { request: id(8), name: None, clone: Some("git@github.com:owner/shop.git".into()) });
@@ -204,9 +217,25 @@ fn events_encode_as_swift_does() {
     let names = [
         "cardAdded", "cardUpdated", "cardRemoved", "connections", "message", "runners", "runners_none", "toolCall", "postItAdded", "postItUpdated", "postItRemoved", "imageAdded", "imageUpdated",
         "imageRemoved", "attention", "held", "promptReturned", "elements", "decisions", "created", "created_refused", "fileTreeAdded", "fileTreeUpdated", "fileTreeRemoved", "imageGroups",
-        "sketch", "sketchesRemoved",
+        "sketch", "sketchesRemoved", "progress", "answer_check", "answer_status", "answer_pendingWork", "answer_list", "answer_media", "answer_error", "worktrees", "git",
     ];
     let events: Vec<BoardEvent> = names.iter().map(|name| round_trip(&format!("event_{name}"))).collect();
+    let at = |name: &str| &events[names.iter().position(|each| *each == name).unwrap()];
+    assert_eq!(at("progress"), &BoardEvent::Progress { id: id(8), progress: IntentProgress { step: "cloning".into(), share: Some(0.5) } });
+    let BoardEvent::Answer { id: answered, ok: Some(check), error: None } = at("answer_check") else { panic!("not an answer") };
+    assert_eq!(*answered, id(8));
+    assert_eq!((check.start.as_deref(), check.problem.as_deref(), check.result.as_deref()), (Some("remote"), Some("open"), Some("origin")));
+    let BoardEvent::Answer { ok: Some(work), .. } = at("answer_pendingWork") else { panic!("not an answer") };
+    assert_eq!((work.changed_files, work.unpushed_commits), (Some(4), Some(1)));
+    let BoardEvent::Answer { ok: Some(listed), .. } = at("answer_list") else { panic!("not an answer") };
+    assert_eq!(listed.entries.as_ref().unwrap()[1], IntentEntry { name: "a.txt".into(), kind: "file".into(), size: Some(12) });
+    let BoardEvent::Answer { ok: Some(media), .. } = at("answer_media") else { panic!("not an answer") };
+    assert_eq!((media.data.clone().map(|data| data.0), media.local_path.as_deref()), (Some(vec![0, 1, 250]), Some("/data/images/a.png")));
+    assert_eq!(at("answer_error"), &BoardEvent::Answer { id: id(8), ok: None, error: Some(IntentError { code: "failed".into(), message: "fatal: not a git repository".into() }) });
+    let BoardEvent::Worktrees { project, worktrees } = at("worktrees") else { panic!("not worktrees") };
+    assert_eq!((project.as_str(), worktrees[1].branch.clone()), ("/Users/me/shop", None));
+    let BoardEvent::Git { status, .. } = at("git") else { panic!("not git") };
+    assert_eq!((status.branch.as_deref(), status.changed), (Some("main"), Some(1)));
     assert_eq!(events[0], BoardEvent::CardAdded(only(runner())));
     assert_eq!(events[3], BoardEvent::Connections(only(lines())));
     let BoardEvent::Runners(Unlabelled { value: report }) = &events[5] else { panic!("not a report") };

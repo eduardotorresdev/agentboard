@@ -1,0 +1,11 @@
+{
+  "intent" : {
+    "args" : {
+      "force" : true,
+      "project" : "\/Users\/me\/shop",
+      "worktree" : "\/Users\/me\/shop-fix"
+    },
+    "id" : "00000008-ABCD-4EF0-8A1B-000000000008",
+    "intent" : "worktree.remove"
+  }
+}

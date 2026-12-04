@@ -28,6 +28,7 @@ mod file_tree;
 mod image_card;
 mod image_group;
 mod image_tools;
+pub mod intents;
 mod layout_tools;
 mod l10n;
 mod orchestrator;
@@ -47,7 +48,10 @@ mod video_files;
 mod worktree_tools;
 
 pub use attention::{AgentQuestion, AttentionRequest, QuestionOption, Reason};
-pub use board_protocol::{now, only, BoardEvent, BoardRequest, BoardState, RunnerReport, Unlabelled, WireToolResult};
+pub use board_protocol::{
+    now, only, BoardEvent, BoardRequest, BoardState, IntentArgs, IntentEntry, IntentError, IntentProgress, IntentRange, IntentResult,
+    IntentWorktree, RunnerReport, Unlabelled, WireToolResult,
+};
 pub use card_database::CardDatabase;
 pub use decision::{Answer, Ask, Card as DecisionCard, Decision, Evidence, Pin, State as DecisionState, Variant};
 pub use cards::{default_organization, AgentRecord, ElementInfo, RunnerSpec};

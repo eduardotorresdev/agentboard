@@ -515,6 +515,39 @@ public final class Orchestrator: CoreService {
         case .streamTicket(let card):
             // Only boards reach the core: a remote one through a channel its host trusted.
             board.send(BoardEvent.streamTicket(card: card, port: streams?.port, token: streams?.token).encoded)
+        case .intent(let id, let intent, let args):
+            perform(id, intent, args, for: board)
+        }
+    }
+
+    /// Does an intent off the main thread and answers the board that asked; one that changes a
+    /// project's worktrees or a worktree's git tells every board (`worktrees`, `git`).
+    private func perform(_ id: UUID, _ intent: String, _ args: IntentArgs, for board: CoreBoard) {
+        let dataFolder = dataFolder
+        Task {
+            let outcome = await Task.detached { () -> (Result<IntentResult, IntentError>, BoardEvent?) in
+                do {
+                    let result = try Intents.perform(intent, args, dataFolder: dataFolder)
+                    var pushed: BoardEvent?
+                    switch intent {
+                    case "worktree.create", "worktree.remove":
+                        if let project = args.project, let listed = try? Intents.perform("worktree.list", args, dataFolder: dataFolder).worktrees {
+                            pushed = .worktrees(project: project, worktrees: listed)
+                        }
+                    case "git.pull", "git.commitAndPush":
+                        if let worktree = args.worktree { pushed = .git(worktree: worktree, status: Intents.status(of: worktree)) }
+                    default: break
+                    }
+                    return (.success(result), pushed)
+                } catch {
+                    return (.failure(Intents.wire(error)), nil)
+                }
+            }.value
+            switch outcome.0 {
+            case .success(let result): board.send(BoardEvent.answer(id: id, ok: result, error: nil).encoded)
+            case .failure(let error): board.send(BoardEvent.answer(id: id, ok: nil, error: error).encoded)
+            }
+            if let pushed = outcome.1 { broadcast(pushed) }
         }
     }
 

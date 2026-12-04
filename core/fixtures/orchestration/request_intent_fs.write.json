@@ -1,0 +1,10 @@
+{
+  "intent" : {
+    "args" : {
+      "data" : "aGk=",
+      "path" : "\/Users\/me\/shop\/a.txt"
+    },
+    "id" : "00000008-ABCD-4EF0-8A1B-000000000008",
+    "intent" : "fs.write"
+  }
+}

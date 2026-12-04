@@ -122,10 +122,10 @@ final class ProjectTools {
                 projects.reload()
                 return .text("Created the worktree at \(created.path) on This Mac, on \(branch)." + (created.warning.map { " git reported: \(WorktreeDraft.cause(of: $0))" } ?? ""))
             }
-            let git = try await projects.gitHost(host)
-            let created = try await Git.blocking { try Git.createWorktree(branch: branch, in: repository, on: git) }
+            let created = try await projects.createWorktree(branch: branch, in: repository, on: host)
             _ = await projects.hostWorktree(at: created.path, branch: branch, on: host, in: project)
-            return .text("Created the worktree at \(created.path) on \(git.name), on \(branch)." + (created.warning.map { " git reported: \(WorktreeDraft.cause(of: $0))" } ?? ""))
+            let name = remoteHosts.first { $0.id == host }?.name ?? "the host"
+            return .text("Created the worktree at \(created.path) on \(name), on \(branch)." + (created.warning.map { " git reported: \(WorktreeDraft.cause(of: $0))" } ?? ""))
         } catch {
             return .error(WorktreeDraft.cause(of: error.localizedDescription))
         }
@@ -151,14 +151,8 @@ final class ProjectTools {
         }
         let worktree = found.worktree
         if arguments["force"] as? Bool != true {
-            let work: Git.PendingWork
-            if let host = worktree.host {
-                guard let asked = try? await projects.onHost(host, { _ in Git.pendingWork(at: path) }) else {
-                    return .error("Couldn't reach the worktree's host to check for unsaved work.")
-                }
-                work = asked
-            } else {
-                work = await Task.detached { Git.pendingWork(at: path) }.value
+            guard let work = await projects.pendingWork(worktree) else {
+                return .error("Couldn't reach the worktree's host to check for unsaved work.")
             }
             guard work.isEmpty else {
                 return .error("Kept it: it has \(work.changedFiles) changed file(s) and \(work.unpushedCommits) unpushed commit(s). Save them, or pass `force` to lose them.")

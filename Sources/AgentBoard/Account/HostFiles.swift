@@ -23,6 +23,9 @@ struct HostFiles: Sendable {
     /// sends more than `bulkBytes` goes there anyway), and it is waited for `patience` seconds
     /// (nil: `patience(sending:)`). Without one (tests), `run` as it is.
     var carry: (@Sendable (_ executable: String, _ arguments: [String], _ input: Data?, _ bulk: Bool, _ patience: Double?) async -> CoreClient.Ran?)?
+    /// Asks the host's core an intent (docs/bus.md); nil back when it predates intents, and the
+    /// programs above do it. Without one (tests), always the programs.
+    var intent: (@Sendable (_ intent: String, _ args: IntentArgs) async -> Result<IntentResult, IntentError>?)?
 
     /// Past this, bytes travel on a connection of their own.
     static let bulkBytes = 256 * 1024
@@ -57,6 +60,10 @@ struct HostFiles: Sendable {
     /// The folder's entries, hidden ones too, and whether each is a folder (links followed, as
     /// on this Mac); nil when it can't be listed. One program per folder, however many entries.
     func list(_ folder: String) async -> [(name: String, isFolder: Bool)]? {
+        if let asked = await intent?("fs.list", IntentArgs(path: folder, depth: 1)) {
+            guard case .success(let listed) = asked, let entries = listed.entries else { return nil }
+            return entries.filter { $0.kind != "missing" }.map { ($0.name, $0.kind == "folder") }
+        }
         // -p ends a folder's name with a slash. A dangling link fails ls but still lists the rest.
         guard let ran = await run("ls", ["-1ApL", "--", folder], nil), ran.status == 0 || !ran.output.isEmpty else { return nil }
         // shortcut: a name with a line break in it reads as two entries; list with `find -print0` if that ever matters.
@@ -68,29 +75,43 @@ struct HostFiles: Sendable {
     /// The file's first `limit` + 1 bytes at most, as they are: more than `limit` back means the
     /// file is larger. Nil when it can't be read.
     func read(_ path: String, limit: Int) async -> Data? {
+        if limit < Intents.readLimit, let asked = await intent?("fs.read", IntentArgs(path: path, range: IntentRange(offset: 0, length: limit + 1))) {
+            guard case .success(let read) = asked else { return nil }
+            return read.data ?? Data()
+        }
         guard let ran = await carried("head", ["-c", String(limit + 1), "--", path], bulk: limit > Self.bulkBytes, patience: Self.patience(sending: limit)),
               ran.status == 0 else { return nil }
         return ran.output
     }
 
     func exists(_ path: String) async -> Bool {
-        await run("test", ["-f", path], nil)?.status == 0
+        if let kind = await kind(of: path) { return kind == "file" }
+        return await run("test", ["-f", path], nil)?.status == 0
     }
 
     func isFolder(_ path: String) async -> Bool {
-        await run("test", ["-d", path], nil)?.status == 0
+        if let kind = await kind(of: path) { return kind == "folder" }
+        return await run("test", ["-d", path], nil)?.status == 0
+    }
+
+    /// `file`, `folder` or `missing` by `fs.stat`; nil when the core predates intents.
+    private func kind(of path: String) async -> String? {
+        guard let asked = await intent?("fs.stat", IntentArgs(paths: [path])) else { return nil }
+        return (try? asked.get())?.entries?.first?.kind ?? "missing"
     }
 
     /// Writes `data` to `path`, making its folder first.
     func write(_ data: Data, to path: String) async -> Bool {
-        await run("sh", ["-c", "mkdir -p \"$(dirname \"$1\")\" && cat > \"$1\"", "sh", path], data)?.status == 0
+        if let asked = await intent?("fs.write", IntentArgs(path: path, data: data)) { return (try? asked.get()) != nil }
+        return await run("sh", ["-c", "mkdir -p \"$(dirname \"$1\")\" && cat > \"$1\"", "sh", path], data)?.status == 0
     }
 
     /// Writes `data` to `path` in pieces no larger than `piece` bytes, so a large file never
     /// rides one `run`; it shows at `path` only once whole.
     /// `progress` hears the share written so far after each piece.
     func write(_ data: Data, to path: String, piece: Int, progress: (Double) -> Void = { _ in }) async -> Bool {
-        guard data.count > piece else { return await write(data, to: path) }
+        // shortcut: an intent carries the whole file inline until `bulk` streams it (docs/bus.md, step 3); pieces past the read limit.
+        guard data.count > piece, intent == nil || data.count > Intents.readLimit else { return await write(data, to: path) }
         let partial = path + ".part"
         var offset = 0
         while offset < data.count {

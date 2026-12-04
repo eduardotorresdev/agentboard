@@ -87,6 +87,9 @@ public enum BoardRequest: Codable, Sendable {
     case servesStreams(port: Int, token: String)
     /// Asks how to reach a card's stream: answered to this board alone with `streamTicket`.
     case streamTicket(card: UUID)
+    /// Asks the core to do `intent` (docs/bus.md, "Intents") where the files are: answered to
+    /// this board alone with `answer`, with `progress` on the way for long work. Version 11.
+    case intent(id: UUID, intent: String, args: IntentArgs)
 }
 
 /// Core → board.
@@ -141,6 +144,14 @@ public enum BoardEvent: Codable, Sendable {
     /// The answer to `createProject` or `createWorktree`, to the board that asked: the folder
     /// made, or why not.
     case created(request: UUID, path: String?, error: String?)
+    /// How far intent `id` got, to the board that asked.
+    case progress(id: UUID, progress: IntentProgress)
+    /// The answer to intent `id`, to the board that asked: what it gave, or why not.
+    case answer(id: UUID, ok: IntentResult?, error: IntentError?)
+    /// The worktrees of the project at `project` changed: all of them, as the core lists them.
+    case worktrees(project: String, worktrees: [IntentWorktree])
+    /// A worktree's branch, ahead/behind or changed count moved.
+    case git(worktree: String, status: IntentResult)
 }
 
 /// What a board gets with its welcome.

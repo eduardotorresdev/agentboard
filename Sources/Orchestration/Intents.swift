@@ -1,0 +1,198 @@
+import Foundation
+
+/// What a core does for an intent (docs/bus.md, "Intents"), on its own machine. Blocking: run
+/// it off the main thread. The Rust core does the same (core/crates/orchestration/src/intents.rs).
+package enum Intents {
+    /// Where clones of other machines' projects go: `<home>/agentboard/projects`. Tests point it elsewhere.
+    nonisolated(unsafe) package static var home = NSHomeDirectory()
+
+    package static func perform(_ intent: String, _ args: IntentArgs, dataFolder: URL) throws -> IntentResult {
+        switch intent {
+        case "worktree.list":
+            guard let repository = try repository(args, making: false) else { return IntentResult(worktrees: []) }
+            guard let listed = Git.worktrees(at: repository, cancellable: false) else { throw failed("\(repository) isn't a git repository.") }
+            return IntentResult(path: repository, worktrees: listed.map { IntentWorktree(path: $0.path, branch: $0.branch) })
+        case "worktree.check":
+            let name = try required(args.name, "name")
+            guard let repository = try repository(args, making: false) else {
+                // No clone yet: what `worktree.create` will make, judged by the name alone.
+                let branch = args.branch ?? slug(name)
+                let folder = usualClone(of: try required(args.project, "project"))
+                return IntentResult(branch: branch, folder: Git.worktreeLocation(for: branch, in: folder).path, start: "new")
+            }
+            return check(name, slug: args.branch, in: repository)
+        case "worktree.create":
+            let branch = try required(args.branch, "branch")
+            guard !branch.hasPrefix("-"), Git.isValidBranchName(branch) else { throw invalid("“\(branch)” isn't a valid branch name.") }
+            guard let repository = try repository(args, making: true) else { throw invalid("The project isn't on this machine.") }
+            let isClone = repository != args.project
+            if isClone { try Git.run(["-C", repository, "fetch", "origin"]) }
+            var start: Git.WorktreeStart?
+            if let base = args.base, case .newBranch = Git.worktreeStart(for: branch, in: repository) { start = .newBranch(from: base) }
+            let made = try Git.createWorktree(branch: branch, in: repository, start: start, fromOrigin: isClone)
+            return IntentResult(path: made.path, branch: branch, warning: made.warning)
+        case "worktree.remove":
+            let worktree = try required(args.worktree, "worktree")
+            guard let repository = try repository(args, making: false) else { throw invalid("The project isn't on this machine.") }
+            try Git.removeWorktree(at: worktree, from: repository, force: args.force ?? false)
+            return IntentResult()
+        case "worktree.pendingWork":
+            let pending = Git.pendingWork(at: try required(args.worktree, "worktree"))
+            return IntentResult(changedFiles: pending.changedFiles, unpushedCommits: pending.unpushedCommits)
+        case "git.status":
+            return status(of: try required(args.worktree, "worktree"))
+        case "git.pull":
+            let worktree = try required(args.worktree, "worktree")
+            return IntentResult(result: try Git.run(["-C", worktree, "pull", "--ff-only"]).trimmingCharacters(in: .whitespacesAndNewlines))
+        case "git.commitAndPush":
+            try Git.commitAndPush(at: try required(args.worktree, "worktree"), message: try required(args.message, "message"))
+            return IntentResult(result: "pushed")
+        case "fs.list":
+            // shortcut: one level whatever `depth` says; the file tree asks folder by folder.
+            let path = try required(args.path, "path")
+            guard let names = try? FileManager.default.contentsOfDirectory(atPath: path) else { throw failed("Couldn't read \(path).") }
+            return IntentResult(entries: names.sorted().map { entry(($0 as NSString), at: path + "/" + $0) })
+        case "fs.stat":
+            return IntentResult(entries: try required(args.paths, "paths").map { entry($0 as NSString, at: $0, named: $0) })
+        case "fs.read":
+            let path = try required(args.path, "path")
+            guard let handle = FileHandle(forReadingAtPath: path) else { throw failed("Couldn't read \(path).") }
+            defer { try? handle.close() }
+            try handle.seek(toOffset: UInt64(max(args.range?.offset ?? 0, 0)))
+            let data = try handle.read(upToCount: min(args.range?.length ?? readLimit, readLimit)) ?? Data()
+            return IntentResult(data: data)
+        case "fs.write":
+            let path = try required(args.path, "path")
+            let url = URL(fileURLWithPath: path)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try (args.data ?? Data()).write(to: url, options: .atomic)
+            return IntentResult()
+        case "media.get":
+            let file = try required(args.hash, "hash")
+            // A plain name inside the pictures folder, never a path out of it.
+            guard !file.isEmpty, file != ".", file != "..", (file as NSString).lastPathComponent == file else { throw invalid("No such picture.") }
+            let url = ImageFiles.url(of: file, in: dataFolder)
+            guard let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int else { throw failed("No such picture.") }
+            guard size <= ImageFiles.maximumBytes else { throw IntentError(code: "tooLarge", message: "Larger than \(ImageFiles.maximumBytes / 1024 / 1024) MB.") }
+            return IntentResult(data: try Data(contentsOf: url), localPath: url.path)
+        default:
+            throw IntentError(code: "unknown", message: "This core can't do “\(intent)”.")
+        }
+    }
+
+    /// The most `fs.read` answers with at once, until `bulk` streams it (docs/bus.md, step 3).
+    package static let readLimit = 16 * 1024 * 1024
+
+    /// The project on this machine: its own folder when no `origin` is given (the board's own
+    /// machine); else this machine's clone of `origin`, as `GitHost` kept it (made when `making`;
+    /// nil when missing).
+    package static func repository(_ args: IntentArgs, making: Bool) throws -> String? {
+        let project = try required(args.project, "project")
+        let isHere = FileManager.default.fileExists(atPath: project + "/.git")
+        guard let origin = args.origin else { return isHere ? project : nil }
+        let usual = usualClone(of: project), other = usual + "-" + Git.shortHash(of: Git.normalized(origin))
+        for folder in [usual, other] where FileManager.default.fileExists(atPath: folder) {
+            if Git.originURL(of: folder).map(Git.normalized) == Git.normalized(origin) { return folder }
+        }
+        guard making else { return nil }
+        let clone = FileManager.default.fileExists(atPath: usual) ? other : usual
+        try FileManager.default.createDirectory(atPath: (clone as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        try Git.run(["clone", "--", origin, clone])
+        return clone
+    }
+
+    static func usualClone(of project: String) -> String {
+        home + "/agentboard/projects/" + URL(fileURLWithPath: project).lastPathComponent
+    }
+
+    /// `worktree.check`: the branch and folder for `name`. The name itself when a branch has
+    /// exactly that name; otherwise `slug` (the board's, else this core's) numbered past folders
+    /// and branches already taken, compared ignoring case as the volume may. `problem` is a
+    /// code the board words: `open` (in `path`), `exists`, `noCommits`, `tooMany`.
+    package static func check(_ name: String, slug given: String?, in repository: String) -> IntentResult {
+        let locals = (Git.refs("refs/heads/", in: repository) ?? []).map { String($0.dropFirst("refs/heads/".count)) }
+        let open = Git.worktrees(at: repository) ?? []
+        let same = { (a: String, b: String) in a.caseInsensitiveCompare(b) == .orderedSame }
+        func answer(_ branch: String, _ start: Git.WorktreeStart, problem: String? = nil, path: String? = nil) -> IntentResult {
+            var result = IntentResult(path: path, branch: branch, folder: Git.worktreeLocation(for: branch, in: repository).path, problem: problem)
+            switch start {
+            case .existingBranch: result.start = "existing"
+            case .remoteBranch(let remote): result.start = "remote"; result.result = remote
+            case .newBranch(let base): result.start = "new"; result.result = base
+            }
+            return result
+        }
+        if Git.isValidBranchName(name) {
+            let start = Git.worktreeStart(for: name, in: repository)
+            if case .newBranch = start {} else {
+                if let other = open.first(where: { $0.branch.map { same($0, name) } ?? false }) {
+                    return answer(name, start, problem: "open", path: other.path)
+                }
+                if FileManager.default.fileExists(atPath: Git.worktreeLocation(for: name, in: repository).path) {
+                    return answer(name, start, problem: "exists")
+                }
+                return answer(name, start)
+            }
+        }
+        let base = (given ?? slug(name)).isEmpty ? "worktree" : (given ?? slug(name))
+        guard Git.headCommit(in: repository) != nil else { return answer(base, .newBranch(from: nil), problem: "noCommits") }
+        for number in 1 ... 99 {
+            let branch = number == 1 ? base : "\(base)-\(number)"
+            // Taken: a folder there, or a branch with this name, inside it ("x/y"), or holding it ("x" for "x/y").
+            let clashes = locals.contains { same($0, branch) || $0.lowercased().hasPrefix(branch.lowercased() + "/") || branch.lowercased().hasPrefix($0.lowercased() + "/") }
+            guard !clashes, !FileManager.default.fileExists(atPath: Git.worktreeLocation(for: branch, in: repository).path),
+                  Git.isValidBranchName(branch) else { continue }
+            let start = Git.worktreeStart(for: branch, in: repository)
+            guard case .newBranch = start else { continue }
+            return answer(branch, start)
+        }
+        return answer(base, .newBranch(from: nil), problem: "tooMany")
+    }
+
+    /// "Fix the Login redirect!" → "fix-the-login-redirect"; other scripts are transliterated
+    /// ("Исправить вход" → "ispravit-vhod"). Empty when nothing usable is left (emoji only).
+    package static func slug(_ name: String) -> String {
+        let latin = name.applyingTransform(StringTransform("Any-Latin; Latin-ASCII; Lower"), reverse: false) ?? name.lowercased()
+        var slug = ""
+        // Whole words only, up to 60 characters.
+        for word in latin.split(whereSeparator: { !($0.isASCII && ($0.isLetter || $0.isNumber)) }) {
+            let next = slug.isEmpty ? String(word) : slug + "-" + word
+            if next.count > 60 { return slug.isEmpty ? String(word.prefix(60)) : slug }
+            slug = next
+        }
+        return slug
+    }
+
+    /// `git.status`: the branch (nil when detached), how far it is from its upstream, and how
+    /// many files changed.
+    package static func status(of worktree: String) -> IntentResult {
+        let branch = (try? Git.run(["-C", worktree, "symbolic-ref", "--quiet", "--short", "HEAD"], cancellable: false))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let counts = (try? Git.run(["-C", worktree, "rev-list", "--left-right", "--count", "HEAD...@{upstream}"], cancellable: false))?
+            .split(whereSeparator: \.isWhitespace).compactMap { Int($0) }
+        let changed = (try? Git.run(["-C", worktree, "status", "--porcelain"], cancellable: false))?.split(separator: "\n").count
+        return IntentResult(branch: branch?.isEmpty == false ? branch : nil, ahead: counts?.first ?? 0,
+                            behind: counts?.dropFirst().first ?? 0, changed: changed ?? 0)
+    }
+
+    private static func entry(_ name: NSString, at path: String, named shown: String? = nil) -> IntentEntry {
+        var isFolder: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isFolder) else { return IntentEntry(name: shown ?? name as String, kind: "missing") }
+        let size = isFolder.boolValue ? nil : (try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? Int
+        return IntentEntry(name: shown ?? name as String, kind: isFolder.boolValue ? "folder" : "file", size: size)
+    }
+
+    private static func required<T>(_ value: T?, _ name: String) throws -> T {
+        guard let value else { throw invalid("Missing “\(name)”.") }
+        return value
+    }
+
+    private static func invalid(_ message: String) -> IntentError { IntentError(code: "invalid", message: message) }
+    private static func failed(_ message: String) -> IntentError { IntentError(code: "failed", message: message) }
+
+    /// What a thrown error says on the wire.
+    package static func wire(_ error: Error) -> IntentError {
+        if let error = error as? IntentError { return error }
+        return IntentError(code: "failed", message: (error as? GitError)?.message ?? error.localizedDescription)
+    }
+}

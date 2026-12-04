@@ -54,7 +54,8 @@ impl Versions {
 /// 9: decisions (`BoardEvent.decisions`, `BoardRequest.answerDecision`).
 /// 10: nothing new on the wire: the tools changed (removing board elements, `image_read` with the user's marks), so an older core is
 /// replaced; `deliver` may name one agent (`to`).
-pub const VERSION: i64 = 10;
+/// 11: intents (`BoardRequest::Intent`, answered with `Answer`) and the pushed `worktrees` and `git` events (docs/bus.md).
+pub const VERSION: i64 = 11;
 pub const OLDEST: i64 = 2;
 pub const VERSIONS: Versions = Versions { version: VERSION, oldest: OLDEST };
 
