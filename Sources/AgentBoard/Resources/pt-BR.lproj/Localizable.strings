@@ -742,7 +742,6 @@
 "Zen" = "Zen";
 "Updating…" = "Atualizando…";
 "Update failed, try again" = "Falhou, tentar de novo";
-"Update available" = "Atualização disponível";
 "Couldn't download the new version." = "Não foi possível baixar a nova versão.";
 "Couldn't open the downloaded version." = "Não foi possível abrir a versão baixada.";
 "The downloaded version isn't signed properly." = "A versão baixada não está assinada corretamente.";
@@ -924,7 +923,8 @@
 "Diamond" = "Losango";
 "Triangle" = "Triângulo";
 "Star" = "Estrela";
-"Checking…" = "Verificando…";
-"Up to date (%@)" = "Atualizado (%@)";
-"Check for updates (%@)" = "Procurar atualização (%@)";
-"Looks for a newer version now and installs it if there is one; agents keep running." = "Procura agora uma versão nova e instala se houver; os agentes continuam rodando.";
+"New update" = "Nova atualização";
+"Installs version %@ and reopens; agents keep running." = "Instala a versão %@ e reabre; os agentes continuam rodando.";
+"Check for Updates…" = "Procurar Atualizações…";
+"You're up to date" = "Você está na versão mais nova";
+"Version %@ is the newest." = "A versão %@ é a mais recente.";

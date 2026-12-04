@@ -66,7 +66,15 @@ struct AgentBoardApp: App {
                 .tint(Theme.accent)
         }
         // ⌘N makes a worktree (see ContentView's shortcuts), not a second window.
-        .commands { CommandGroup(replacing: .newItem) {} }
+        .commands {
+            CommandGroup(replacing: .newItem) {}
+            if AppUpdate.checks {
+                CommandGroup(after: .appInfo) {
+                    Button(L("Check for Updates…")) { Task { await AppUpdate.shared.checkFromMenu() } }
+                        .disabled(AppUpdate.shared.state == .installing)
+                }
+            }
+        }
     }
 }
 

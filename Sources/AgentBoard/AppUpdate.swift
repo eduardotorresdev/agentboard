@@ -77,6 +77,17 @@ final class AppUpdate {
         return (tagged, dmg)
     }
 
+    /// The app menu's "Check for Updates…": installs a newer release straight away, or says
+    /// this one is the newest.
+    func checkFromMenu() async {
+        await check()
+        if case .available = state { install(); return }
+        let alert = NSAlert()
+        alert.messageText = L("You're up to date")
+        alert.informativeText = L("Version \(Self.current) is the newest.")
+        alert.runModal()
+    }
+
     func install() {
         guard let release = last, let team = Self.team,
               let script = Bundle.module.url(forResource: "update", withExtension: "sh") else { return }
