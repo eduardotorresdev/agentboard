@@ -15,6 +15,10 @@ public final class CoreLink {
     private var closed = false
     private var lostSince: Date?
     private var reportedDown = false
+    /// The client lost last, while it may still resume (protocol 12): `onLost` waits until it doesn't.
+    private var resumable: CoreClient?
+    private var backoff: Double?
+    private var wake: CheckedContinuation<Void, Never>?
 
     /// Called on each connection, the first and every one after a loss, with the core's state
     /// and the requests still waiting to go (sent right after this returns).
@@ -24,13 +28,18 @@ public final class CoreLink {
     public var onDown: (() -> Void)?
     /// Called at once on each loss: what was asked on the lost connection will never be answered.
     public var onLost: (() -> Void)?
+    /// Called instead of `onConnect` when the line came back and picked up where it was: only
+    /// what it missed came over, and the requests sent on the lost line that got no answer
+    /// should go again (the core answers each request id once).
+    public var onResumed: ((CoreClient) -> Void)?
     /// Called when the core answering speaks no protocol version this build does (another
     /// build's), with the ones it speaks; connecting goes on, for when it is replaced.
     public var onIncompatible: ((CoreProtocol.Versions) -> Void)?
     /// How long a loss may last before `onDown`.
     public var patience: Double = 10
-    /// How long between attempts to reconnect.
-    public var retryInterval: Double = 0.25
+    /// How long before the first attempt to reconnect; each failed one doubles it, up to `retryLimit`.
+    public var retryInterval: Double = 0.5
+    public var retryLimit: Double = 30
 
     /// `connect` finds or launches a core; it blocks, and runs off the main thread.
     public init(connect: @escaping @Sendable () -> Result<CoreClient, CoreClient.Failure>) {
@@ -79,6 +88,19 @@ public final class CoreLink {
         reconnect()
     }
 
+    /// The network changed or the Mac woke: tries again at once, from the shortest wait.
+    public func networkChanged() {
+        backoff = nil
+        // The line may be dead without knowing it yet: drop it and resume on the new network.
+        if let client, client.canResume { return client.dropLine() }
+        if let wake {
+            self.wake = nil
+            wake.resume()
+        } else if client == nil {
+            reconnect()
+        }
+    }
+
     /// Hangs up for good, as a board that quits.
     public func close() {
         closed = true
@@ -98,6 +120,7 @@ public final class CoreLink {
         let state = client.serviceState.flatMap(BoardState.init) ?? BoardState(cards: [], connections: [], runners: RunnerReport())
         self.client = client
         lostSince = nil
+        backoff = nil
         reportedDown = false
         reportedIncompatible = nil
         client.onDisconnect = { [weak self, weak client] in
@@ -106,8 +129,19 @@ public final class CoreLink {
         }
         let waiting = pending
         pending.removeAll()
-        onConnect?(client, state, waiting)
-        client.onBoardEvent { [weak self] event in DispatchQueue.main.async { self?.onEvent?(event) } }
+        let lostOne = resumable
+        resumable = nil
+        if let lostOne, lostOne === client, client.resumed {
+            onResumed?(client)
+        } else {
+            if let lostOne {
+                if lostOne !== client { lostOne.giveUpResuming() }
+                onLost?()
+            }
+            onConnect?(client, state, waiting)
+            // A resumed client keeps its handler: a new one would forget the lists its deltas build on.
+            client.onBoardEvent { [weak self] event in DispatchQueue.main.async { self?.onEvent?(event) } }
+        }
         waiting.forEach(client.send)
     }
 
@@ -120,9 +154,10 @@ public final class CoreLink {
     }
 
     private func lost() {
+        let old = client
         client = nil
         lostSince = lostSince ?? Date()
-        onLost?()
+        if let old, old.canResume { resumable = old } else { onLost?() }
         reconnect()
     }
 
@@ -130,8 +165,9 @@ public final class CoreLink {
         guard !connecting, client == nil, !closed else { return }
         connecting = true
         let connect = self.connect
+        let old = resumable
         Task {
-            let found = await Task.detached(priority: .userInitiated, operation: { connect() }).value
+            let found = await Task.detached(priority: .userInitiated, operation: { CoreClient.$resuming.withValue(old) { connect() } }).value
             connecting = false
             switch found {
             case .success(let client): return adopt(client)
@@ -142,7 +178,15 @@ public final class CoreLink {
                 reportedDown = true
                 onDown?()
             }
-            try? await Task.sleep(for: .seconds(retryInterval))
+            let wait = min(backoff ?? retryInterval, retryLimit)
+            backoff = wait * 2
+            await withCheckedContinuation { woken in
+                wake = woken
+                Task {
+                    try? await Task.sleep(for: .seconds(wait))
+                    if let woken = self.wake { self.wake = nil; woken.resume() }
+                }
+            }
             reconnect()
         }
     }

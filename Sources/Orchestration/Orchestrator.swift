@@ -64,6 +64,8 @@ public final class Orchestrator: CoreService {
     private var questionGraces = 0
     /// The board serving card streams, and how to reach them.
     private var streams: (board: CoreBoard, port: Int, token: String)?
+    /// The answers to the last intents, by id: one sent again after a board resumed is answered again, not done twice.
+    private var intentAnswers = Answers<Data>()
     private var toolCalls: [UUID: (board: CoreBoard, done: CheckedContinuation<ToolResult, Never>)] = [:]
     /// What each board of protocol 12 was last sent (see `BoardFeed`).
     var feeds: [CoreBoard: BoardFeed] = [:]
@@ -531,6 +533,11 @@ public final class Orchestrator: CoreService {
     /// Does an intent off the main thread and answers the board that asked; one that changes a
     /// project's worktrees or a worktree's git tells every board (`worktrees`, `git`).
     private func perform(_ id: UUID, _ intent: String, _ args: IntentArgs, for board: CoreBoard) {
+        switch intentAnswers.begin(id) {
+        case .running: return
+        case .answered(let answer): return board.send(answer)
+        case .new: break
+        }
         let dataFolder = dataFolder, home = home
         Task {
             let outcome = await Task.detached { () -> (Result<IntentResult, IntentError>, BoardEvent?) in
@@ -554,10 +561,12 @@ public final class Orchestrator: CoreService {
                     return (.failure(Intents.wire(error)), nil)
                 }
             }.value
-            switch outcome.0 {
-            case .success(let result): board.send(BoardEvent.answer(id: id, ok: result, error: nil).encoded)
-            case .failure(let error): board.send(BoardEvent.answer(id: id, ok: nil, error: error).encoded)
+            let answer = switch outcome.0 {
+            case .success(let result): BoardEvent.answer(id: id, ok: result, error: nil).encoded
+            case .failure(let error): BoardEvent.answer(id: id, ok: nil, error: error).encoded
             }
+            intentAnswers.finish(id, answer)
+            board.send(answer)
             if let pushed = outcome.1 { broadcast(pushed) }
         }
     }

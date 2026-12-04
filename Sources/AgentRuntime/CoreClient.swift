@@ -4,12 +4,14 @@ import Foundation
 /// The board's connection to the core: sends requests, and hands each session's output,
 /// snapshots and status to the `AgentSession` that mirrors it.
 public final class CoreClient: @unchecked Sendable {
-    private let socket: CoreSocket
+    private var _socket: CoreSocket
+    private var socket: CoreSocket { lock.withLock { _socket } }
     private let queue = DispatchQueue(label: "agentboard.core-client", qos: .userInitiated)
     private let lock = NSLock()
     private var mirrors: [UUID: Weak] = [:]
     private var _known: [UUID: SessionStatus] = [:]
-    private let welcomed = DispatchSemaphore(value: 0)
+    private var _welcomed = DispatchSemaphore(value: 0)
+    private var welcomed: DispatchSemaphore { lock.withLock { _welcomed } }
     private var welcome: CoreProtocol.Versions?
     private var _connected = true
     private var _service: Data?
@@ -19,6 +21,20 @@ public final class CoreClient: @unchecked Sendable {
     /// Programs run on the core's machine, waiting for their `ran`.
     private var runs: [UUID: CheckedContinuation<Ran?, Never>] = [:]
     private var _onHost: ((HostStats) -> Void)?
+    /// From protocol 12 (docs/bus.md step 4): the session the core gave this board, the last
+    /// event applied, whether the last welcome resumed it, each mirrored session's output offset,
+    /// and the `run`s to send again after resuming.
+    private var session: UUID?
+    private var lastSeq: UInt64 = 0
+    private var _resumed = false
+    private var offsets: [UUID: UInt64] = [:]
+    private var runRequests: [UUID: CoreRequest] = [:]
+    private var liveness = Liveness(now: MonotonicClock.now())
+    /// The time liveness is measured in, in seconds; tests set their own.
+    var clock: @Sendable () -> Double = { MonotonicClock.now() }
+
+    /// The client a reconnect may resume (`CoreLink`): `open` then reuses it instead of starting afresh.
+    @TaskLocal public static var resuming: CoreClient?
 
     /// Called on the main queue if the core goes away.
     public var onDisconnect: (() -> Void)?
@@ -35,9 +51,20 @@ public final class CoreClient: @unchecked Sendable {
     private struct Weak { weak var session: AgentSession? }
 
     private init(fd: Int32) {
-        socket = CoreSocket(fd: fd, queue: queue)
-        socket.onFrame = { [weak self] kind, payload in self?.received(kind, payload) }
-        socket.onClose = { [weak self] in self?.lost() }
+        _socket = CoreSocket(fd: fd, queue: queue)
+        bind(_socket)
+        scheduleLiveness()
+    }
+
+    private func bind(_ socket: CoreSocket) {
+        socket.onFrame = { [weak self, weak socket] kind, payload in
+            guard let self, self.socket === socket else { return }
+            self.received(kind, payload)
+        }
+        socket.onClose = { [weak self, weak socket] in
+            guard let self, self.socket === socket else { return }
+            self.lost()
+        }
     }
 
     /// Why `open` gave no connection.
@@ -82,10 +109,16 @@ public final class CoreClient: @unchecked Sendable {
     public static func open(on fd: Int32, timeout: Double = 10,
                             versions: CoreProtocol.Versions = CoreProtocol.versions) -> Result<CoreClient, Failure> {
         let deadline = Date().addingTimeInterval(timeout)
-        let client = CoreClient(fd: fd)
+        var resume: CoreResume?
+        let client: CoreClient
+        if let old = resuming, let resumable = old.reopen(fd) {
+            (client, resume) = (old, resumable)
+        } else {
+            client = CoreClient(fd: fd)
+        }
         client.socket.start()
         // Every board this opens (the Mac's, the phone's) shows agents' questions and answers them.
-        client.socket.send(CoreRequest.hello(version: versions.version, oldest: versions.oldest, answersQuestions: true))
+        client.socket.send(CoreRequest.hello(version: versions.version, oldest: versions.oldest, answersQuestions: true, resume: resume))
         guard client.welcomed.wait(timeout: .now() + max(0.1, deadline.timeIntervalSinceNow)) == .success,
               let welcome = client.lock.withLock({ client.welcome }) else {
             client.socket.close()
@@ -96,7 +129,34 @@ public final class CoreClient: @unchecked Sendable {
             client.socket.close()
             return .failure(.incompatible(core: welcome))
         }
+        if client.resumed { client.queue.async { client.resend() } }
         return .success(client)
+    }
+
+    /// Takes `fd` as this client's new connection, if it has a session to resume; returns where it resumes from.
+    private func reopen(_ fd: Int32) -> CoreResume? {
+        lock.withLock {
+            guard let session, !_connected else { return nil }
+            _socket = CoreSocket(fd: fd, queue: queue)
+            bind(_socket)
+            _welcomed = DispatchSemaphore(value: 0)
+            welcome = nil
+            _connected = true
+            liveness = Liveness(now: clock())
+            return CoreResume(session: session, seq: lastSeq)
+        }
+    }
+
+    /// Whether the last welcome picked up this board's session where it was: then only the
+    /// events missed came after it, and the board keeps its state.
+    public var resumed: Bool { lock.withLock { _resumed } }
+
+    /// After resuming: the `run`s not answered go again (the core answers each once), and each
+    /// mirrored terminal picks up from its offset.
+    private func resend() {
+        let (requests, terminals) = lock.withLock { (Array(runRequests.values), mirrors.keys.map { ($0, offsets[$0]) }) }
+        requests.forEach(request)
+        for (id, offset) in terminals { request(offset.map { .terminalResume(session: id, offset: $0) } ?? .attach(id: id)) }
     }
 
     /// Starts the core in its own session (setsid), so it outlives the board and isn't hit by
@@ -177,6 +237,7 @@ public final class CoreClient: @unchecked Sendable {
 
     /// Leaves the core; its programs keep running.
     public func disconnect() {
+        lock.withLock { session = nil }
         socket.close()
     }
 
@@ -220,12 +281,16 @@ public final class CoreClient: @unchecked Sendable {
         guard version >= 8 else { return nil }
         let call = UUID()
         return await withCheckedContinuation { done in
+            let run = CoreRequest.run(call: call, executable: executable, arguments: arguments, directory: directory, input: input)
             let connected = lock.withLock { () -> Bool in
-                if _connected { runs[call] = done }
+                if _connected {
+                    runs[call] = done
+                    if session != nil { runRequests[call] = run }
+                }
                 return _connected
             }
             guard connected else { return done.resume(returning: nil) }
-            request(.run(call: call, executable: executable, arguments: arguments, directory: directory, input: input))
+            request(run)
         }
     }
 
@@ -248,16 +313,40 @@ public final class CoreClient: @unchecked Sendable {
     private func mirror(_ id: UUID) -> AgentSession? { lock.withLock { mirrors[id]?.session } }
 
     private func received(_ kind: FrameKind, _ payload: ArraySlice<UInt8>) {
+        lock.withLock { liveness.hear(clock()) }
         switch kind {
+        case .sequenced:
+            guard let (seq, inner, payload) = Journal.unwrap(payload) else { return }
+            // Already applied: sent again on resuming.
+            guard lock.withLock({ () -> Bool in
+                guard seq > lastSeq else { return false }
+                lastSeq = seq
+                return true
+            }) else { return }
+            received(inner, payload)
+        case .status:
+            if let ms = Liveness.ping(in: payload) { socket.send(.status, Liveness.message("pong", ms)) }
         case .control:
             guard let event = try? JSONDecoder().decode(CoreEvent.self, from: Data(payload)) else { return }
             switch event {
-            case .welcome(let version, let oldest, let sessions, let service):
-                lock.withLock {
+            case .welcome(let version, let oldest, let sessions, let service, let session, let resumed):
+                let failed = lock.withLock { () -> [CheckedContinuation<Ran?, Never>] in
                     welcome = CoreProtocol.Versions(version: version, oldest: oldest ?? version)
                     _known = sessions
+                    _resumed = resumed == true
+                    if _resumed { return [] }
                     _service = service
+                    self.session = session
+                    lastSeq = 0
+                    offsets.removeAll()
+                    serviceHandler = nil
+                    serviceBacklog.removeAll()
+                    runRequests.removeAll()
+                    // Asked on a session the core no longer has: never answered.
+                    defer { runs.removeAll() }
+                    return Array(runs.values)
                 }
+                failed.forEach { $0.resume(returning: nil) }
                 welcomed.signal()
             case .status(let id, let status):
                 let notify = lock.withLock { () -> ((UUID, SessionStatus) -> Void)? in
@@ -267,13 +356,21 @@ public final class CoreClient: @unchecked Sendable {
                 mirror(id)?.coreStatus(status)
                 notify?(id, status)
             case .ran(let call, let status, let output, let error):
-                lock.withLock { runs.removeValue(forKey: call) }?.resume(returning: Ran(status: status, output: output, error: error))
+                lock.withLock { () -> CheckedContinuation<Ran?, Never>? in
+                    runRequests[call] = nil
+                    return runs.removeValue(forKey: call)
+                }?.resume(returning: Ran(status: status, output: output, error: error))
             case .host(let stats):
                 onHost?(stats)
+            case .terminalOffset(let id, let offset):
+                lock.withLock { offsets[id] = offset }
             }
         case .data:
-            guard let id = UUID(bytes: payload), let session = mirror(id) else { return }
-            payload.dropFirst(16).withUnsafeBytes { session.coreReceived($0) }
+            guard let id = UUID(bytes: payload) else { return }
+            let bytes = payload.dropFirst(16)
+            lock.withLock { if let offset = offsets[id] { offsets[id] = offset + UInt64(bytes.count) } }
+            guard let session = mirror(id) else { return }
+            bytes.withUnsafeBytes { session.coreReceived($0) }
         case .snapshot:
             guard let id = UUID(bytes: payload), let session = mirror(id) else { return }
             session.coreSnapshot(Array(payload.dropFirst(16)))
@@ -292,11 +389,52 @@ public final class CoreClient: @unchecked Sendable {
     private func lost() {
         let waiting = lock.withLock { () -> [CheckedContinuation<Ran?, Never>] in
             _connected = false
+            // A session to resume keeps its runs: they go again once it is back.
+            if session != nil { return [] }
             defer { runs.removeAll() }
             return Array(runs.values)
         }
         waiting.forEach { $0.resume(returning: nil) }
         welcomed.signal()
         DispatchQueue.main.async { [weak self] in self?.onDisconnect?() }
+    }
+
+    /// Hangs up but keeps the session, to resume it on a new connection.
+    public func dropLine() { socket.close() }
+
+    /// Whether a lost connection may be resumed (the core gave a session, protocol 12).
+    public var canResume: Bool { lock.withLock { session != nil } }
+
+    /// Fails the runs a lost connection kept for resuming, once it starts afresh instead.
+    public func giveUpResuming() {
+        let waiting = lock.withLock { () -> [CheckedContinuation<Ran?, Never>] in
+            session = nil
+            runRequests.removeAll()
+            defer { runs.removeAll() }
+            return Array(runs.values)
+        }
+        waiting.forEach { $0.resume(returning: nil) }
+    }
+
+    private func scheduleLiveness() {
+        queue.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self else { return }
+            self.checkLiveness()
+            self.scheduleLiveness()
+        }
+    }
+
+    /// Pings a quiet core and hangs up on a silent one (protocol 12; `lost` follows). Every second.
+    func checkLiveness() {
+        let now = clock()
+        let action = lock.withLock { () -> Liveness.Action in
+            guard _connected, session != nil, welcome != nil else { return .none }
+            return liveness.tick(now)
+        }
+        switch action {
+        case .none: break
+        case .ping: socket.send(.status, Liveness.message("ping", Int64(now * 1000)))
+        case .dead: socket.close()
+        }
     }
 }

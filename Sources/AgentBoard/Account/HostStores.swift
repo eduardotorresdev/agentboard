@@ -1,4 +1,5 @@
 import AgentRuntime
+import AppKit
 import Foundation
 import Network
 import os
@@ -92,6 +93,7 @@ final class HostStores {
     @ObservationIgnored private var retrying: Task<Void, Never>?
     @ObservationIgnored private var listing: Task<Void, Never>?
     @ObservationIgnored private let network = NWPathMonitor()
+    @ObservationIgnored private var wake: NSObjectProtocol?
     /// Opens a channel to a host as this Mac, carrying what is named.
     typealias Opener = @Sendable (UUID, HostChannel.Carrying) -> HostChannel.Opened
     @ObservationIgnored private let open: Opener
@@ -211,7 +213,11 @@ final class HostStores {
             // The first call is the network at start, not a change.
             if first.withLock({ defer { $0 = false }; return $0 }) { return }
             HostChannel.networkChanged()
-            DispatchQueue.main.async { MainActor.assumeIsolated { self?.remote.values.filter { $0.core == nil }.forEach { $0.reconnect() } } }
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.networkChanged() } }
+        }
+        // A Mac waking may be on another network, its lines dead: reconnect without waiting.
+        wake = NotificationCenter.default.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.networkChanged() }
         }
         network.start(queue: DispatchQueue(label: "host-network"))
         account.onSignOut = { [weak self] in
@@ -570,5 +576,12 @@ extension GitHost {
     private final class Answer: @unchecked Sendable {
         let lock = NSLock()
         var value: CoreClient.Ran?
+    }
+}
+
+extension HostStores {
+    /// The network changed or the Mac woke: every host's line reconnects at once.
+    func networkChanged() {
+        remote.values.forEach { $0.link.networkChanged() }
     }
 }

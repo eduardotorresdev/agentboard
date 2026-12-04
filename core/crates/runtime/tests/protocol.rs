@@ -30,14 +30,14 @@ fn round_trip<Message: Serialize + DeserializeOwned>(prefix: &str) -> BTreeSet<S
 #[test]
 fn requests_match_swift() {
     let cases = round_trip::<CoreRequest>("request_");
-    let all = ["annotate", "attach", "close", "hello", "observe", "resize", "run", "shutdown", "start", "stop", "subscribeHost", "subscribeStatuses", "takeOver", "terminate"];
+    let all = ["annotate", "attach", "close", "hello", "observe", "resize", "run", "shutdown", "start", "stop", "subscribeHost", "subscribeStatuses", "takeOver", "terminalResume", "terminate"];
     assert_eq!(cases.iter().map(String::as_str).collect::<Vec<_>>(), all);
 }
 
 #[test]
 fn events_match_swift() {
     let cases = round_trip::<CoreEvent>("event_");
-    assert_eq!(cases.iter().map(String::as_str).collect::<Vec<_>>(), ["host", "ran", "status", "welcome"]);
+    assert_eq!(cases.iter().map(String::as_str).collect::<Vec<_>>(), ["host", "ran", "status", "terminalOffset", "welcome"]);
 
     let (_, text) = fixtures("event_welcome_sessions").remove(0);
     let CoreEvent::Welcome { sessions, service, .. } = serde_json::from_str(&text).unwrap() else { panic!() };
@@ -57,15 +57,15 @@ fn what_only_a_peer_writes_still_decodes() {
     // A whole double, as Swift writes `3.0`; a lowercase id; a null where Swift leaves the key out.
     assert_eq!(decode(format!(r#"{{"terminate":{{"id":"{id}","grace":3}}}}"#)).unwrap(), CoreRequest::Terminate { id: Uuid::parse(id).unwrap(), grace: 3.0 });
     assert_eq!(decode(format!(r#"{{"close":{{"id":"{id}","grace":null}}}}"#)).unwrap(), CoreRequest::Close { id: Uuid::parse(id).unwrap(), grace: None });
-    assert_eq!(decode(r#"{"hello":{"version":2}}"#.into()).unwrap(), CoreRequest::Hello { version: 2, oldest: None, answers_questions: None });
+    assert_eq!(decode(r#"{"hello":{"version":2}}"#.into()).unwrap(), CoreRequest::Hello { version: 2, oldest: None, answers_questions: None, resume: None });
     // Keys a newer build added are dropped; a request this build doesn't know is an error the
     // server drops, never a panic.
-    assert_eq!(decode(r#"{"hello":{"version":9,"oldest":2,"flavor":"new"}}"#.into()).unwrap(), CoreRequest::Hello { version: 9, oldest: Some(2), answers_questions: None });
+    assert_eq!(decode(r#"{"hello":{"version":9,"oldest":2,"flavor":"new"}}"#.into()).unwrap(), CoreRequest::Hello { version: 9, oldest: Some(2), answers_questions: None, resume: None });
     assert!(decode(r#"{"teleport":{}}"#.into()).is_err());
     assert!(decode("not json".into()).is_err());
     // The build before this one welcomed with an empty dictionary and no `oldest`.
     let old: CoreEvent = serde_json::from_str(r#"{"welcome":{"version":2,"sessions":[]}}"#).unwrap();
-    assert_eq!(old, CoreEvent::Welcome { version: 2, oldest: None, sessions: vec![], service: None });
+    assert_eq!(old, CoreEvent::Welcome { version: 2, oldest: None, sessions: vec![], service: None, session: None, resumed: None });
     // Ids go out uppercase, as Swift's do.
     assert_eq!(serde_json::to_string(&CoreRequest::Attach { id: Uuid::parse(id).unwrap() }).unwrap(), format!(r#"{{"attach":{{"id":"{}"}}}}"#, id.to_uppercase()));
 }

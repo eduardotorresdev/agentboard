@@ -105,6 +105,8 @@ final class AgentStore {
     @ObservationIgnored var pendingIntents: [UUID: CheckedContinuation<Result<IntentResult, IntentError>, Never>] = [:]
     /// What hears a pending intent's progress, and its patience, restarted by each step.
     @ObservationIgnored var intentWaits: [UUID: (heard: @MainActor (IntentProgress) -> Void, patience: Double, timeout: Task<Void, Never>?)] = [:]
+    /// The requests of `pendingIntents`, to send again after the line resumed.
+    @ObservationIgnored var askedIntents: [UUID: BoardRequest] = [:]
     /// The core says a project's worktrees changed: its folder (on the Mac) and all of them.
     @ObservationIgnored var onWorktrees: ((String, [IntentWorktree]) -> Void)?
     /// The core says a worktree's git moved.
@@ -217,14 +219,14 @@ final class AgentStore {
         if let host { dataFolder = DataFolder.url.appendingPathComponent("hosts/\(host.id.uuidString)", isDirectory: true) }
         link = CoreLink(connect: connect ?? { AgentStore.connectCore() })
         if host != nil {
-            // Over the network: slower to retry, quicker to say the host can't be reached.
-            link.retryInterval = 5
+            // Over the network: quicker to say the host can't be reached.
             link.patience = 2
         }
         link.onConnect = { [weak self] client, state, waiting in self?.connected(client, state.applying(waiting)) }
         link.onEvent = { [weak self] event in self?.received(event) }
         link.onDown = { [weak self] in self?.coreDown() }
         link.onLost = { [weak self] in self?.dropIntents() }
+        link.onResumed = { [weak self] _ in self?.resendIntents() }
         link.onIncompatible = { [weak self] core in self?.incompatible(core) }
         Task { [self] in
             let started = host != nil ? await link.start(retrying: true) : await link.start { [weak self] in

@@ -1,0 +1,11 @@
+{
+  "hello" : {
+    "answersQuestions" : true,
+    "oldest" : 2,
+    "resume" : {
+      "seq" : 4096,
+      "session" : "00000003-ABCD-4EF0-8A1B-000000000003"
+    },
+    "version" : 12
+  }
+}
