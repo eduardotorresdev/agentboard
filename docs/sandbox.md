@@ -197,12 +197,6 @@ What `agentboard setup` sets up or checks, so that escaping a workspace gets lit
   distribution restricts them (Ubuntu's AppArmor rule for unprivileged user namespaces, as
   `setup` already does for bubblewrap).
 
-### 8. Strong isolation, optional
-
-For workspaces that run code nobody vetted, a project can choose a microVM per workspace
-(Firecracker or Kata) or gVisor instead of namespaces: a kernel of its own, at the cost of
-memory and start time. Same layout, same network and VPN model, same ports through the core.
-
 ## In the app
 
 - **Workspace settings → Environment:** egress (open or allowlist), VPN profile with routing
@@ -236,7 +230,6 @@ memory and start time. Same layout, same network and VPN model, same ports throu
 5. **Podman instead of Docker,** and the Docker socket off by default.
 6. **Cgroup limits per workspace.**
 7. **Host hardening in `setup`.**
-8. **MicroVMs as an option,** later.
 
 Each step is behind the existing switch (`AGENTBOARD_SANDBOX=0` turns the sandbox off) and
 falls back to today's sandbox where the kernel or distribution can't do what it needs, saying so
