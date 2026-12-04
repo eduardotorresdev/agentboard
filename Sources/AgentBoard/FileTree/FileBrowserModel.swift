@@ -202,12 +202,12 @@ final class FileBrowserModel {
             let store = host()
             index = Task { (try? await store?.intent("fs.index", IntentArgs(path: root))?.get())?.paths }
         }
-        let index = index
+        let index = index, host = host
         searchTask = Task {
             let found: [FileEntry]
             if let paths = await index?.value {
                 found = Self.find(query, among: paths)
-            } else if files == nil {
+            } else if host == nil {
                 found = await Task.detached { Self.find(query, in: root) }.value
             } else {
                 found = []

@@ -28,7 +28,7 @@ extension Orchestrator {
     }
 
     /// The most pushed in one piece; a larger file comes as nil and stays on the core.
-    static let pushedMediaLimit = 64 * 1024 * 1024
+    nonisolated static let pushedMediaLimit = 64 * 1024 * 1024
 
     /// Sends `board` each of `files` it wasn't sent yet, off the main thread: `image` with the
     /// preview first, so its card shows at once, then the whole file in `mediaFile`.
