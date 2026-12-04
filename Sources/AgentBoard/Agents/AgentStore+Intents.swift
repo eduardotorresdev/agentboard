@@ -9,17 +9,16 @@ extension AgentStore {
 
     /// Asks the core to do `intent` and waits for its answer, giving a core that is still
     /// connecting a few seconds; throws the core's words, or that it can't be reached or took
-    /// longer than `patience` seconds.
-    func ask(_ intent: String, _ args: IntentArgs, patience: Double = 120) async throws -> IntentResult {
+    /// longer than `patience` seconds without an answer or a step heard by `progress`.
+    func ask(_ intent: String, _ args: IntentArgs, patience: Double = 120,
+             progress: @escaping @MainActor (IntentProgress) -> Void = { _ in }) async throws -> IntentResult {
         let deadline = Date().addingTimeInterval(8)
         while core == nil, Date() < deadline { try? await Task.sleep(for: .milliseconds(50)) }
         guard core != nil else { throw IntentError(code: "unreachable", message: unreachable) }
         let id = UUID()
-        let timeout = Task { [weak self] in
-            try await Task.sleep(for: .seconds(patience))
-            self?.settle(id, .failure(IntentError(code: "timeout", message: L("No answer in time. Try again."))))
-        }
-        defer { timeout.cancel() }
+        intentWaits[id] = (progress, patience, nil)
+        wait(for: id)
+        defer { intentWaits.removeValue(forKey: id)?.timeout?.cancel() }
         let result = await withCheckedContinuation { done in
             pendingIntents[id] = done
             send(.intent(id: id, intent: intent, args: args))
@@ -37,6 +36,16 @@ extension AgentStore {
 
     private var unreachable: String {
         host.map { L("Couldn't reach \($0.name). It may be offline.") } ?? L("Couldn't reach the process that runs the agents.")
+    }
+
+    /// (Re)starts the patience of the intent `id`.
+    func wait(for id: UUID) {
+        guard let patience = intentWaits[id]?.patience else { return }
+        intentWaits[id]?.timeout?.cancel()
+        intentWaits[id]?.timeout = Task { [weak self] in
+            guard (try? await Task.sleep(for: .seconds(patience))) != nil else { return }
+            self?.settle(id, .failure(IntentError(code: "timeout", message: L("No answer in time. Try again."))))
+        }
     }
 
     /// Answers the intent `id` waits for, once.

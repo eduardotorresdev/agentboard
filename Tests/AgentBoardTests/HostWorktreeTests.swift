@@ -484,6 +484,31 @@ struct Rig {
     #expect(heard.contains(rig.repo.path), "removed by the core, which tells every board")
 }
 
+/// A host's core says when it clones and fetches, to the board that asked; the dialog's draft
+/// shows the step.
+@MainActor @Test func aHostsCoreSaysWhenItClonesAndFetches() async throws {
+    let rig = try await Rig()
+    defer { rig.cleanUp() }
+    let core = try #require(await rig.projects.intentCore(rig.host))
+    var args = await rig.projects.intentArgs(rig.repo.path, on: rig.host)
+    args.branch = "first"
+    var steps: [String] = []
+    _ = try await core.ask("worktree.create", args) { steps.append($0.step) }
+    #expect(steps == ["cloning", "fetching"])
+    #expect(core.intentWaits.isEmpty, "nothing waits once answered")
+
+    let draft = WorktreeDraft(repository: rig.repo.path)
+    draft.args = await rig.projects.intentArgs(rig.repo.path, on: rig.host)
+    draft.core = core
+    draft.name = "Fix login"
+    var created: Git.CreatedWorktree?
+    draft.onCreated = { created = $0 }
+    await draft.validate()
+    await draft.submit()
+    #expect(created.map { FileManager.default.fileExists(atPath: $0.path + "/.git") } == true)
+    #expect(draft.step == "fetching", "the clone is there already")
+}
+
 // MARK: The tools
 
 @MainActor @Test func theHostListSaysWhenAHostSendsNoStats() async throws {

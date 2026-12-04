@@ -1308,7 +1308,10 @@ impl Turn<'_> {
         let (board, boards, data_folder) = (board.clone(), self.boards.clone(), self.data_folder.clone());
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
         std::thread::spawn(move || {
-            let done = crate::intents::perform(&intent, &args, &home, &data_folder);
+            // To the asking board only: the others don't wait on it.
+            let done = crate::intents::perform_with(&intent, &args, &home, &data_folder, &|progress| {
+                board.send(&BoardEvent::Progress { id, progress }.encoded());
+            });
             let changed = done.is_ok();
             let (ok, error) = match done {
                 Ok(result) => (Some(result), None),

@@ -103,6 +103,8 @@ final class AgentStore {
     @ObservationIgnored let link: CoreLink
     /// Intents asked of the core, waiting for its answer (see AgentStore+Intents.swift).
     @ObservationIgnored var pendingIntents: [UUID: CheckedContinuation<Result<IntentResult, IntentError>, Never>] = [:]
+    /// What hears a pending intent's progress, and its patience, restarted by each step.
+    @ObservationIgnored var intentWaits: [UUID: (heard: @MainActor (IntentProgress) -> Void, patience: Double, timeout: Task<Void, Never>?)] = [:]
     /// The core says a project's worktrees changed: its folder (on the Mac) and all of them.
     @ObservationIgnored var onWorktrees: ((String, [IntentWorktree]) -> Void)?
     /// The core says a worktree's git moved.
@@ -412,7 +414,9 @@ final class AgentStore {
         case .created:
             // The answer to a phone's createProject or createWorktree; this board makes its own.
             return
-        case .progress:
+        case .progress(let id, let progress):
+            intentWaits[id]?.heard(progress)
+            wait(for: id)
             return
         case .answer(let id, let ok, let error):
             settle(id, error.map { .failure($0) } ?? .success(ok ?? IntentResult()))

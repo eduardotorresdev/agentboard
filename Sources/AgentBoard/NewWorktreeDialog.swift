@@ -66,7 +66,7 @@ struct NewWorktreeDialog: View {
                 Button(action: submit) {
                     HStack(spacing: 8) {
                         if draft.isCreating { ProgressView().controlSize(.small) }
-                        Text(L("Create"))
+                        Text(stepTitle ?? L("Create"))
                     }
                 }
                 .buttonStyle(DialogButtonStyle(prominent: true))
@@ -74,6 +74,7 @@ struct NewWorktreeDialog: View {
                 .disabled(draft.trimmedName.isEmpty || draft.problem != nil || draft.isCreating || (hostID != nil && draft.host == nil && draft.core == nil))
             }
         }
+        .animation(.smooth, value: draft.step)
         .task(id: hostID) { await reach(hostID) }
         // Restarts on each keystroke and after a failure, so only the latest state is checked.
         .task(id: draft.revision) { await draft.validate() }
@@ -102,6 +103,16 @@ struct NewWorktreeDialog: View {
     }
 
     /// The account's hosts, when signed in.
+    /// What the host's core is doing while it creates the worktree.
+    private var stepTitle: String? {
+        guard draft.isCreating else { return nil }
+        switch draft.step {
+        case "cloning": return L("Cloning…")
+        case "fetching": return L("Fetching…")
+        default: return nil
+        }
+    }
+
     private var remoteHosts: [Host] { hosts?.account.account == nil ? [] : hosts?.account.hosts ?? [] }
 
     /// Where the worktree goes: this Mac, or one of the account's hosts that is online.
@@ -220,6 +231,8 @@ final class WorktreeDraft {
     }
 
     let repository: String
+    /// What a core creating the worktree said it is doing (`cloning`, `fetching`), while it does.
+    var step: String?
     /// The host the worktree is made on, through `run`, for a core that predates intents; nil
     /// is this Mac. Checks made for another don't count.
     var host: GitHost? {
@@ -304,9 +317,10 @@ final class WorktreeDraft {
         var args = args
         args.branch = branch
         if case .newBranch(let base) = check.start { args.base = base }
-        let work = Task.detached {
+        step = nil
+        let work = Task.detached { [weak self] in
             if let core {
-                let made = try await core.ask("worktree.create", args, patience: 600)
+                let made = try await core.ask("worktree.create", args, patience: 600) { self?.step = $0.step }
                 return Git.CreatedWorktree(path: made.path ?? "", warning: made.warning)
             }
             return try await Git.blocking { try host.map { try Git.createWorktree(branch: branch, in: repository, on: $0) } ?? Git.createWorktree(branch: branch, in: repository) }

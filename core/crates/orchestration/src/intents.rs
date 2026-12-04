@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use runtime::Data;
 
-use crate::board_protocol::{IntentArgs, IntentEntry, IntentError, IntentResult, IntentWorktree};
+use crate::board_protocol::{IntentArgs, IntentEntry, IntentError, IntentProgress, IntentResult, IntentWorktree};
 use crate::image_card::ImageFiles;
 use crate::projects::{git, make_worktree, refs, start, worktree_location, Start};
 
@@ -17,6 +17,11 @@ pub const READ_LIMIT: i64 = 16 * 1024 * 1024;
 
 /// Does `intent`; `home` is where clones of other machines' projects go (`<home>/agentboard/projects`).
 pub fn perform(intent: &str, args: &IntentArgs, home: &Path, data_folder: &Path) -> Result<IntentResult, IntentError> {
+    perform_with(intent, args, home, data_folder, &|_| {})
+}
+
+/// `perform`, telling `progress` the long steps (`worktree.create`'s clone and fetch) as they start.
+pub fn perform_with(intent: &str, args: &IntentArgs, home: &Path, data_folder: &Path, progress: &dyn Fn(IntentProgress)) -> Result<IntentResult, IntentError> {
     match intent {
         "worktree.list" => {
             let Some(repository) = repository(args, home, false)? else {
@@ -43,9 +48,10 @@ pub fn perform(intent: &str, args: &IntentArgs, home: &Path, data_folder: &Path)
             if branch.starts_with('-') || !valid_branch(branch) {
                 return Err(invalid(format!("“{branch}” isn't a valid branch name.")));
             }
-            let repository = repository(args, home, true)?.ok_or_else(|| invalid("The project isn't on this machine."))?;
+            let repository = find(args, home, true, progress)?.ok_or_else(|| invalid("The project isn't on this machine."))?;
             let is_clone = args.project.as_deref() != Some(&*text(&repository));
             if is_clone {
+                progress(IntentProgress { step: "fetching".into(), share: None });
                 git(Some(&repository), &["fetch", "origin"]).map_err(failed)?;
             }
             let (path, warning) = make_worktree(&repository, branch, args.base.as_deref(), is_clone).map_err(failed)?;
@@ -153,6 +159,10 @@ pub fn perform(intent: &str, args: &IntentArgs, home: &Path, data_folder: &Path)
 /// The project on this machine: its own folder when no `origin` is given (the board's own
 /// machine); else this machine's clone of `origin` (made when `making`; none when missing).
 pub fn repository(args: &IntentArgs, home: &Path, making: bool) -> Result<Option<PathBuf>, IntentError> {
+    find(args, home, making, &|_| {})
+}
+
+fn find(args: &IntentArgs, home: &Path, making: bool, progress: &dyn Fn(IntentProgress)) -> Result<Option<PathBuf>, IntentError> {
     let project = required(&args.project, "project")?;
     let here = Path::new(project);
     let is_here = here.join(".git").exists();
@@ -175,6 +185,7 @@ pub fn repository(args: &IntentArgs, home: &Path, making: bool) -> Result<Option
     if let Some(parent) = clone.parent() {
         std::fs::create_dir_all(parent).map_err(|error| failed(error.to_string()))?;
     }
+    progress(IntentProgress { step: "cloning".into(), share: None });
     git(None, &["clone", "--", origin, &text(&clone)]).map_err(failed)?;
     Ok(Some(clone))
 }
@@ -435,6 +446,22 @@ mod tests {
         let made = perform("worktree.create", &IntentArgs { branch: Some("hooked".into()), ..args(&repository) }, &root, &root).unwrap();
         assert!(Path::new(&made.path.unwrap()).join(".git").exists());
         assert!(made.warning.is_some_and(|warning| warning.contains("hook broke")));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn says_when_it_clones_and_fetches() {
+        let (root, repository) = repository();
+        let home = root.join("home");
+        let origin = text(&repository);
+        let other = IntentArgs { project: Some("/elsewhere/shop".into()), origin: Some(origin), ..Default::default() };
+        let steps = std::cell::RefCell::new(vec![]);
+        let heard = |progress: IntentProgress| steps.borrow_mut().push(progress.step);
+        perform_with("worktree.create", &IntentArgs { branch: Some("one".into()), ..other.clone() }, &home, &root, &heard).unwrap();
+        assert_eq!(*steps.borrow(), ["cloning", "fetching"]);
+        steps.borrow_mut().clear();
+        perform_with("worktree.create", &IntentArgs { branch: Some("two".into()), ..other }, &home, &root, &heard).unwrap();
+        assert_eq!(*steps.borrow(), ["fetching"], "the clone is there already");
         let _ = std::fs::remove_dir_all(root);
     }
 

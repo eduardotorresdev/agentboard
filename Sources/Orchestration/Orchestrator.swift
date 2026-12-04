@@ -529,7 +529,10 @@ public final class Orchestrator: CoreService {
         Task {
             let outcome = await Task.detached { () -> (Result<IntentResult, IntentError>, BoardEvent?) in
                 do {
-                    let result = try Intents.perform(intent, args, home: home, dataFolder: dataFolder)
+                    // To the asking board only: the others don't wait on it.
+                    let result = try Intents.perform(intent, args, home: home, dataFolder: dataFolder) { step in
+                        board.send(BoardEvent.progress(id: id, progress: step).encoded)
+                    }
                     var pushed: BoardEvent?
                     switch intent {
                     case "worktree.create", "worktree.remove":
