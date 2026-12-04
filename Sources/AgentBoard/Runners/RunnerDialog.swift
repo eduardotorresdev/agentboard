@@ -9,7 +9,7 @@ struct RunnerDialog: View {
     let worktree: String
     /// The worktree's host, when it isn't this Mac: the folder is then typed as a path there
     /// and its scripts are read there.
-    var files: HostFiles?
+    var host: AgentStore?
     let onDone: (_ command: String, _ name: String?, _ directory: String?) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -35,7 +35,7 @@ struct RunnerDialog: View {
                     TextField("", text: $command, prompt: Text("npm run dev"))
                         .font(Theme.Font.body.monospaced())
                 }
-                FormRow(label: L("Folder"), message: files != nil && folderExists == false ? L("No folder at this path on the host.") : nil, isError: true) { folderLine }
+                FormRow(label: L("Folder"), message: host != nil && folderExists == false ? L("No folder at this path on the host.") : nil, isError: true) { folderLine }
             }
         } footer: {
             Button(L("Cancel"), role: .cancel) { dismiss() }
@@ -47,18 +47,18 @@ struct RunnerDialog: View {
             .buttonStyle(DialogButtonStyle(prominent: true))
             .keyboardShortcut(.defaultAction)
             // A runner can't start in a folder its host doesn't have.
-            .disabled(files != nil && folderExists != true)
+            .disabled(host != nil && folderExists != true)
         }
         .onAppear { folder = worktree }
-        .onChange(of: folder) { _, folder in if files == nil { show(PackageScript.read(in: folder)) } }
+        .onChange(of: folder) { _, folder in if host == nil { show(PackageScript.read(in: folder)) } }
         // On another host: checked and read there, once the typing pauses.
         .task(id: folder) {
-            guard let files, !folder.isEmpty else { return }
+            guard let host, !folder.isEmpty else { return }
             folderExists = nil
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled else { return }
-            let exists = await files.isFolder(folder)
-            let found = exists ? await PackageScript.read(in: folder, files: files) : []
+            let exists = (try? await host.ask("fs.stat", IntentArgs(paths: [folder])))?.entries?.first?.kind == "folder"
+            let found = exists ? await PackageScript.read(in: folder, on: host) : []
             guard !Task.isCancelled else { return }
             folderExists = exists
             show(found)
@@ -70,7 +70,7 @@ struct RunnerDialog: View {
         HStack(spacing: 8) {
             Image(systemName: "folder")
                 .foregroundStyle(Theme.inkMuted)
-            if files != nil {
+            if host != nil {
                 // No picker reaches another host's folders: the path is typed.
                 TextField("", text: $folder, prompt: Text(worktree))
                     .font(Theme.Font.body.monospaced())
@@ -86,7 +86,7 @@ struct RunnerDialog: View {
                     .buttonStyle(.borderless)
                     .help(L("Back to the workspace's folder"))
             }
-            if files == nil {
+            if host == nil {
                 Button(L("Change…"), action: chooseFolder)
                     .buttonStyle(DialogButtonStyle())
             }
@@ -222,12 +222,28 @@ struct PackageScript: Identifiable, Hashable {
         return scripts(in: data, manager: packageManager(in: folder))
     }
 
-    /// The same for a folder on another host, read through `files`.
-    static func read(in folder: String, files: HostFiles) async -> [PackageScript] {
+    /// The same for a folder on another host, read by its core.
+    static func read(in folder: String, on host: AgentStore) async -> [PackageScript] {
         let limit = 1024 * 1024
-        guard let data = await files.read(folder + "/package.json", limit: limit), data.count <= limit else { return [] }
-        let lockfile = await files.output("sh", ["-c", lockfileScript, "sh", folder])?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return scripts(in: data, manager: lockfiles.first { $0.0 == lockfile }?.1 ?? "npm")
+        guard let data = (try? await host.ask("fs.read", IntentArgs(path: folder + "/package.json", range: IntentRange(offset: 0, length: limit + 1))))?.data,
+              data.count <= limit else { return [] }
+        // Every lockfile and `.git` from the folder up to the root, in one `fs.stat`.
+        var folders = [folder]
+        while let last = folders.last, last != "/", !last.isEmpty { folders.append((last as NSString).deletingLastPathComponent) }
+        let names = lockfiles.map(\.0) + [".git"]
+        let paths = folders.flatMap { folder in names.map { (folder as NSString).appendingPathComponent($0) } }
+        let entries = (try? await host.ask("fs.stat", IntentArgs(paths: paths)))?.entries ?? []
+        let present = Set(entries.filter { $0.kind != "missing" }.map(\.name))
+        return scripts(in: data, manager: manager(in: folders, present: present.contains))
+    }
+
+    /// The first lockfile from the first folder up, stopping at the repository's root; npm when none.
+    static func manager(in folders: [String], present: (String) -> Bool) -> String {
+        for folder in folders {
+            if let match = lockfiles.first(where: { present((folder as NSString).appendingPathComponent($0.0)) }) { return match.1 }
+            if present((folder as NSString).appendingPathComponent(".git")) { break }
+        }
+        return "npm"
     }
 
     private static func scripts(in data: Data, manager: @autoclosure () -> String) -> [PackageScript] {
@@ -248,13 +264,6 @@ struct PackageScript: Identifiable, Hashable {
     /// The package manager whose lockfile the project has; npm when none. A package inside a
     /// monorepo uses the lockfile at the repository's root.
     private static let lockfiles = [("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"), ("bun.lockb", "bun"), ("bun.lock", "bun")]
-
-    /// `packageManager(in:)` as a shell script: prints the first lockfile found from `$1` up to
-    /// the repository's root.
-    private static let lockfileScript = """
-        d=$1; while :; do for f in \(lockfiles.map(\.0).joined(separator: " ")); do [ -e "$d/$f" ] && { echo "$f"; exit 0; }; done; \
-        { [ -e "$d/.git" ] || [ "$d" = / ]; } && exit 0; d=$(dirname "$d"); done
-        """
 
     private static func packageManager(in folder: String) -> String {
         var directory = folder

@@ -179,7 +179,7 @@ import Testing
         #expect(listed.trusted.contains { $0.key == account.boardPublicKey })
         print("pilot: the host trusts \(listed.trusted.map(\.fingerprint)) and has \(listed.pending.count) pending")
         print("pilot: connected in \(Int(Date().timeIntervalSince(opening) * 1000)) ms")
-        let files = try #require(store.files)
+        let files = PilotFiles(store: store)
         // What of that is the channel itself, and what trying the host's own addresses first costs.
         if let target = account.channel(to: host.id) {
             func opening(_ addresses: [String]) async -> Int {
@@ -213,7 +213,7 @@ import Testing
         await cleanUp()
     }
 
-    private func drive(host: AgentBoard.Host, hosts: HostStores, projects: ProjectStore, project: Project, store: AgentStore, files: HostFiles,
+    private func drive(host: AgentBoard.Host, hosts: HostStores, projects: ProjectStore, project: Project, store: AgentStore, files: PilotFiles,
                        folder: URL, name: String) async throws {
         let account = hosts.account, local = hosts.local
         let caller = AgentRecord(id: UUID(), worktree: project.path, providerID: "claude", name: "Agent", frame: .zero,
@@ -232,9 +232,9 @@ import Testing
         #expect(account.pins[host.id]?.key == host.publicKey, "the host is pinned to the key it showed first")
 
         // 2. A worktree on the host through the dialog's own draft: checked, then created.
-        let git = try await projects.gitHost(host.id)
         let draft = WorktreeDraft(repository: project.path)
-        draft.host = git
+        draft.args = await projects.intentArgs(project.path, on: host.id)
+        draft.core = try await projects.hostCore(host.id)
         draft.name = "Pilot work"
         await draft.validate()
         #expect(draft.problem == nil, "\(draft.problem ?? "")")
@@ -272,7 +272,7 @@ import Testing
         #expect(store.urls(of: runner.id).contains { $0.local == "http://localhost:\(port)" }, "the report has its port")
 
         // 4. The file tree card's model over the host's files.
-        let model = FileBrowserModel(root: worktree.path, files: files)
+        let model = FileBrowserModel(root: worktree.path, host: { store })
         try await waitUntil(30) { !model.rows.isEmpty }
         #expect(model.rows.map(\.entry.name) == ["README"], "\(model.rows.map(\.entry.name))")
         model.open("README")
@@ -381,7 +381,8 @@ import Testing
         try Git.createRepository(at: locked)
         localGit("-C", locked.path, "remote", "add", "origin", "git@github.com:octocat/private-\(name).git")
         let lockedDraft = WorktreeDraft(repository: locked.path)
-        lockedDraft.host = git
+        lockedDraft.args = await projects.intentArgs(locked.path, on: host.id)
+        lockedDraft.core = try await projects.hostCore(host.id)
         lockedDraft.name = "Locked work"
         await lockedDraft.validate()
         let lockedSince = Date()
@@ -514,8 +515,7 @@ import Testing
             localGit("-C", repo.path, "fetch", "origin")
         }
         let project = try #require(projects.projects.first { $0.path == repo.path } ?? projects.addProject(at: repo))
-        let git = try await projects.gitHost(host.id), repository = repo.path
-        let made = try await Task.detached { try Git.createWorktree(branch: "fix-login-redirect", in: repository, on: git) }.value
+        let made = try await projects.createWorktree(branch: "fix-login-redirect", in: repo.path, on: host.id)
         let worktree = await projects.hostWorktree(at: made.path, branch: "fix-login-redirect", on: host.id, in: project)
         projects.addWorkspace(worktree, to: project)
         let runner = store.addRunner(command: "python3 -u -m http.server 8123", name: "dev server", directory: worktree.path, to: worktree.path, at: CGPoint(x: 80, y: 120))
@@ -523,5 +523,27 @@ import Testing
         try await waitUntil(30) { !store.urls(of: runner.id).isEmpty }
         print("shots: worktree \(worktree.path)")
         store.quit()
+    }
+}
+
+/// The host's files as the pilot checks them: through its core's intents, and `run` for programs.
+@MainActor private struct PilotFiles {
+    let store: AgentStore
+
+    func isFolder(_ path: String) async -> Bool {
+        (try? await store.ask("fs.stat", IntentArgs(paths: [path])))?.entries?.first?.kind == "folder"
+    }
+
+    func read(_ path: String, limit: Int) async -> Data? {
+        (try? await store.ask("fs.read", IntentArgs(path: path, range: IntentRange(offset: 0, length: limit + 1))))?.data
+    }
+
+    func write(_ data: Data, to path: String) async -> Bool {
+        (try? await store.ask("fs.write", IntentArgs(path: path, data: data))) != nil
+    }
+
+    func output(_ executable: String, _ arguments: [String]) async -> String? {
+        guard let ran = await store.run(executable, arguments), ran.status == 0 else { return nil }
+        return String(decoding: ran.output, as: UTF8.self)
     }
 }

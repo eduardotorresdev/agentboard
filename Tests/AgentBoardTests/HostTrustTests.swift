@@ -158,7 +158,6 @@ private let otherKey = "B" + String(repeating: "A", count: 42) + "="
     try await waitUntil { store.isLoaded }
     let relayed = try #require(store.core)
     store.hostPath = RelayTransport.id
-    let git = try await rig.projects.gitHost(rig.host)
 
     // The direct path doesn't open: everything stays as it is, and the user who asked hears so.
     #expect(await rig.hosts.retryDirect(only: rig.host) == false)
@@ -175,8 +174,6 @@ private let otherKey = "B" + String(repeating: "A", count: 42) + "="
     #expect(store.notice == nil)
     let ran = try #require(await store.run("sh", ["-c", "printf %s direct"]))
     #expect(String(decoding: ran.output, as: UTF8.self) == "direct")
-    // Git made before the move goes through the new connection.
-    #expect(await Task.detached { git.run("true", []) }.value?.status == 0)
 }
 
 // MARK: Clones and git on a host
@@ -192,63 +189,24 @@ private let otherKey = "B" + String(repeating: "A", count: 42) + "="
     #expect(Git.shortHash(of: "a").count == 8)
 }
 
-@MainActor @Test func aProjectDoesntShareAHostsCloneWithAnotherOfTheSameName() async throws {
-    let rig = try await Rig()
-    defer { rig.cleanUp() }
+@Test func aProjectDoesntShareAHostsCloneWithAnotherOfTheSameName() throws {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent("abclones-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: base) }
+    let home = base.appendingPathComponent("home").path, origin = base.appendingPathComponent("repo")
+    try Git.createRepository(at: origin)
     // The host already has a clone under this project's name, of another repository.
-    let usual = rig.home.appendingPathComponent("agentboard/projects/repo")
-    try FileManager.default.createDirectory(at: usual, withIntermediateDirectories: true)
-    for arguments in [["init", "-q"], ["remote", "add", "origin", "https://example.test/someone/repo.git"]] {
-        let git = Process()
-        git.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        git.arguments = ["-C", usual.path] + arguments
-        try git.run()
-        git.waitUntilExit()
-    }
-    let repository = rig.repo.path
-    let host = try await rig.projects.gitHost(rig.host)
-    let created = try await Task.detached { try Git.createWorktree(branch: "topic", in: repository, on: host) }.value
-    let clone = await Task.detached { host.clone(of: repository) }.value
-    #expect(clone != usual.path && clone.hasPrefix(usual.path + "-") && clone.count == usual.path.count + 9)
-    #expect(created.path.hasPrefix(usual.path + "-"), "\(created.path)")
+    let usual = home + "/agentboard/projects/repo"
+    try FileManager.default.createDirectory(atPath: usual, withIntermediateDirectories: true)
+    try Git.run(["-C", usual, "init", "-q"])
+    try Git.run(["-C", usual, "remote", "add", "origin", "https://example.test/someone/repo.git"])
+
+    let args = IntentArgs(project: "/elsewhere/repo", origin: origin.path)
+    let clone = try #require(try Intents.repository(args, home: home, making: true))
+    #expect(clone != usual && clone.hasPrefix(usual + "-") && clone.count == usual.count + 9)
     #expect(FileManager.default.fileExists(atPath: clone + "/.git"))
-    #expect(!FileManager.default.fileExists(atPath: usual.appendingPathComponent(".git/refs/remotes/origin").path), "the other clone was left alone")
-
-    // Found again, by a board that starts over; a project whose clone is the usual folder keeps it.
-    let again = try await rig.projects.gitHost(rig.host)
-    #expect(await Task.detached { again.clone(of: repository) }.value == clone)
-    #expect(again.knownClone(of: repository) == clone)
-}
-
-@Test func gitOnAHostWithoutCredentialsSaysWhatToSetUp() {
-    for said in ["git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.",
-                 "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
-                 "Host key verification failed.\nfatal: Could not read from remote repository."] {
-        let host = GitHost(name: "builder", home: "/home/dev") { _, _ in (128, Data(), Data(said.utf8)) }
-        do {
-            try host.output("git", ["clone"])
-            Issue.record("it failed there")
-        } catch {
-            let message = error.localizedDescription
-            #expect(message.contains("builder") && message.hasSuffix(said) && message.count > said.count + 20, "\(message)")
-        }
-    }
-    // Anything else is git's own words.
-    let host = GitHost(name: "builder", home: "/home/dev") { _, _ in (1, Data(), Data("fatal: not a git repository".utf8)) }
-    #expect(throws: GitError.self) { try host.output("git", ["status"]) }
-    #expect((try? host.output("git", ["status"])) == nil)
-}
-
-@MainActor @Test func aProgramOnAHostThatNeverAnswersIsGivenUpOn() async throws {
-    let rig = try await Rig()
-    defer { rig.cleanUp() }
-    let host = try await rig.projects.gitHost(rig.host)
-    GitHost.patience = 0.3
-    defer { GitHost.patience = 16 * 60 }
-    let started = Date()
-    let ran = await Task.detached { host.run("sh", ["-c", "sleep 3"]) }.value
-    #expect(ran?.status == 1 && ran?.error.isEmpty == false)
-    #expect(Date().timeIntervalSince(started) < 2)
+    #expect(!FileManager.default.fileExists(atPath: usual + "/.git/refs/remotes/origin"), "the other clone was left alone")
+    // Found again.
+    #expect(try Intents.repository(args, home: home, making: false) == clone)
 }
 
 private func waitUntil(_ seconds: Double = 10, _ condition: @MainActor () -> Bool) async throws {
@@ -412,30 +370,29 @@ func theRealKeychainKeepsReplacesAndForgetsAToken() {
     let count = { opened.lock.withLock { opened.count } }
     let store = hosts.store(for: host)
     try await waitUntil { store.isLoaded }
-    let own = try #require(store.core), files = try #require(store.files)
+    let own = try #require(store.core)
     // Small: the store's own connection.
-    #expect(await files.run("sh", ["-c", "printf ok"], nil)?.output == Data("ok".utf8))
+    #expect(await store.run("sh", ["-c", "printf ok"])?.output == Data("ok".utf8))
     #expect(count() == 1)
     // Past the limit: a second connection, opened for it; the store's own is the one it had.
-    let large = Data(repeating: 7, count: HostFiles.bulkBytes + 1)
-    #expect(await files.run("wc", ["-c"], large).map { String(decoding: $0.output, as: UTF8.self).trimmingCharacters(in: .whitespaces) } == "\(large.count)\n")
+    let large = Data(repeating: 7, count: AgentStore.bulkBytes + 1)
+    #expect(await store.run("wc", ["-c"], input: large).map { String(decoding: $0.output, as: UTF8.self).trimmingCharacters(in: .whitespaces) } == "\(large.count)\n")
     #expect(count() == 2 && store.core === own)
     // Much to come back: the same second connection, still open.
     let file = NSTemporaryDirectory() + "abbulk-\(UUID().uuidString)"
     defer { try? FileManager.default.removeItem(atPath: file) }
     try large.write(to: URL(fileURLWithPath: file))
-    #expect(await files.read(file, limit: 4 * 1024 * 1024) == large)
-    #expect(await files.read(file, limit: 16)?.count == 17)
+    #expect(await store.run("cat", [file], bulk: true)?.output == large)
     #expect(count() == 2)
     // Idle, it is closed; the next large one opens another.
     try await Task.sleep(for: .milliseconds(700))
-    #expect(await files.run("wc", ["-c"], large)?.status == 0)
+    #expect(await store.run("wc", ["-c"], input: large)?.status == 0)
     #expect(count() == 3 && store.core === own)
 
     // A program that outlasts what it is given: an answer saying so, not a wait.
     let started = Date()
-    let silent = try #require(await files.carried("sleep", ["20"], patience: 0.3))
-    #expect(silent.status != 0 && silent.error == HostFiles.unanswered.error && Date().timeIntervalSince(started) < 5)
-    #expect(await files.run("sh", ["-c", "printf alive"], nil)?.output == Data("alive".utf8), "the store's connection is as live as before")
+    let silent = try #require(await store.run("sleep", ["20"], patience: 0.3))
+    #expect(silent.status != 0 && silent.error == AgentStore.unanswered.error && Date().timeIntervalSince(started) < 5)
+    #expect(await store.run("sh", ["-c", "printf alive"])?.output == Data("alive".utf8), "the store's connection is as live as before")
     store.quit()
 }

@@ -105,14 +105,8 @@ final class FileTreeStore {
     func browser(for record: FileTreeRecord) -> FileBrowserModel {
         if let model = browsers[record.id] { return model }
         // Another host's files are read there, by whichever store is connected to it at the time.
-        let files = host(of: record.id).map { host in
-            HostFiles(run: { [weak self] executable, arguments, input in await self?.agents(host)?.run(executable, arguments, input: input) },
-                      carry: { [weak self] executable, arguments, input, bulk, patience in
-                          await self?.agents(host)?.run(executable, arguments, input: input, bulk: bulk, patience: patience)
-                      },
-                      intent: { [weak self] intent, args in await self?.agents(host)?.intent(intent, args) })
-        }
-        let model = FileBrowserModel(root: record.worktree, files: files)
+        let store = host(of: record.id).map { host in { [weak self] in self?.agents(host) } as () -> AgentStore? }
+        let model = FileBrowserModel(root: record.worktree, host: store)
         browsers[record.id] = model
         return model
     }

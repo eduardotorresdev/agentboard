@@ -130,7 +130,8 @@ extension AgentStore {
 
     /// The host's own data folder, asked once; nil when the host can't say.
     func askHostDataFolder() async -> String? {
-        if hostDataFolder == nil, let printed = await files?.output("agentboard", ["data-folder"]) {
+        if host != nil, hostDataFolder == nil, let ran = await run("agentboard", ["data-folder"]), ran.status == 0 {
+            let printed = String(decoding: ran.output, as: UTF8.self)
             let path = printed.trimmingCharacters(in: .whitespacesAndNewlines)
             if path.hasPrefix("/") { hostDataFolder = path }
         }
@@ -147,8 +148,8 @@ extension AgentStore {
         let url = ImageFiles.url(of: file, in: dataFolder)
         guard let data = await Task.detached(operation: { try? Data(contentsOf: url, options: .mappedIfSafe) }).value,
               data.count <= HostMediaFailure.maximumBytes else { throw HostMediaFailure.tooLarge }
-        guard let folder = await hostMediaFolder(), let files,
-              await files.write(data, to: folder + "/" + file, piece: Self.attachmentPiece, progress: progress) else {
+        guard let folder = await hostMediaFolder(),
+              await write(data, to: folder + "/" + file, piece: Self.attachmentPiece, progress: progress) else {
             throw HostMediaFailure.unreachable
         }
     }
@@ -240,7 +241,7 @@ extension AgentStore {
         mediaNotes[file] = L("Fetching from \(host.name)…")
         Task {
             var note: String? = L("Couldn't fetch this from \(host.name).")
-            if let asked = await intent("media.get", IntentArgs(hash: file), patience: HostFiles.patience(sending: limit)) {
+            if let asked = await intent("media.get", IntentArgs(hash: file), patience: Self.patience(sending: limit)) {
                 switch asked {
                 // shortcut: the core takes ImageFiles.maximumBytes; a smaller `limit` is checked once the bytes are here.
                 case .failure(let error) where error.code == "tooLarge":
@@ -257,7 +258,7 @@ extension AgentStore {
                 default: break
                 }
             } else if let folder = await hostMediaFolder(),
-               let ran = await run("sh", ["-c", Self.fetchScript, "sh", folder + "/" + file, String(limit)], bulk: true, patience: HostFiles.patience(sending: limit)) {
+               let ran = await run("sh", ["-c", Self.fetchScript, "sh", folder + "/" + file, String(limit)], bulk: true, patience: Self.patience(sending: limit)) {
                 if ran.status == 3 {
                     note = L("Larger than \(limit / 1024 / 1024) MB: too large to bring from \(host.name).")
                 } else if ran.status == 0 {

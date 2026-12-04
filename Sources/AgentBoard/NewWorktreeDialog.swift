@@ -71,7 +71,7 @@ struct NewWorktreeDialog: View {
                 }
                 .buttonStyle(DialogButtonStyle(prominent: true))
                 .keyboardShortcut(.defaultAction)
-                .disabled(draft.trimmedName.isEmpty || draft.problem != nil || draft.isCreating || (hostID != nil && draft.host == nil && draft.core == nil))
+                .disabled(draft.trimmedName.isEmpty || draft.problem != nil || draft.isCreating || (hostID != nil && draft.core == nil))
             }
         }
         .animation(.smooth, value: draft.step)
@@ -151,23 +151,16 @@ struct NewWorktreeDialog: View {
     }
 
     /// Connects to the picked host, so the name is checked and the worktree made there: by its
-    /// core when it takes intents, else by git through `run`.
+    /// core (an older local one leaves it to git here).
     private func reach(_ host: UUID?) async {
-        if draft.host != nil { draft.host = nil }
         if draft.core != nil { draft.core = nil }
-        if let core = await store.intentCore(host) {
+        do {
+            let core: AgentStore? = if let host { try await store.hostCore(host) } else { await store.intentCore(nil) }
             let args = await store.intentArgs(project.path, on: host)
             guard !Task.isCancelled else { return }
             if host != nil, args.origin == nil { return }
             draft.args = args
             draft.core = core
-            return
-        }
-        guard let host else { return }
-        do {
-            let git = try await store.gitHost(host)
-            guard !Task.isCancelled else { return }
-            draft.host = git
         } catch {
             guard !Task.isCancelled else { return }
             draft.error = error.localizedDescription
@@ -199,7 +192,7 @@ struct NewWorktreeDialog: View {
     }
 
     private func abbreviated(_ path: String) -> String {
-        DisplayPath.short(path, base: draft.host?.knownClone(of: project.path) ?? draft.check.map { WorktreeDraft.home(of: $0) } ?? project.path)
+        DisplayPath.short(path, base: draft.check.map { WorktreeDraft.home(of: $0) } ?? project.path)
     }
 }
 
@@ -233,15 +226,6 @@ final class WorktreeDraft {
     let repository: String
     /// What a core creating the worktree said it is doing (`cloning`, `fetching`), while it does.
     var step: String?
-    /// The host the worktree is made on, through `run`, for a core that predates intents; nil
-    /// is this Mac. Checks made for another don't count.
-    var host: GitHost? {
-        didSet {
-            check = nil
-            error = nil
-            revision += 1
-        }
-    }
     /// The core that checks names and makes the worktree, this Mac's or a host's, when it takes
     /// intents (docs/bus.md); `args` find the project there.
     var core: AgentStore? {
@@ -281,7 +265,7 @@ final class WorktreeDraft {
     var problem: String? { check?.name == trimmedName ? check?.problem : nil }
 
     func validate() async {
-        let name = trimmedName, repository = repository, host = host
+        let name = trimmedName, repository = repository
         guard !name.isEmpty else { check = nil; return }
         try? await Task.sleep(for: .milliseconds(120))
         guard !Task.isCancelled, !isCreating else { return }
@@ -293,7 +277,7 @@ final class WorktreeDraft {
             result = (try? await core.ask("worktree.check", args)).map { Self.check(name, from: $0) }
         } else {
             // Never throws: the body doesn't, and cancelling only stops its git.
-            result = try? await Git.blocking({ Self.inspect(name, in: repository, on: host) })
+            result = try? await Git.blocking({ Self.inspect(name, in: repository) })
         }
         guard let result, !Task.isCancelled, !isCreating, result.name == trimmedName else { return }
         check = result
@@ -313,7 +297,7 @@ final class WorktreeDraft {
         guard check.problem == nil else { return }
         isCreating = true
         error = nil
-        let branch = check.branch, repository = repository, host = host, core = core
+        let branch = check.branch, repository = repository, core = core
         var args = args
         args.branch = branch
         if case .newBranch(let base) = check.start { args.base = base }
@@ -323,7 +307,7 @@ final class WorktreeDraft {
                 let made = try await core.ask("worktree.create", args, patience: 600) { self?.step = $0.step }
                 return Git.CreatedWorktree(path: made.path ?? "", warning: made.warning)
             }
-            return try await Git.blocking { try host.map { try Git.createWorktree(branch: branch, in: repository, on: $0) } ?? Git.createWorktree(branch: branch, in: repository) }
+            return try await Git.blocking { try Git.createWorktree(branch: branch, in: repository) }
         }
         do {
             let result = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
@@ -345,13 +329,10 @@ final class WorktreeDraft {
     /// What decides the branch and folder for `name`: the name itself when a branch has
     /// exactly that name (locally or on a remote); otherwise a slug of it, numbered past folders
     /// and branches already taken. Branch names are compared ignoring case, as the volume may.
-    /// On `host` the folder goes beside its clone of the repository, and what that clone already
-    /// has (worktrees, folders, branches) is taken too; where the branch starts is still decided
-    /// here, as for a worktree on this Mac.
-    nonisolated static func inspect(_ name: String, in repository: String, on host: GitHost? = nil) -> Check {
-        let home = host?.clone(of: repository) ?? repository
-        func there<T>(_ body: () -> T) -> T { Git.$host.withValue(host, operation: body) }
-        let locals = ((Git.refs("refs/heads/", in: repository) ?? []) + (host == nil ? [] : there { Git.refs("refs/heads/", in: home) } ?? []))
+    nonisolated static func inspect(_ name: String, in repository: String) -> Check {
+        let home = repository
+        func there<T>(_ body: () -> T) -> T { body() }
+        let locals = (Git.refs("refs/heads/", in: repository) ?? [])
             .map { String($0.dropFirst("refs/heads/".count)) }
         let open = there { Git.worktrees(at: home) } ?? []
         let same = { (a: String, b: String) in a.caseInsensitiveCompare(b) == .orderedSame }
