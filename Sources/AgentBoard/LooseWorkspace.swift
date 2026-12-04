@@ -28,6 +28,10 @@ enum LooseWorkspace {
 
     static let symbol = "scribble.variable"
 
+    /// The Darwin notification posted after another process (the phone, through its host) adds one
+    /// to the database: the sidebar reads them again.
+    static let changed = "dev.agentboard.workspaces"
+
     /// What it is called until the user names it.
     static var defaultTitle: String { L("Workspace") }
 }

@@ -73,12 +73,15 @@ struct Worktree: Identifiable, Hashable, Codable {
     /// As the Mac's sidebar (`WorktreeTitle`): its name, else "Main" or the folder made readable; never the branch.
     var title: String {
         if let name { return name }
+        if isLoose { return LooseWorkspace.defaultTitle }
         if isMain { return "Main" }
         let folder = (path as NSString).lastPathComponent
         let words = folder.replacingOccurrences(of: "-", with: " ").replacingOccurrences(of: "_", with: " ")
             .split(separator: " ").joined(separator: " ")
         return words.isEmpty ? folder : words.prefix(1).uppercased() + words.dropFirst()
     }
+    /// A workspace of no project (`LooseWorkspace`), shown under its organization, not a project.
+    var isLoose: Bool { project.isEmpty && LooseWorkspace.organization(of: path) != nil }
     /// Project, then worktree, as the Mac's `ProjectStore.Place.title`.
     var place: String { [project, title].filter { !$0.isEmpty }.joined(separator: " - ") }
 }
@@ -92,6 +95,8 @@ struct OrganizationGroup: Identifiable, Equatable {
     }
     let organization: Organization
     var projects: [Project]
+    /// Its workspaces of no project, oldest first, as the Mac's sidebar lists them.
+    var workspaces: [Worktree] = []
     var id: String { organization.id?.uuidString ?? "" }
 
     /// Grouped by organization then project, worktrees from every host together. Worktrees whose
@@ -101,11 +106,16 @@ struct OrganizationGroup: Identifiable, Equatable {
         let order = Dictionary(browse.worktrees.enumerated().map { ($1.id, $0) }, uniquingKeysWith: min)
         var result = browse.organizations.map { OrganizationGroup(organization: $0, projects: []) }
         for worktree in browse.worktrees {
-            let key = known.contains(worktree.organization) ? worktree.organization : Organization.local.id
+            let owner = worktree.isLoose ? worktree.organization ?? LooseWorkspace.organization(of: worktree.path) : worktree.organization
+            let key = known.contains(owner) ? owner : Organization.local.id
             if !result.contains(where: { $0.organization.id == key }) {
                 result.append(OrganizationGroup(organization: .local, projects: []))
             }
             let index = result.firstIndex { $0.organization.id == key }!
+            if worktree.isLoose {
+                result[index].workspaces.append(worktree)
+                continue
+            }
             let name = worktree.project.isEmpty ? "Other folders" : worktree.project
             if let p = result[index].projects.firstIndex(where: { $0.name == name }) {
                 result[index].projects[p].worktrees.append(worktree)
@@ -255,9 +265,11 @@ struct AccountCatalog: CatalogSource {
                 found[index].projectPosition = project.position
             }
         }
-        // What the host's board shows (and the catalog lists for it) that git didn't: cards in a folder outside any clone.
+        // What the host's board shows (and the catalog lists for it) that git didn't: its loose
+        // workspaces, and cards in a folder outside any clone.
         let host = link.host.id.lowercased()
-        for extra in Self.listed(on: host, in: document) + link.worktrees.map({ Worktree(path: $0, host: host) })
+        let loose = await LooseWorkspace.list(on: link).map { Worktree(path: $0.path, organization: $0.organization, host: host, name: $0.name) }
+        for extra in loose + Self.listed(on: host, in: document) + link.worktrees.map({ Worktree(path: $0, host: host) })
         where !found.contains(where: { $0.path == extra.path }) {
             found.append(extra)
         }
@@ -265,7 +277,8 @@ struct AccountCatalog: CatalogSource {
         for index in found.indices {
             found[index].host = host
             let entry = listed.first { $0.path == found[index].path }
-            found[index].name = entry?.name
+            // A loose workspace's name is the board's, not the catalog's.
+            if !found[index].isLoose { found[index].name = entry?.name }
             found[index].position = entry?.position
             found[index].projectPosition = found[index].projectPosition ?? entry?.projectPosition
         }

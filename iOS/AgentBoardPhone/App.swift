@@ -187,6 +187,16 @@ struct Fingerprint: View {
         link(id: worktree.host)?.needsYou.filter { $0.card.worktree == worktree.path }.count ?? 0
     }
 
+    /// The most pressing of an organization's agents, as the Mac switcher's dot: waiting for the
+    /// user outranks crashed; nil when neither.
+    func attention(in group: OrganizationGroup) -> CardStatus? {
+        group.projects.flatMap(\.worktrees).compactMap { worktree -> CardStatus? in
+            guard let link = link(id: worktree.host) else { return nil }
+            return link.cards.filter { $0.worktree == worktree.path && $0.runner == nil }.map(link.status(of:))
+                .filter { $0 == .waiting || $0 == .crashed }.max()
+        }.max()
+    }
+
     /// Every agent in Needs you now, on any host: in its terminal or on a decision.
     var waitingAgents: [(link: HostLink, card: Card)] {
         links.values.flatMap { link in
@@ -261,6 +271,8 @@ struct BrowseView: View {
     /// Only the newest load lands: an older one finishing late would put back what it saw.
     @State private var loads = 0
     @State private var banner: (card: Card, link: HostLink, more: Int)?
+    @State private var makingWorkspace = false
+    @State private var workspaceError: String?
     @Environment(\.scenePhase) private var scenePhase
 
     init(account: Account) {
@@ -393,6 +405,16 @@ struct BrowseView: View {
                         Button { withAnimation(.snappy) { selected = group.id } } label: {
                             HStack(spacing: 8) {
                                 Avatar(organization: group.organization, size: 28)
+                                    .overlay(alignment: .topTrailing) {
+                                        // Another organization with an agent waiting or crashed, as the Mac's switcher.
+                                        if !on, let status = hosts.attention(in: group), let mark = status.pill?.fill {
+                                            Circle().fill(mark).frame(width: 9, height: 9)
+                                                .padding(2).background(Theme.surface, in: .circle)
+                                                .offset(x: 4, y: -4)
+                                                .transition(.scale.combined(with: .opacity))
+                                                .accessibilityLabel(status.label)
+                                        }
+                                    }
                                 Text(group.organization.name).font(Theme.Font.label).foregroundStyle(on ? Theme.deep : Theme.ink)
                             }
                             .padding(.leading, 6).padding(.trailing, 12).padding(.vertical, 6)
@@ -426,8 +448,66 @@ struct BrowseView: View {
             if group.projects.isEmpty {
                 Text("No worktrees in this organization on your hosts yet.").font(Theme.Font.body).foregroundStyle(Theme.inkMuted)
             }
+            workspaces(of: group).padding(.top, 14)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// The organization's workspaces of no project, and making a new one, as the Mac's sidebar.
+    @ViewBuilder private func workspaces(of group: OrganizationGroup) -> some View {
+        let maker = hosts.list.first { $0.online && Caffeinate.isMac($0) && hosts.link(id: $0.id)?.phase == .connected }
+        if !group.workspaces.isEmpty || maker != nil {
+            HStack {
+                Text("WORKSPACES").font(Theme.Font.eyebrow).tracking(Theme.Font.eyebrowTracking).foregroundStyle(Theme.inkMuted)
+                Spacer()
+                if let maker, let link = hosts.link(id: maker.id) {
+                    Button {
+                        Task { await makeWorkspace(on: link, in: group.organization.id ?? OrganizationHome.defaultID) }
+                    } label: {
+                        Label("New workspace", systemImage: LooseWorkspace.symbol).font(Theme.Font.label)
+                    }
+                    .buttonStyle(SolidButton(fill: Theme.surfaceDeep, text: Theme.ink))
+                    .disabled(makingWorkspace)
+                    .accessibilityHint("A folder of its own, outside any project, with no git: agents set it up as they need.")
+                }
+            }
+            ForEach(group.workspaces) { worktree in
+                let waiting = hosts.waiting(in: worktree)
+                NavigationLink(value: worktree) {
+                    HStack(spacing: 12) {
+                        Image(systemName: LooseWorkspace.symbol)
+                            .font(Theme.Font.caption.weight(.bold)).foregroundStyle(Theme.onDeep)
+                            .frame(width: ProjectTile.size, height: ProjectTile.size)
+                            .background(Theme.deep, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(worktree.title).font(Theme.Font.title).foregroundStyle(Theme.ink)
+                            if waiting > 0 { Text("\(waiting) waiting for you").font(Theme.Font.caption).foregroundStyle(Theme.you) }
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right").font(Theme.Font.label).foregroundStyle(Theme.inkMuted)
+                    }
+                    .padding(14)
+                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+                }
+            }
+            if let workspaceError {
+                Text(workspaceError).font(Theme.Font.caption).foregroundStyle(Theme.danger)
+            }
+        }
+    }
+
+    private func makeWorkspace(on link: HostLink, in organization: UUID) async {
+        makingWorkspace = true
+        defer { makingWorkspace = false }
+        guard let folder = await LooseWorkspace.make(on: link, organization: organization) else {
+            withAnimation(.smooth) { workspaceError = "Couldn't make the workspace on \(link.host.name)." }
+            return
+        }
+        workspaceError = nil
+        let worktree = Worktree(path: folder, organization: organization, host: link.host.id.lowercased())
+        path.append(worktree)
+        await browse()
     }
 
     private func reload() async {
@@ -530,6 +610,7 @@ struct HostsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
                 if !hosts.list.isEmpty { ComputeHosts(hosts: hosts) }
+                CaffeinateHosts(hosts: hosts)
                 AgentUsageBlock(link: hosts.list.lazy.compactMap { hosts.link(id: $0.id) }.first { $0.phase == .connected }, organization: organization)
                 if hosts.list.isEmpty, hosts.error == nil {
                     Text("No hosts on this account yet.").font(Theme.Font.body).foregroundStyle(Theme.inkMuted)

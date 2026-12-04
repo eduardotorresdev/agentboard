@@ -122,21 +122,16 @@ struct ComputeHosts: View {
         .animation(.smooth, value: hosts.list.map { hosts.link(id: $0.id)?.hostStats })
     }
 
-    private static func symbol(_ platform: String?) -> String {
-        let platform = platform ?? ""
-        return platform.hasPrefix("linux") ? "server.rack" : platform.hasPrefix("windows") ? "pc" : "desktopcomputer"
-    }
-
     private func row(_ host: Host, stats: HostStats?) -> some View {
         let state = hosts.state(host)
         let online = state.text == "Online"
         let verdict = online ? stats.map { HostStats.verdict($0.strain) } : nil
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                Image(systemName: Self.symbol(host.platform))
-                    .font(Theme.Font.title).foregroundStyle(online ? Theme.ink : Theme.inkMuted)
-                    .frame(width: 40, height: 40)
-                    .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                // Tears and fills with static as the host strains; off while it can't be reached.
+                ComputeIcon(system: HostSystem(platform: host.platform ?? ""), strain: online ? stats?.strain ?? 0 : nil)
+                    .frame(width: 44, height: 44)
+                    .opacity(online ? 1 : 0.55)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(host.name).font(Theme.Font.heading).foregroundStyle(Theme.ink).lineLimit(1)
@@ -267,7 +262,9 @@ struct AgentUsageBlock: View {
     /// The bottom bar's gauges, which open Compute; else the whole block, with when each resets.
     var compact = false
     @State private var usage: AgentUsage?
-    private static let provider = AgentCatalog.provider(id: "claude")
+    /// The other agents' readings, by provider id.
+    @State private var others: [String: ProviderUsage] = [:]
+    @State private var selected = "claude"
 
     var body: some View {
         ZStack {
@@ -284,16 +281,19 @@ struct AgentUsageBlock: View {
                 .accessibilityLabel("Agent usage")
                 .accessibilityHint("Opens Compute, with when each limit resets.")
                 .transition(.opacity)
-            } else if let usage {
+            } else if usage != nil || !others.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 6) {
-                        AgentIcon(providerID: "claude").frame(width: 14, height: 14).accessibilityHidden(true)
-                        Text(Self.provider?.title ?? "").font(Theme.Font.label).foregroundStyle(Theme.ink)
-                        if let plan = usage.plan { Text(plan.capitalized).font(Theme.Font.caption).foregroundStyle(Theme.inkMuted) }
+                    header
+                    if selected == "claude", let usage {
+                        // Plans without a 5-hour limit get no session: only the week shows.
+                        if let session = usage.session { row("Session", session, color: Theme.accent) }
+                        if let week = usage.week { row("Week", week, color: Theme.deep) }
+                    } else if let other = others[selected] {
+                        if other.rows.isEmpty { Text("No active quota limits.").font(Theme.Font.caption).foregroundStyle(Theme.inkMuted) }
+                        ForEach(Array(other.rows.enumerated()), id: \.offset) { index, item in
+                            row(item.title, item.window, color: index == 0 ? Theme.accent : Theme.deep)
+                        }
                     }
-                    // Plans without a 5-hour limit get no session: only the week shows.
-                    if let session = usage.session { row("Session", session, color: Theme.accent) }
-                    if let week = usage.week { row("Week", week, color: Theme.deep) }
                 }
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -314,6 +314,53 @@ struct AgentUsageBlock: View {
                 try? await Task.sleep(nanoseconds: 60_000_000_000)
             }
         }
+        // The other agents keep one login per host, whatever the organization.
+        .task(id: compact ? "" : link?.host.id ?? "") {
+            withAnimation(.smooth) { others = [:] }
+            guard let link, !compact else { return }
+            while !Task.isCancelled {
+                for provider in ProviderUsage.providers {
+                    if let fresh = await ProviderUsage.fetch(provider, on: link), !Task.isCancelled { withAnimation(.smooth) { others[provider] = fresh } }
+                }
+                try? await Task.sleep(nanoseconds: 60_000_000_000)
+            }
+        }
+    }
+
+    /// The providers with a reading, in the catalog's order.
+    private var shown: [String] {
+        (["claude"] + ProviderUsage.providers).filter { $0 == "claude" ? usage != nil : others[$0] != nil }
+    }
+
+    private var plan: String? { selected == "claude" ? usage?.plan?.capitalized : others[selected]?.plan }
+
+    /// The selected agent and its plan; tabs for each agent with a reading, as the Mac's.
+    private var header: some View {
+        HStack(spacing: 6) {
+            AgentIcon(providerID: selected).frame(width: 14, height: 14).accessibilityHidden(true)
+            Text(AgentCatalog.provider(id: selected)?.title ?? "").font(Theme.Font.label).foregroundStyle(Theme.ink).lineLimit(1)
+            if let plan { Text(plan).font(Theme.Font.caption).foregroundStyle(Theme.inkMuted).lineLimit(1) }
+            Spacer(minLength: 4)
+            if shown.count > 1 {
+                HStack(spacing: 2) {
+                    ForEach(shown, id: \.self) { id in
+                        Button { withAnimation(.snappy) { selected = id } } label: {
+                            AgentIcon(providerID: id).frame(width: 14, height: 14)
+                                .opacity(selected == id ? 1 : 0.45)
+                                .frame(width: 34, height: 30)
+                                .background(selected == id ? Theme.accentSoft : .clear, in: RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(AgentCatalog.provider(id: id)?.title ?? id)
+                        .accessibilityAddTraits(selected == id ? .isSelected : [])
+                    }
+                }
+                .padding(2)
+                .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+            }
+        }
+        .onChange(of: shown) { _, shown in if !shown.contains(selected), let first = shown.first { selected = first } }
     }
 
     private static func color(_ window: AgentUsage.Window, _ color: Color) -> Color { window.used > 80 ? Theme.danger : color }

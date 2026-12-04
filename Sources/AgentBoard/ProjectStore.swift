@@ -1,6 +1,7 @@
 import AgentRuntime
 import AppKit
 import Foundation
+import notify
 import Observation
 import Orchestration
 
@@ -80,6 +81,7 @@ final class ProjectStore {
     var errorMessage: String?
     /// The shown organization's workspaces of no project (see `LooseWorkspace`), oldest first.
     private(set) var looseWorkspaces: [Worktree] = []
+    @ObservationIgnored private var workspacesToken: Int32 = 0
 
     let database: Database?
     /// Title writes go through their own connection on this queue, so a database another
@@ -103,6 +105,10 @@ final class ProjectStore {
         if database?.madeWorkspaces == true { makeListedWorktreesWorkspaces() }
         if database?.madeLooseWorkspaces == true { keepOldBoards() }
         reload()
+        // The phone adds loose workspaces to the database itself, then says so.
+        notify_register_dispatch(LooseWorkspace.changed, &workspacesToken, .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.reload(listing: false) }
+        }
     }
 
     /// Once, when workspaces came: the worktrees the sidebar listed until then (every one but the
