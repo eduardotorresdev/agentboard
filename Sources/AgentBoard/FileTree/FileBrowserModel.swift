@@ -170,7 +170,7 @@ final class FileBrowserModel {
         Task {
             let states: [String: String]
             if let host {
-                states = (try? await host()?.intent("git.status", IntentArgs(worktree: root, files: true))?.get())?.files ?? [:]
+                states = (try? await host()?.ask("git.status", IntentArgs(worktree: root, files: true)))?.files ?? [:]
             } else {
                 states = await Task.detached { Intents.fileStates(in: root) }.value
             }
@@ -200,7 +200,7 @@ final class FileBrowserModel {
         if let host, index == nil {
             // One listing for every search until the next reload, however large the repository.
             let store = host()
-            index = Task { (try? await store?.intent("fs.index", IntentArgs(path: root))?.get())?.paths }
+            index = Task { (try? await store?.ask("fs.index", IntentArgs(path: root)))?.paths }
         }
         let index = index, host = host
         searchTask = Task {

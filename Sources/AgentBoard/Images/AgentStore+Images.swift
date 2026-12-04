@@ -150,7 +150,7 @@ extension AgentStore {
               data.count <= HostMediaFailure.maximumBytes else { throw HostMediaFailure.tooLarge }
         guard let folder = await hostMediaFolder() else { throw HostMediaFailure.unreachable }
         // Named by content: a picture the host has already goes once.
-        if (try? await ask("fs.stat", IntentArgs(paths: [folder + "/" + file])))?.entries?.first != nil { return progress(1) }
+        if (try? await ask("fs.stat", IntentArgs(paths: [folder + "/" + file])))?.entries?.first?.kind == "file" { return progress(1) }
         guard await write(data, to: folder + "/" + file, piece: Self.attachmentPiece, progress: progress) else {
             throw HostMediaFailure.unreachable
         }
