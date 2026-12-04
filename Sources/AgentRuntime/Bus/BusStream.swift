@@ -71,8 +71,30 @@ public struct BusScheduler {
     private var credit: [UInt32: Int] = [:]
     private var minRTT: Double?
     private var lastRTT: Double?
+    /// Bytes a second the receiver consumed, from its credit grants (smoothed).
+    private var bandwidth: Double?
+    private var lastGrant: Double?
 
     public init() {}
+
+    /// A chunk takes about 10 ms of the measured bandwidth, within 16...64 KiB: on a slow link a key
+    /// never waits long behind one.
+    public static func chunkSize(bytesPerSecond: Double?) -> Int {
+        guard let rate = bytesPerSecond else { return 16 * 1024 }
+        return min(max(Int(rate * 0.01), 16 * 1024), BusFrame.maxPayload)
+    }
+
+    /// The receiver granted `bytes` more at `now` (seconds, any monotonic clock).
+    public mutating func noteGranted(_ bytes: Int, at now: Double) {
+        if let lastGrant {
+            let rate = Double(bytes) / max(now - lastGrant, 0.001)
+            bandwidth = bandwidth.map { $0 * 0.75 + rate * 0.25 } ?? rate
+        }
+        lastGrant = now
+    }
+
+    /// The payload size for the next background stream's chunks.
+    public var chunkSize: Int { Self.chunkSize(bytesPerSecond: bandwidth) }
 
     public mutating func enqueue(_ frame: BusFrame) { queues[frame.lane, default: []].append(frame) }
 

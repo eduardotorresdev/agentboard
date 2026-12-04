@@ -247,7 +247,11 @@ public final class CoreServer: @unchecked Sendable {
             guard let service else { return }
             MainActor.assumeIsolated { service.received(Data(payload), from: client) }
         case .status:
-            if let ms = Liveness.ping(in: payload) { client.socket?.send(.status, Liveness.message("pong", ms)) }
+            if let ms = Liveness.ping(in: payload) {
+                client.socket?.send(.status, Liveness.message("pong", ms))
+            } else if let ms = Liveness.pong(in: payload) {
+                client.roundTrip(MonotonicClock.now() - Double(ms) / 1000)
+            }
         case .snapshot, .sequenced:
             break
         }
@@ -311,8 +315,7 @@ public final class CoreServer: @unchecked Sendable {
                     client.resynced(id)
                     gap.withUnsafeBytes { client.sendOutput(id, $0) }
                 } else {
-                    client.send(CoreEvent.terminalOffset(session: id, offset: hosted.outputEnd))
-                    client.sendSnapshot(id, terminal.snapshot())
+                    client.sendScreen(id, offset: hosted.outputEnd, terminal.snapshot())
                     client.resynced(id)
                 }
                 hosted.add(client)
@@ -341,8 +344,10 @@ public final class CoreServer: @unchecked Sendable {
             let key = BusSession.key(channelKey: lineKey)
             guard let id = UUID(uuidString: session), clients.values.contains(where: { $0.session == id }),
                   BusSession.verify(proof: proof, sessionKey: key, session: session) else { return client.socket?.close() ?? () }
-            // A background line: it runs programs for its board and is answered on itself.
+            // A background line: it runs programs for its board and is answered on itself, and carries
+            // the board's big snapshots, paced by its interactive line's round trip.
             client.version = CoreProtocol.version
+            if let socket = client.socket { clients.values.first { $0.session == id }?.addBackground(socket) }
         case .run(let call, let executable, let arguments, let directory, let input):
             switch answered.begin(call) {
             case .running: return
@@ -485,8 +490,11 @@ public final class CoreServer: @unchecked Sendable {
         client.send(CoreEvent.status(id: hosted.id, status: hosted.session.status))
         hosted.session.withTerminal { terminal in
             // Where the snapshot stands in the output, for resuming from it later.
-            if client.session != nil { client.send(CoreEvent.terminalOffset(session: hosted.id, offset: hosted.outputEnd)) }
-            client.sendSnapshot(hosted.id, terminal.snapshot())
+            if client.session != nil {
+                client.sendScreen(hosted.id, offset: hosted.outputEnd, terminal.snapshot())
+            } else {
+                client.sendSnapshot(hosted.id, terminal.snapshot())
+            }
             client.resynced(hosted.id)
             hosted.add(client)
         }
@@ -499,7 +507,8 @@ public final class CoreServer: @unchecked Sendable {
             let now = MonotonicClock.now()
             for client in self.clients.values where client.session != nil {
                 switch client.tick(now) {
-                case .none: break
+                // With background lines the round trip is measured every second, not only when quiet.
+                case .none: if client.measuring { client.socket?.send(.status, Liveness.message("ping", Int64(now * 1000))) }
                 case .ping: client.socket?.send(.status, Liveness.message("ping", Int64(now * 1000)))
                 case .dead: client.socket?.close()
                 }
@@ -626,6 +635,37 @@ public final class CoreBoard: Hashable, @unchecked Sendable {
     }
 
     func resynced(_ id: UUID) { lock.withLock { _ = synced?.insert(id) } }
+
+    /// Its background lines (protocol 13): big snapshots go there, paced by this line's round trip.
+    private var background: [CoreSocket] = []
+
+    func addBackground(_ socket: CoreSocket) { lock.withLock { background.append(socket) } }
+
+    private func openBackground() -> [CoreSocket] {
+        lock.withLock {
+            background.removeAll { $0.isClosed }
+            return background
+        }
+    }
+
+    var measuring: Bool { !openBackground().isEmpty }
+
+    /// A snapshot and the output offset it was taken at (protocol 12). One over 64 KiB goes on a
+    /// background line when the board has one, so it never holds up keys on this one.
+    func sendScreen(_ id: UUID, offset: UInt64, _ bytes: [UInt8]) {
+        if bytes.count > BusFrame.maxPayload, let line = openBackground().first {
+            send(CoreEvent.terminalOffset(session: id, offset: offset, bulk: true))
+            line.send(.snapshot, id: id, bytes)
+        } else {
+            send(CoreEvent.terminalOffset(session: id, offset: offset))
+            sendSnapshot(id, bytes)
+        }
+    }
+
+    /// The interactive round trip, from a pong: background lines slow while it is high.
+    func roundTrip(_ seconds: Double) {
+        for line in openBackground() { line.noteRTT(max(seconds, 0)) }
+    }
 
     /// Sends its welcome, then keeps every event for `session` (protocol 12) from there on.
     func welcome(_ event: CoreEvent, session: UUID?) {

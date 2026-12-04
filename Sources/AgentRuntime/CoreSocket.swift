@@ -105,6 +105,17 @@ final class CoreSocket: @unchecked Sendable {
         withOutbox { appendFrame(BusFrame(lane: .control, flags: .last, payload: json)) }
     }
 
+    /// The interactive line's round trip, from its ping and pong: a background line holds its chunks while
+    /// it is over 25 ms above its minimum, and sends what waited once it falls back.
+    func noteRTT(_ seconds: Double) {
+        withOutbox {
+            scheduler.noteRTT(seconds)
+            pump()
+        }
+    }
+
+    var isClosed: Bool { lock.withLock { closed } }
+
     private func withOutbox(_ body: () -> Void) {
         let flush = lock.withLock { () -> Bool in
             guard !closed else { return false }
@@ -121,7 +132,7 @@ final class CoreSocket: @unchecked Sendable {
     private func busMessage(_ message: Data) {
         if mode == .background {
             nextStream &+= 1
-            BusStream.chunks(stream: nextStream, lane: .bulk, data: message).forEach { scheduler.enqueue($0) }
+            BusStream.chunks(stream: nextStream, lane: .bulk, data: message, chunkSize: scheduler.chunkSize).forEach { scheduler.enqueue($0) }
             return pump()
         }
         let lane: BusLane = switch FrameKind(rawValue: message[message.startIndex]) {
@@ -272,6 +283,7 @@ final class CoreSocket: @unchecked Sendable {
                        let credit = object["credit"] as? [String: Any], let stream = credit["stream"] as? Int, let bytes = credit["bytes"] as? Int {
                         withOutbox {
                             scheduler.grant(stream: UInt32(truncatingIfNeeded: stream), bytes: bytes)
+                            scheduler.noteGranted(bytes, at: Double(DispatchTime.now().uptimeNanoseconds) / 1e9)
                             pump()
                         }
                     } else {

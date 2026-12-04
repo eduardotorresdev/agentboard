@@ -335,7 +335,7 @@ impl<S: CoreService> CoreServer<S> {
         self.boards_accepted += 1;
         let key = self.boards_accepted;
         let socket = CoreSocket::new(stream);
-        let link = Link { socket: Some(socket.clone()), session: None, journal: None, synced: None, liveness: Liveness::new(core_resume::now()), generation: 0 };
+        let link = Link { socket: Some(socket.clone()), session: None, journal: None, synced: None, liveness: Liveness::new(core_resume::now()), background: Vec::new(), generation: 0 };
         let client = CoreBoard {
             inner: Arc::new(BoardInner { link: Mutex::new(link), number: key, version: AtomicI64::new(0), answers_questions: AtomicI8::new(0), hears_all_statuses: AtomicBool::new(false), hears_host: AtomicBool::new(false) }),
         };
@@ -401,6 +401,8 @@ impl<S: CoreService> CoreServer<S> {
             FrameKind::Status => {
                 if let (Some(ms), Some(socket)) = (core_resume::ping(&payload), client.socket()) {
                     socket.send(FrameKind::Status, &core_resume::status_message("pong", ms));
+                } else if let Some(ms) = core_resume::pong(&payload) {
+                    client.round_trip(core_resume::now() - ms as f64 / 1000.0);
                 }
             }
             FrameKind::Snapshot | FrameKind::Sequenced => {}
@@ -476,8 +478,7 @@ impl<S: CoreService> CoreServer<S> {
                                 client.send_output(id, &gap);
                             }
                             None => {
-                                client.send_event(&CoreEvent::TerminalOffset { session: id, offset: hosted.output_end() });
-                                client.send_snapshot(id, &terminal.snapshot());
+                                client.send_screen(id, hosted.output_end(), &terminal.snapshot());
                                 client.resynced(id);
                             }
                         }
@@ -530,8 +531,13 @@ impl<S: CoreService> CoreServer<S> {
                 if !known || !bus::verify_join_proof(&key, &session, &proof) {
                     return client.close();
                 }
-                // A background line: it runs programs for its board and is answered on itself.
+                // A background line: it runs programs for its board and is answered on itself, and
+                // carries the board's big snapshots, paced by its interactive line's round trip.
                 client.inner.version.store(core_protocol::VERSION, Ordering::Relaxed);
+                let board = self.clients.values().find(|board| board.session().is_some() && board.session() == Uuid::parse(&session));
+                if let (Some(board), Some(socket)) = (board, client.socket()) {
+                    board.inner.link.lock().unwrap().background.push(socket);
+                }
             }
             CoreRequest::Leave {} => client.leave(),
             CoreRequest::Run { call, executable, arguments, directory, input } => {
@@ -575,9 +581,10 @@ impl<S: CoreService> CoreServer<S> {
         hosted.session.with_terminal(|terminal| {
             // Where the snapshot stands in the output, for resuming from it later.
             if client.session().is_some() {
-                client.send_event(&CoreEvent::TerminalOffset { session: hosted.id, offset: hosted.output_end() });
+                client.send_screen(hosted.id, hosted.output_end(), &terminal.snapshot());
+            } else {
+                client.send_snapshot(hosted.id, &terminal.snapshot());
             }
-            client.send_snapshot(hosted.id, &terminal.snapshot());
             client.resynced(hosted.id);
             hosted.add(client);
         });
@@ -807,6 +814,8 @@ struct Link {
     /// it resumes each terminal, so no output lands past a gap.
     synced: Option<HashSet<Uuid>>,
     liveness: Liveness,
+    /// Its background lines (protocol 13): big snapshots go there, paced by this line's round trip.
+    background: Vec<CoreSocket>,
     /// Counts its connections, to tell a late expiry from a current one.
     generation: u64,
 }
@@ -861,6 +870,34 @@ impl CoreBoard {
     fn send_snapshot(&self, id: Uuid, bytes: &[u8]) {
         if let Some(socket) = &self.inner.link.lock().unwrap().socket {
             socket.send_to(FrameKind::Snapshot, id, bytes);
+        }
+    }
+
+    /// A snapshot and the output offset it was taken at (protocol 12). One over 64 KiB goes on a
+    /// background line when the board has one, so it never holds up keys on this one.
+    fn send_screen(&self, id: Uuid, offset: u64, bytes: &[u8]) {
+        let background = {
+            let mut link = self.inner.link.lock().unwrap();
+            link.background.retain(|socket| !socket.is_closed());
+            link.background.first().cloned()
+        };
+        match background.filter(|_| bytes.len() > bus::MAX_PAYLOAD) {
+            Some(socket) => {
+                self.send_event(&CoreEvent::TerminalOffset { session: id, offset, bulk: Some(true) });
+                socket.send_to(FrameKind::Snapshot, id, bytes);
+            }
+            None => {
+                self.send_event(&CoreEvent::TerminalOffset { session: id, offset, bulk: None });
+                self.send_snapshot(id, bytes);
+            }
+        }
+    }
+
+    /// The interactive round trip, from a pong: background lines slow while it is high.
+    fn round_trip(&self, seconds: f64) {
+        let background = self.inner.link.lock().unwrap().background.clone();
+        for socket in background {
+            socket.note_rtt(Duration::from_secs_f64(seconds.max(0.0)));
         }
     }
 
@@ -944,8 +981,12 @@ impl CoreBoard {
             return;
         }
         let action = link.liveness.tick(now);
+        // With background lines the round trip is measured every second, not only when quiet.
+        link.background.retain(|socket| !socket.is_closed());
+        let measuring = !link.background.is_empty();
         let Some(socket) = &link.socket else { return };
         match action {
+            Action::None if measuring => socket.send(FrameKind::Status, &core_resume::status_message("ping", (now * 1000.0) as i64)),
             Action::None => {}
             Action::Ping => socket.send(FrameKind::Status, &core_resume::status_message("ping", (now * 1000.0) as i64)),
             Action::Dead => socket.close(),

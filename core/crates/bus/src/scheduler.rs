@@ -1,9 +1,9 @@
 //! Interactive frames first, lower lane first; background yields to a rising round trip and to credit.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::chunk::{parse_chunk, HEADER};
+use crate::chunk::{parse_chunk, HEADER, MAX_CHUNK, MIN_CHUNK};
 use crate::flow::Credits;
 use crate::frame::{flags, Frame, Lane};
 
@@ -15,6 +15,15 @@ pub struct Scheduler {
     pub credits: Credits,
     min_rtt: Option<Duration>,
     last_rtt: Option<Duration>,
+    /// Bytes a second the receiver consumed, from its credit grants (smoothed).
+    bandwidth: Option<f64>,
+    last_grant: Option<Instant>,
+}
+
+/// A chunk takes about 10 ms of the measured bandwidth, within 16..=64 KiB: on a slow link a key never
+/// waits long behind one.
+pub fn chunk_size_for(bytes_per_second: Option<f64>) -> usize {
+    bytes_per_second.map_or(MIN_CHUNK, |rate| ((rate * 0.01) as usize).clamp(MIN_CHUNK, MAX_CHUNK))
 }
 
 impl Scheduler {
@@ -28,6 +37,20 @@ impl Scheduler {
     pub fn record_rtt(&mut self, rtt: Duration) {
         self.min_rtt = Some(self.min_rtt.map_or(rtt, |min| min.min(rtt)));
         self.last_rtt = Some(rtt);
+    }
+
+    /// The receiver granted `bytes` more: it consumed that much since its last grant.
+    pub fn note_granted(&mut self, bytes: u64, now: Instant) {
+        if let Some(last) = self.last_grant {
+            let rate = bytes as f64 / now.duration_since(last).as_secs_f64().max(0.001);
+            self.bandwidth = Some(self.bandwidth.map_or(rate, |old| old * 0.75 + rate * 0.25));
+        }
+        self.last_grant = Some(now);
+    }
+
+    /// The chunk size for the next background stream (16..=64 KiB by measured bandwidth).
+    pub fn chunk_size(&self) -> usize {
+        chunk_size_for(self.bandwidth)
     }
 
     pub fn background_paused(&self) -> bool {

@@ -41,6 +41,11 @@ struct Liveness {
     static func ping(in payload: ArraySlice<UInt8>) -> Int64? {
         ((try? JSONSerialization.jsonObject(with: Data(payload))) as? [String: Any])?["ping"].flatMap { ($0 as? NSNumber)?.int64Value }
     }
+
+    /// The ms a pong echoes: when its ping was sent.
+    static func pong(in payload: ArraySlice<UInt8>) -> Int64? {
+        ((try? JSONSerialization.jsonObject(with: Data(payload))) as? [String: Any])?["pong"].flatMap { ($0 as? NSNumber)?.int64Value }
+    }
 }
 
 /// The events a core sent a board, kept for when it reconnects: the last `capacity`, none older

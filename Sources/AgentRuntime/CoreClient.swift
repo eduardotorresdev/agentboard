@@ -32,6 +32,12 @@ public final class CoreClient: @unchecked Sendable {
     private var _resumed = false
     private var offsets: [UUID: UInt64] = [:]
     private var runRequests: [UUID: CoreRequest] = [:]
+    /// From 13: its background lines, paced by this line's round trip; and on a background line, the
+    /// board's line it carries big snapshots for.
+    private var lines: [CoreClient] = []
+    private weak var parent: CoreClient?
+    /// Sessions whose snapshot comes on a background line: their output, held until it arrives.
+    private var awaitingSnapshot: [UUID: [Data]] = [:]
     private var liveness = Liveness(now: MonotonicClock.now())
     /// The time liveness is measured in, in seconds; tests set their own.
     var clock: @Sendable () -> Double = { MonotonicClock.now() }
@@ -330,7 +336,12 @@ public final class CoreClient: @unchecked Sendable {
             }) else { return }
             received(inner, payload)
         case .status:
-            if let ms = Liveness.ping(in: payload) { socket.send(.status, Liveness.message("pong", ms)) }
+            if let ms = Liveness.ping(in: payload) {
+                socket.send(.status, Liveness.message("pong", ms))
+            } else if let ms = Liveness.pong(in: payload) {
+                let rtt = max(clock() - Double(ms) / 1000, 0)
+                for line in openLines() { line.socket.noteRTT(rtt) }
+            }
         case .control:
             guard let event = try? JSONDecoder().decode(CoreEvent.self, from: Data(payload)) else { return }
             switch event {
@@ -370,17 +381,28 @@ public final class CoreClient: @unchecked Sendable {
                 }?.resume(returning: Ran(status: status, output: output, error: error))
             case .host(let stats):
                 onHost?(stats)
-            case .terminalOffset(let id, let offset):
-                lock.withLock { offsets[id] = offset }
+            case .terminalOffset(let id, let offset, let bulk):
+                lock.withLock {
+                    offsets[id] = offset
+                    // The screen stays as it was until the big snapshot comes on a background line.
+                    if bulk == true { awaitingSnapshot[id] = [] }
+                }
             }
         case .data:
             guard let id = UUID(bytes: payload) else { return }
             let bytes = payload.dropFirst(16)
-            lock.withLock { if let offset = offsets[id] { offsets[id] = offset + UInt64(bytes.count) } }
-            guard let session = mirror(id) else { return }
+            let held = lock.withLock { () -> Bool in
+                if let offset = offsets[id] { offsets[id] = offset + UInt64(bytes.count) }
+                guard awaitingSnapshot[id] != nil else { return false }
+                awaitingSnapshot[id]!.append(Data(bytes))
+                return true
+            }
+            guard !held, let session = mirror(id) else { return }
             bytes.withUnsafeBytes { session.coreReceived($0) }
         case .snapshot:
-            guard let id = UUID(bytes: payload), let session = mirror(id) else { return }
+            guard let id = UUID(bytes: payload) else { return }
+            if let parent = lock.withLock({ parent }) { return parent.bulkSnapshot(id, Array(payload.dropFirst(16))) }
+            guard let session = mirror(id) else { return }
             session.coreSnapshot(Array(payload.dropFirst(16)))
         case .service:
             let data = Data(payload)
@@ -392,9 +414,41 @@ public final class CoreClient: @unchecked Sendable {
         }
     }
 
+    /// A snapshot that came on a background line: shown, then the output held since its offset.
+    private func bulkSnapshot(_ id: UUID, _ bytes: [UInt8]) {
+        queue.async { [self] in
+            let held = lock.withLock { awaitingSnapshot.removeValue(forKey: id) } ?? []
+            guard let session = mirror(id) else { return }
+            session.coreSnapshot(bytes)
+            for data in held { data.withUnsafeBytes { session.coreReceived($0) } }
+        }
+    }
+
+    /// A background line ended: sessions still waiting on its snapshot go on from the screen they kept.
+    private func releaseHeld() {
+        queue.async { [self] in
+            let held = lock.withLock { () -> [UUID: [Data]] in
+                defer { awaitingSnapshot.removeAll() }
+                return awaitingSnapshot
+            }
+            for (id, chunks) in held {
+                guard let session = mirror(id) else { continue }
+                for data in chunks { data.withUnsafeBytes { session.coreReceived($0) } }
+            }
+        }
+    }
+
+    private func openLines() -> [CoreClient] {
+        lock.withLock {
+            lines.removeAll { line in !line.lock.withLock { line._connected } }
+            return lines
+        }
+    }
+
     /// The sessions mirrored here keep what they last showed: whoever reconnects decides what
     /// becomes of them.
     private func lost() {
+        lock.withLock { parent }?.releaseHeld()
         let waiting = lock.withLock { () -> [CheckedContinuation<Ran?, Never>] in
             _connected = false
             // A session to resume keeps its runs: they go again once it is back.
@@ -420,7 +474,11 @@ public final class CoreClient: @unchecked Sendable {
             return nil
         }
         let line = CoreClient(fd: fd)
-        line.lock.withLock { line.welcome = versions }
+        line.lock.withLock {
+            line.welcome = versions
+            line.parent = self
+        }
+        lock.withLock { lines.append(line) }
         line.socket.upgrade(background: true)
         line.socket.start()
         let key = BusSession.key(channelKey: SymmetricKey(data: lineKey))
@@ -461,7 +519,8 @@ public final class CoreClient: @unchecked Sendable {
             return liveness.tick(now)
         }
         switch action {
-        case .none: break
+        // With background lines the round trip is measured every second, not only when quiet.
+        case .none: if !openLines().isEmpty { socket.send(.status, Liveness.message("ping", Int64(now * 1000))) }
         case .ping: socket.send(.status, Liveness.message("ping", Int64(now * 1000)))
         case .dead: socket.close()
         }
