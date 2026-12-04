@@ -157,7 +157,7 @@ private let otherKey = "B" + String(repeating: "A", count: 42) + "="
     let store = rig.hosts.store(for: rig.host)
     try await waitUntil { store.isLoaded }
     let relayed = try #require(store.core)
-    store.hostPath = .relay
+    store.hostPath = RelayTransport.id
     let git = try await rig.projects.gitHost(rig.host)
 
     // The direct path doesn't open: everything stays as it is, and the user who asked hears so.
@@ -171,7 +171,7 @@ private let otherKey = "B" + String(repeating: "A", count: 42) + "="
     #expect(store.core === relayed)
     #expect(await rig.hosts.retryDirect(only: rig.host))
     try await waitUntil { store.core != nil && store.core !== relayed }
-    try await waitUntil { if case .direct = store.hostPath { true } else { false } }
+    try await waitUntil { store.hostPath == DirectTransport.id }
     #expect(store.notice == nil)
     let ran = try #require(await store.run("sh", ["-c", "printf %s direct"]))
     #expect(String(decoding: ran.output, as: UTF8.self) == "direct")

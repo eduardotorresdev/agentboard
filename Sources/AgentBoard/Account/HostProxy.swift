@@ -427,8 +427,7 @@ extension HostProxy {
             // Read at each connection: the token and the host's key and presence change.
             let target = DispatchQueue.main.sync { MainActor.assumeIsolated { account?.channel(to: host) } }
             return target.flatMap {
-                HostChannel.open(server: $0.server, token: $0.token, host: host, hostKey: $0.key, board: $0.board, carrying: .tcp(port: port),
-                                 addresses: $0.addresses).channel
+                HostChannel.open(server: $0.server, token: $0.token, host: $0.host, hostKey: $0.key, board: $0.board, carrying: .tcp(port: port)).channel
             }
         }
     }

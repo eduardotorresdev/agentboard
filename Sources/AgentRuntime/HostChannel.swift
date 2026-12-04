@@ -80,50 +80,157 @@ public enum HostChannel {
         return nil
     }
 
-    /// How a channel reached the host.
-    public enum Path: Sendable { case direct, relay }
+    /// The transports a board tries: the hidden user default `transports` (ids separated by
+    /// commas; `tailscale` when unset), so a build can be pointed back to `direct,relay` while
+    /// Tailscale settles (docs/transports.md, "Rollout"). Unknown ids are skipped.
+    public static func transports(server: URL, token: String, order: String? = nil) -> [HostTransport] {
+        let order = order ?? UserDefaults.standard.string(forKey: "transports") ?? TailscaleTransport.id
+        return order.split(separator: ",").compactMap { id -> HostTransport? in
+            switch id.trimmingCharacters(in: .whitespaces) {
+            case TailscaleTransport.id: TailscaleTransport()
+            case DirectTransport.id: DirectTransport()
+            case RelayTransport.id: RelayTransport(server: server, token: token)
+            default: nil
+            }
+        }
+    }
 
     /// Opens a channel to `host`, whose identity key is `hostKey` (the `public_key` it
-    /// registered), as `board`, carrying `carrying`. With `addresses` (the ones the host
-    /// registered) it first tries the host itself ("The direct path" in docs/hosts.md), and the
-    /// relay when that doesn't work; `took` hears which. Blocks until the host proved who it is
-    /// and said whether it trusts this board, or `timeout`: call it off the main thread.
+    /// registered), as `board`, carrying `carrying`, over `transports` (`transports(server:token:)`
+    /// when nil); `took` hears the id of the one that carried it. Blocks until the host proved
+    /// who it is and said whether it trusts this board, or `timeout`: call it off the main thread.
+    public static func open(server: URL, token: String, host: HostRecord, hostKey: Data, board: Board, carrying: Carrying = .core,
+                            transports: [HostTransport]? = nil, timeout: Double = 15, took: ((String) -> Void)? = nil) -> Opened {
+        open(host: host, hostKey: hostKey, board: board, carrying: carrying, transports: transports ?? self.transports(server: server, token: token),
+             timeout: timeout, took: took) { ticket(server: server, token: token, host: host.id) }
+    }
+
+    /// As before transports: the host's `addresses` directly, then the relay (pilots, end-to-end tests).
     public static func open(server: URL, token: String, host: UUID, hostKey: Data, board: Board, carrying: Carrying = .core,
-                            addresses: [String] = [], timeout: Double = 15, took: ((Path) -> Void)? = nil) -> Opened {
+                            addresses: [String] = [], timeout: Double = 15, took: ((String) -> Void)? = nil) -> Opened {
+        let transports: [HostTransport] = (addresses.isEmpty ? [] : [DirectTransport()]) + [RelayTransport(server: server, token: token)]
+        return open(server: server, token: token, host: HostRecord(id: host, addresses: addresses), hostKey: hostKey, board: board,
+                    carrying: carrying, transports: transports, timeout: timeout, took: took)
+    }
+
+    /// Dials every transport that is ready and not skipped at once, runs one handshake per
+    /// stream, and keeps the first the host answers on (trusted or pending); the others are
+    /// closed, their tickets wasted. `ticket` gives one ticket, asked once per attempt that needs it.
+    static func open(host: HostRecord, hostKey: Data, board: Board, carrying: Carrying, transports: [HostTransport], timeout: Double,
+                     took: ((String) -> Void)?, ticket: @escaping @Sendable () -> Data?) -> Opened {
         guard let identity = try? Curve25519.Signing.PublicKey(rawRepresentation: hostKey) else { return .failed }
         let kind = Data(carrying.text.utf8)
-
-        // A host that couldn't be reached directly a moment ago isn't asked again for every
-        // channel (a page opens many): each try costs a ticket and the wait on its addresses.
-        if !addresses.isEmpty, !unreachable.recently(host), let ticket = ticket(server: server, token: token, host: host) {
-          if let fd = reach(addresses) {
-            let line = direct(fd)
-            // The host gives a direct connection 5 seconds to say all of this.
-            let opened = admit(line, hostKey: hostKey, identity: identity, board: board, ticket: ticket, kind: kind, timeout: min(timeout, 5))
-            if opened != .failed {
-                took?(.direct)
-                return opened
+        var ready: [HostTransport] = []
+        var reason: String?
+        for transport in transports {
+            if case .unavailable(let why) = transport.availability() {
+                reason = reason ?? why
+                // Once it is back (the VPN turned on) it is tried at once, whatever failed before.
+                unreachable.forget(host.id, transport.id)
+            } else if !unreachable.recently(host.id, transport.id) {
+                // A transport that just failed isn't tried for every channel (a page opens many):
+                // each try costs a ticket and the wait on its addresses.
+                ready.append(transport)
             }
-            line.dispose()
-          }
-          unreachable.note(host)
         }
-
-        guard var components = URLComponents(url: server.appendingPathComponent("v1/hosts/\(host.uuidString)/connect"),
-                                             resolvingAgainstBaseURL: false) else { return .failed }
-        components.scheme = components.scheme == "http" ? "ws" : "wss"
-        var request = URLRequest(url: components.url!)
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        let task = URLSession.shared.webSocketTask(with: request)
-        task.resume()
-        let line = Line(send: { send($0, on: task, timeout: $1) }, receive: { receive(on: task, timeout: $0) },
-                        close: { task.cancel(with: .goingAway, reason: nil) }, dispose: {})
-        let opened = admit(line, hostKey: hostKey, identity: identity, board: board, ticket: nil, kind: kind, timeout: timeout)
-        if opened != .failed { took?(.relay) }
+        guard !ready.isEmpty else {
+            if let reason { failures.set(host.id, reason) }
+            return .failed
+        }
+        let race = Race(count: ready.count)
+        for (index, transport) in ready.enumerated() {
+            Thread.detachNewThread {
+                var pass: Data?
+                if transport.needsTicket {
+                    // None: the host is offline or the server slow, which says nothing of this transport.
+                    guard let given = ticket() else { return race.finish(index, .failed) }
+                    pass = given
+                }
+                guard let line = transport.dial(host, timeout: timeout) else {
+                    unreachable.note(host.id, transport.id)
+                    return race.finish(index, .failed)
+                }
+                guard race.start(index, line) else {
+                    line.close()
+                    return line.dispose()
+                }
+                // The host gives a Tailscale source 10 seconds to say all of this.
+                let opened = admit(line, hostKey: hostKey, identity: identity, board: board, ticket: pass, kind: kind, timeout: min(timeout, 10))
+                if opened.channel == nil { line.dispose() }
+                if opened == .failed { unreachable.note(host.id, transport.id) }
+                race.finish(index, opened)
+            }
+        }
+        let (opened, winner) = race.wait()
+        if let winner {
+            failures.set(host.id, nil)
+            took?(ready[winner].id)
+        } else {
+            failures.set(host.id, ready[0].unreachable)
+        }
         return opened
     }
 
-    /// The handshake, the board's proof (after the ticket, on the direct path), and what the
+    /// Why the last try to reach `host` found nothing, as its row says it; nil after one that did.
+    public static func failure(for host: UUID) -> String? { failures.get(host) }
+
+    /// The device's network path changed: every transport that just failed is worth a try again.
+    public static func networkChanged() { unreachable.networkChanged() }
+
+    static let failures = Failures()
+
+    final class Failures: @unchecked Sendable {
+        private let lock = NSLock()
+        private var said: [UUID: String] = [:]
+        func get(_ host: UUID) -> String? { lock.withLock { said[host] } }
+        func set(_ host: UUID, _ reason: String?) { lock.withLock { said[host] = reason } }
+    }
+
+    /// The attempts of one `open`: the first answer wins and closes the lines still trying.
+    final class Race: @unchecked Sendable {
+        private let lock = NSLock()
+        private let done = DispatchSemaphore(value: 0)
+        private var left: Int
+        private var lines: [Int: Line] = [:]
+        private var won: (opened: Opened, index: Int?) = (.failed, nil)
+
+        init(count: Int) { left = count }
+
+        /// Whether attempt `index` should go on with `line`: not once another one won.
+        func start(_ index: Int, _ line: Line) -> Bool {
+            lock.withLock {
+                guard won.index == nil else { return false }
+                lines[index] = line
+                return true
+            }
+        }
+
+        func finish(_ index: Int, _ opened: Opened) {
+            let (losers, late): ([Line], Int32?) = lock.withLock {
+                lines[index] = nil
+                left -= 1
+                if won.index == nil, opened != .failed {
+                    won = (opened, index)
+                    let losers = Array(lines.values)
+                    lines = [:]
+                    done.signal()
+                    return (losers, nil)
+                }
+                if left == 0, won.index == nil { done.signal() }
+                // A channel that came too late is nobody's.
+                return ([], opened.channel)
+            }
+            losers.forEach { $0.close() }
+            if let late { Darwin.close(late) }
+        }
+
+        func wait() -> (Opened, Int?) {
+            done.wait()
+            return lock.withLock { (won.opened, won.index) }
+        }
+    }
+
+    /// The handshake, the board's proof (after the ticket, where the transport needs one), and what the
     /// host makes of it: a channel carrying `kind` when it trusts the board. The line is closed
     /// unless a channel comes out of it.
     private static func admit(_ line: Line, hostKey: Data, identity: Curve25519.Signing.PublicKey, board: Board, ticket: Data?,
@@ -159,18 +266,24 @@ public enum HostChannel {
 
     static let unreachable = Unreachable()
 
-    /// The hosts whose direct path just failed, for 45 seconds each.
+    /// The transports that just failed for each host, 45 seconds each, unless the device's
+    /// network path changed since.
     final class Unreachable: @unchecked Sendable {
         private let lock = NSLock()
-        private var since: [UUID: Date] = [:]
-        func recently(_ host: UUID) -> Bool { lock.withLock { since[host].map { $0.timeIntervalSinceNow > -45 } ?? false } }
-        func note(_ host: UUID) { lock.withLock { since[host] = Date() } }
+        private var since: [String: (date: Date, generation: Int)] = [:]
+        private var generation = 0
+        func recently(_ host: UUID, _ transport: String) -> Bool {
+            lock.withLock { since["\(host) \(transport)"].map { $0.date.timeIntervalSinceNow > -45 && $0.generation == generation } ?? false }
+        }
+        func note(_ host: UUID, _ transport: String) { lock.withLock { since["\(host) \(transport)"] = (Date(), generation) } }
+        func forget(_ host: UUID, _ transport: String) { lock.withLock { since["\(host) \(transport)"] = nil } }
         /// As if no try had failed (tests).
-        func forget(_ host: UUID) { lock.withLock { since[host] = nil } }
+        func forget(_ host: UUID) { lock.withLock { since = since.filter { !$0.key.hasPrefix("\(host) ") } } }
+        func networkChanged() { lock.withLock { generation += 1 } }
     }
 
-    /// What carries a channel's messages: the relay's WebSocket, or a TCP connection to the host.
-    struct Line: Sendable {
+    /// What carries a channel's messages, as a transport gives it.
+    public struct Line: Sendable {
         /// One message, within so many seconds.
         let send: @Sendable (Data, Double) -> Bool
         /// The next message; nil when there is none within so many seconds (nil: however long).
@@ -179,6 +292,11 @@ public enum HostChannel {
         let close: @Sendable () -> Void
         /// Once, when no thread uses the line any more.
         let dispose: @Sendable () -> Void
+
+        public init(send: @escaping @Sendable (Data, Double) -> Bool, receive: @escaping @Sendable (Double?) -> Data?,
+                    close: @escaping @Sendable () -> Void, dispose: @escaping @Sendable () -> Void) {
+            (self.send, self.receive, self.close, self.dispose) = (send, receive, close, dispose)
+        }
     }
 
     /// The handshake: the keys both ends now seal with, and the two ephemeral keys they came
@@ -244,11 +362,25 @@ public enum HostChannel {
         return pair[0]
     }
 
-    // MARK: The direct path
+    // MARK: Lines
 
-    /// A pass for one direct connection, which the server also tells the host. Nil when the
-    /// host is offline or the server is slow: the relay it is.
-    private static func ticket(server: URL, token: String, host: UUID) -> Data? {
+    /// A WebSocket on the account server's relay, which pairs it with one the host opens.
+    static func relayed(server: URL, token: String, host: UUID) -> Line? {
+        guard var components = URLComponents(url: server.appendingPathComponent("v1/hosts/\(host.uuidString)/connect"),
+                                             resolvingAgainstBaseURL: false) else { return nil }
+        components.scheme = components.scheme == "http" ? "ws" : "wss"
+        guard let url = components.url else { return nil }
+        var request = URLRequest(url: url)
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        let task = URLSession.shared.webSocketTask(with: request)
+        task.resume()
+        return Line(send: { send($0, on: task, timeout: $1) }, receive: { receive(on: task, timeout: $0) },
+                    close: { task.cancel(with: .goingAway, reason: nil) }, dispose: {})
+    }
+
+    /// A pass for one connection, which the server also tells the host. Nil when the host is
+    /// offline or the server is slow.
+    static func ticket(server: URL, token: String, host: UUID) -> Data? {
         var request = URLRequest(url: server.appendingPathComponent("v1/hosts/\(host.uuidString)/ticket"), timeoutInterval: 2)
         request.httpMethod = "POST"
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -267,14 +399,15 @@ public enum HostChannel {
 
     /// Connects to every one of `addresses` ("address:port") at once and gives the first that
     /// answers within `seconds`, closing the others.
-    static func reach(_ addresses: [String], within seconds: Double = 1) -> Int32? {
+    /// `numeric` false lets a name be looked up (a transport's DNS name).
+    static func reach(_ addresses: [String], within seconds: Double = 1, numeric: Bool = true) -> Int32? {
         var pending: [pollfd] = []
         for address in addresses.prefix(8) {
             guard let colon = address.lastIndex(of: ":") else { continue }
             let name = address[..<colon].trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-            // Numbers only: nothing here looks a name up.
+            // Numbers only unless asked: a lookup can take long.
             var hints = addrinfo()
-            hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV
+            hints.ai_flags = (numeric ? AI_NUMERICHOST : 0) | AI_NUMERICSERV
             hints.ai_socktype = SOCK_STREAM
             var found: UnsafeMutablePointer<addrinfo>?
             guard getaddrinfo(name, String(address[address.index(after: colon)...]), &hints, &found) == 0, let found else { continue }
@@ -323,7 +456,7 @@ public enum HostChannel {
     }
 
     /// A TCP connection to the host as a line: each message behind its length, 4 bytes big-endian.
-    private static func direct(_ fd: Int32) -> Line {
+    static func framed(_ fd: Int32) -> Line {
         @Sendable func patience(_ option: Int32, _ seconds: Double) {
             var time = timeval(tv_sec: Int(seconds), tv_usec: Int32((seconds - seconds.rounded(.down)) * 1_000_000))
             setsockopt(fd, SOL_SOCKET, option, &time, socklen_t(MemoryLayout<timeval>.size))

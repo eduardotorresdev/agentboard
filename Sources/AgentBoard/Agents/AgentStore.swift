@@ -196,8 +196,8 @@ final class AgentStore {
     /// The host's machine stats, as its core last reported them; nil for this Mac and while
     /// the host doesn't answer.
     private(set) var hostStats: HostStats?
-    /// How the host was last reached, straight or through the account server's relay.
-    var hostPath: HostChannel.Path?
+    /// The id of the transport the host was last reached over (`HostTransport.id`).
+    var hostPath: String?
     /// Why the host can't be reached, when it is more than being offline (see `HostStores`).
     @ObservationIgnored var downReason: (() -> String?)?
 

@@ -1,5 +1,7 @@
 import AgentRuntime
 import Foundation
+import Network
+import os
 import Observation
 import Orchestration
 
@@ -89,6 +91,7 @@ final class HostStores {
     @ObservationIgnored var openDirect: (UUID) async -> Int32? = { _ in nil }
     @ObservationIgnored private var retrying: Task<Void, Never>?
     @ObservationIgnored private var listing: Task<Void, Never>?
+    @ObservationIgnored private let network = NWPathMonitor()
     /// Opens a channel to a host as this Mac, carrying what is named.
     typealias Opener = @Sendable (UUID, HostChannel.Carrying) -> HostChannel.Opened
     @ObservationIgnored private let open: Opener
@@ -140,7 +143,8 @@ final class HostStores {
         let lock = NSLock()
         /// Channels `retryDirect` opened, for the next connection to each host.
         var ready: [UUID: Int32] = [:]
-        var took: (@Sendable (UUID, HostChannel.Path) -> Void)?
+        /// Which transport each host's core was reached over, by id.
+        var took: (@Sendable (UUID, String) -> Void)?
         /// When each host last said it doesn't trust this Mac yet.
         var refused: [UUID: Date] = [:]
         var interval: Double = 30
@@ -159,8 +163,8 @@ final class HostStores {
             // Read at each attempt: the token and the host's key and presence change.
             let target = DispatchQueue.main.sync { MainActor.assumeIsolated { account?.channel(to: host) } }
             guard let target else { return .failed }
-            return HostChannel.open(server: target.server, token: target.token, host: host, hostKey: target.key, board: target.board, carrying: carrying,
-                                    addresses: target.addresses, took: { path in if case .core = carrying { channels.took?(host, path) } })
+            return HostChannel.open(server: target.server, token: target.token, host: target.host, hostKey: target.key, board: target.board, carrying: carrying,
+                                    took: { path in if case .core = carrying { channels.took?(host, path) } })
         }
         // Whatever a host says of this Mac is heard, whoever asked.
         self.open = { host, carrying in
@@ -184,7 +188,7 @@ final class HostStores {
             return {
                 // A direct channel opened meanwhile is the one to use.
                 guard let direct = channels.lock.withLock({ channels.ready.removeValue(forKey: host) }) else { return connect() }
-                channels.took?(host, .direct)
+                channels.took?(host, DirectTransport.id)
                 return CoreClient.open(on: direct)
             }
         }
@@ -201,6 +205,15 @@ final class HostStores {
                 for (host, store) in remote where store.core != nil { await listBoards(of: host) }
             }
         }
+        // A new network: transports that failed on the old one are tried again, at once.
+        let first = OSAllocatedUnfairLock(initialState: true)
+        network.pathUpdateHandler = { [weak self] _ in
+            // The first call is the network at start, not a change.
+            if first.withLock({ defer { $0 = false }; return $0 }) { return }
+            HostChannel.networkChanged()
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.remote.values.filter { $0.core == nil }.forEach { $0.reconnect() } } }
+        }
+        network.start(queue: DispatchQueue(label: "host-network"))
         account.onSignOut = { [weak self] in
             self?.macHost.signOut()
             self?.remote.values.forEach { $0.quit() }
@@ -227,15 +240,10 @@ final class HostStores {
         }
         guard connect == nil else { return }
         openDirect = { [weak account] host in
-            guard let target = account?.channel(to: host), !target.addresses.isEmpty else { return nil }
+            guard let target = account?.channel(to: host), !target.host.addresses.isEmpty else { return nil }
             return await Task.detached {
-                var path: HostChannel.Path?
-                // shortcut: a try that fails opens (and drops) a relayed channel, as `open` falls back to it; a direct-only `open` would spare that.
-                guard let channel = HostChannel.open(server: target.server, token: target.token, host: host, hostKey: target.key, board: target.board,
-                                                     addresses: target.addresses, timeout: 5, took: { path = $0 }).channel else { return nil }
-                if case .direct = path { return channel }
-                close(channel)
-                return nil
+                HostChannel.open(server: target.server, token: target.token, host: target.host, hostKey: target.key, board: target.board,
+                                 transports: [DirectTransport()], timeout: 5).channel
             }.value
         }
         retrying = Task { [weak self] in
@@ -368,7 +376,7 @@ final class HostStores {
     @discardableResult func retryDirect(only: UUID? = nil) async -> Bool {
         var moved = false
         for (host, store) in remote where store.core != nil && (only == nil || only == host) {
-            guard case .relay = store.hostPath, let channel = await openDirect(host) else { continue }
+            guard store.hostPath == RelayTransport.id, let channel = await openDirect(host) else { continue }
             if let stale = channels.lock.withLock({ channels.ready.updateValue(channel, forKey: host) }) { close(stale) }
             store.reconnect()
             moved = true
@@ -491,7 +499,8 @@ final class HostStores {
         store.bulkRun = { [weak self] executable, arguments, input in await self?.runApart(on: host, executable, arguments, input) ?? nil }
         store.downReason = { [weak self, weak account] in
             if account?.identityChanged(host) == true { return AccountStore.identityChangedNote }
-            return self?.waiting[host] == nil ? nil : L("\(name) is waiting to approve this Mac. Its dialog, under Compute, says how.")
+            if self?.waiting[host] != nil { return L("\(name) is waiting to approve this Mac. Its dialog, under Compute, says how.") }
+            return HostChannel.failure(for: host)
         }
         store.onConnect = { [weak self] in
             guard let self, syncHome != nil, synced.insert(host).inserted else { return }

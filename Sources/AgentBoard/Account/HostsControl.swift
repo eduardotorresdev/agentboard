@@ -75,7 +75,7 @@ struct HostStanding {
         waiting = host.online && !changed ? hosts.waiting[host.id] : nil
         isUsable = host.online && !changed && waiting == nil
         detail = changed ? L("Identity changed") : waiting != nil ? L("Waiting for approval")
-            : host.online ? hosts[host.id]?.hostPath?.note ?? L("Online") : Self.lastSeen(host)
+            : host.online ? pathNote(hosts[host.id]?.hostPath) ?? L("Online") : Self.lastSeen(host)
     }
 
     /// "Last seen 3 hours ago", or that it never came online.
@@ -373,7 +373,7 @@ struct HostDialog: View {
                 }
                 if standing.isUsable {
                     if let listed = hosts.boards[host.id] { computers(listed, on: host) }
-                    if case .relay = hosts[host.id]?.hostPath {
+                    if hosts[host.id]?.hostPath == RelayTransport.id {
                         let when = L("Direct when this Mac and the host share a network, or the host's port 47470 is reachable.")
                         option(isTryingDirect ? L("Trying the direct connection…") : L("Try the direct connection now"),
                                stillRelayed ? L("The host didn't answer directly; still relayed.") + " " + when : when) {

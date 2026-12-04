@@ -435,7 +435,7 @@ struct ToolbarButtonStyle: ButtonStyle {
 private struct HostUsage: View {
     let name: String
     let stats: HostStats
-    var path: HostChannel.Path?
+    var path: String?
 
     var body: some View {
         HStack(spacing: 0) {
@@ -443,7 +443,7 @@ private struct HostUsage: View {
                 .foregroundStyle(Theme.ink)
                 .lineLimit(1)
                 .padding(.horizontal, 8)
-                .help(path.map(\.note) ?? "")
+                .help(pathNote(path) ?? "")
             item(L("CPU"), "cpu", stats.cpu.formatted(.percent.precision(.fractionLength(0))), isHigh: stats.cpu > 0.9,
                  help: L("Of every processor on \(name) together."))
             item(L("Memory"), "memorychip", Self.used(stats.memoryUsed, of: stats.memoryTotal), isHigh: stats.memoryUsed > stats.memoryTotal / 10 * 9,

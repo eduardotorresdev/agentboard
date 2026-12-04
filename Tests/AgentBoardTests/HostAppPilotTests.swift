@@ -192,7 +192,7 @@ import Testing
             store.reconnect()
             try await waitUntil(30) { store.core != nil && store.core !== first && store.isLoaded }
             print("pilot: connected again, the server already spoken to, in \(Int(Date().timeIntervalSince(again) * 1000)) ms")
-            print("pilot: a channel alone opens in \(await opening([])) ms through the relay, and in \(await opening(target.addresses)) ms with the host's \(target.addresses.count) addresses tried first")
+            print("pilot: a channel alone opens in \(await opening([])) ms through the relay, and in \(await opening(target.host.addresses)) ms with the host's \(target.host.addresses.count) addresses tried first")
         }
 
         // Whatever happens below, nothing of this stays on the host.
@@ -356,10 +356,10 @@ import Testing
             account.directAddresses = { _ in [address] }
             await hosts.retryDirect()
             try await waitUntil(20) { store.core != nil && store.core !== old && store.isLoaded }
-            try await waitUntil(5) { if case .direct = store.hostPath { true } else { false } }
+            try await waitUntil(5) { store.hostPath == DirectTransport.id }
             let direct = await roundTrip()
             print("pilot: the store was on \(before.map { "\($0)" } ?? "?") (\(relayed) ms a round trip) and is now on \(store.hostPath.map { "\($0)" } ?? "?") (\(direct) ms)")
-            #expect({ if case .direct = store.hostPath { true } else { false } }(), "the store moved to the direct path")
+            #expect({ store.hostPath == DirectTransport.id }(), "the store moved to the direct path")
             #expect(store.notice == nil && store.agents(in: worktree.path).contains { $0.id == runner.id }, "its cards are still there")
             try await waitUntil(20) { store.sessions[runner.id]?.state == .running }
             #expect(store.sessions[runner.id]?.state == .running, "the runner is still mirrored, running")

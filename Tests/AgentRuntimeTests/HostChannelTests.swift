@@ -101,14 +101,14 @@ struct HostChannelTests {
         }
         let direct = try #require(open(.core, at: ["127.0.0.1:\(hostPort)"]))
         defer { close(direct) }
-        #expect(paths.taken == [.direct])
+        #expect(paths.taken == ["direct"])
         try #require(echoes(Array("straight to the host".utf8), on: direct))
         let started = Date()
         for _ in 0..<200 { try #require(echoes([107], on: direct)) }
         print("1-byte echo on the direct path, mean of 200: \(Int(Date().timeIntervalSince(started) / 200 * 1_000_000)) µs")
         // What the host registered works as it is, when the machine has an address at all.
         if !registered.isEmpty, let own = open(.core, at: registered) {
-            #expect(paths.taken == [.direct, .direct])
+            #expect(paths.taken == ["direct", "direct"])
             #expect(echoes(Array("by its own address".utf8), on: own))
             close(own)
         }
@@ -116,16 +116,16 @@ struct HostChannelTests {
         // An address nothing answers at, beside the one that does: the first to answer wins.
         let chosen = try #require(open(.tcp(port: 1), at: ["127.0.0.1:1", "[::1]:1", "not an address", "127.0.0.1:\(hostPort)"]))
         close(chosen)
-        #expect(paths.taken == [.direct])
+        #expect(paths.taken == ["direct"])
         // Nothing answering: the relay, silently.
         let relayed = try #require(open(.core, at: ["127.0.0.1:1"]))
         defer { close(relayed) }
-        #expect(paths.taken == [.direct, .relay])
+        #expect(paths.taken == ["direct", "relay"])
         try #require(echoes(Array("through the relay".utf8), on: relayed))
         // Something else answering there (the echo, which is no host): the relay as well.
         let mistaken = try #require(open(.core, at: ["127.0.0.1:\(tcpPort)"]))
         defer { close(mistaken) }
-        #expect(paths.taken == [.direct, .relay, .relay])
+        #expect(paths.taken == ["direct", "relay", "relay"])
         try #require(echoes(Array("through the relay again".utf8), on: mistaken))
         // Not the host the key says, whichever way.
         #expect(open(.core, at: ["127.0.0.1:\(hostPort)"], key: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation) == nil)
@@ -141,7 +141,7 @@ struct HostChannelTests {
         HostChannel.unreachable.forget(host)
         let tcpDirect = try #require(open(.tcp(port: tcpPort), at: ["127.0.0.1:\(hostPort)"]))
         defer { close(tcpDirect) }
-        #expect(paths.taken.last == .direct)
+        #expect(paths.taken.last == "direct")
         try #require(echoes(large, on: tcpDirect))
         try #require(echoes(large, on: direct))
 
@@ -268,7 +268,7 @@ struct HostChannelTests {
     }
 
     private final class Paths: @unchecked Sendable {
-        var taken: [HostChannel.Path] = []
+        var taken: [String] = []
     }
 
     private func fetch(_ request: URLRequest) throws -> Data {
