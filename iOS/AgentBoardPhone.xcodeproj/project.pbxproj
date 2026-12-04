@@ -14,6 +14,7 @@
 		0E654E3954D15F3D25FBEE08 /* TerminalCore in Frameworks */ = {isa = PBXBuildFile; productRef = A5B35CB1BBA4FF11B1DBB1B7 /* TerminalCore */; };
 		0FB4A9E90D8950B02685C07E /* BoardHand-Regular.ttf in Resources */ = {isa = PBXBuildFile; fileRef = 1752FEE3E384ABF269E1B183 /* BoardHand-Regular.ttf */; };
 		142C03BD0A1A592CE9F744F3 /* HostLink+Editing.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5BDB31A834A8CD9DC3864D3 /* HostLink+Editing.swift */; };
+		146D80001971BB3C6551D20C /* HostLink+Elements.swift in Sources */ = {isa = PBXBuildFile; fileRef = 08C97BC3896FC54AAE4D9FDE /* HostLink+Elements.swift */; };
 		16B2DFA6E3B5C18712AF8F2D /* AgentRuntime in Frameworks */ = {isa = PBXBuildFile; productRef = 72578C64870ED0715F2715E1 /* AgentRuntime */; };
 		16F5E6304E75BAB8C1309223 /* Sketches.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5227F10DFEB58C66E8394B2 /* Sketches.swift */; };
 		1D34D95AAB0EB7D2DB091B2D /* ThemeContrastTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 143C805E8C69E753D1633B1E /* ThemeContrastTests.swift */; };
@@ -73,6 +74,7 @@
 
 /* Begin PBXFileReference section */
 		069ED366A4288B529F4B3795 /* Mentions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Mentions.swift; sourceTree = "<group>"; };
+		08C97BC3896FC54AAE4D9FDE /* HostLink+Elements.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "HostLink+Elements.swift"; sourceTree = "<group>"; };
 		143C805E8C69E753D1633B1E /* ThemeContrastTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThemeContrastTests.swift; sourceTree = "<group>"; };
 		166A3BB7E18C1E9247836D0C /* StreamTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamTests.swift; sourceTree = "<group>"; };
 		16B2CD1E11EC1FEBA49AA2EB /* TerminalScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalScreen.swift; sourceTree = "<group>"; };
@@ -190,6 +192,7 @@
 				989C240C7208231333F02889 /* Footer.swift */,
 				183F64FDA7A9218A44664CDF /* HostLink.swift */,
 				B5BDB31A834A8CD9DC3864D3 /* HostLink+Editing.swift */,
+				08C97BC3896FC54AAE4D9FDE /* HostLink+Elements.swift */,
 				3AF84E8D4865BB982C966550 /* HostLink+Intents.swift */,
 				81933C82393DCC9C8C0EF265 /* Info.plist */,
 				3AF1E3869419037C882F91A1 /* LooseWorkspace.swift */,
@@ -374,6 +377,7 @@
 				5F22C4C6E28F0228CC67053D /* FileTreePage.swift in Sources */,
 				FCBEAEDB573E27D8EF114F71 /* Footer.swift in Sources */,
 				142C03BD0A1A592CE9F744F3 /* HostLink+Editing.swift in Sources */,
+				146D80001971BB3C6551D20C /* HostLink+Elements.swift in Sources */,
 				C060C5CD0D548E5B83010677 /* HostLink+Intents.swift in Sources */,
 				E132F572DA376AD7F104E6F6 /* HostLink.swift in Sources */,
 				C11551C87C7851EFFD3A73B2 /* LooseWorkspace.swift in Sources */,

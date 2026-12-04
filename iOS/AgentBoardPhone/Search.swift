@@ -34,14 +34,14 @@ struct SearchEntry: Identifiable, Hashable {
         for link in hosts.links.values where link.phase == .connected {
             let here = link.host.id.lowercased()
             let mine = Dictionary(worktrees.filter { $0.host == here }.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
-            let waiting = Set(link.attention.map(\.id))
+            let waiting = Set(link.needsYou.map(\.card.id))
             for card in link.cards {
                 guard let worktree = mine[card.worktree] else { continue }
                 let kind = card.runner == nil ? "Agent" : "Runner"
                 if waiting.contains(card.id) {
                     entries.append(SearchEntry(id: "q" + card.id.uuidString, group: .queue, title: card.name,
                                                detail: "Waiting for you · \(worktree.place)", worktree: worktree,
-                                               symbol: "hand.raised.fill", provider: card.providerID))
+                                               symbol: "hand.raised.fill"))
                 }
                 entries.append(SearchEntry(id: "c" + card.id.uuidString, group: .cards, title: card.name,
                                            detail: "\(kind) · \(worktree.place)", worktree: worktree,

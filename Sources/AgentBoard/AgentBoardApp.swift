@@ -57,6 +57,7 @@ struct AgentBoardApp: App {
         _hosts = State(initialValue: hosts)
         _browsers = State(initialValue: browsers)
         StreamServer.launch(sources: [simulators, browsers], agents: agents)
+        PhoneRequests.running = PhoneRequests(browsers: browsers, simulators: simulators)
     }
 
     var body: some Scene {
