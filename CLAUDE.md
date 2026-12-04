@@ -27,3 +27,7 @@ All animations must be spring-based (e.g. `.spring`, `.snappy`, `.smooth`, `.bou
 - Don't explain the product inside the product ("this app watches X and shows Y"). The user already chose it; that copy belongs to marketing.
 - Do explain choices: every option, action, or card the user must pick between gets one short line saying what it does.
 - Never tie UI copy to a specific provider; say agent. Provider names appear only where the user picks or must tell providers apart (creating an agent, naming its card, per-provider sections, "not installed" errors), and always come from the catalog (`AgentProvider.title`), never hand-written into a sentence.
+
+## Tests
+
+No tests that drive the UI: don't open a window, render views, send clicks or keys to them, or boot a simulator or browser to check behavior. They are slow, flaky and catch little. Test the logic beneath the views (stores, layout math, parsers, protocol) instead; check the UI by hand in the running app.
