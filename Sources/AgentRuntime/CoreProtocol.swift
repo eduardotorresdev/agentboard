@@ -161,7 +161,9 @@ enum CoreEvent: Codable {
     case ran(call: UUID, status: Int32, output: Data, error: Data)
     case host(HostStats)
     /// Since 12, right before a snapshot: the session's output offset it was taken at.
-    case terminalOffset(session: UUID, offset: UInt64)
+    /// `bulk`: the snapshot is over 64 KiB and comes on the background line instead (protocol 13);
+    /// the board keeps its screen and holds the session's output until it arrives.
+    case terminalOffset(session: UUID, offset: UInt64, bulk: Bool? = nil)
 }
 
 /// What the core's machine is using, as it reports it every couple of seconds.

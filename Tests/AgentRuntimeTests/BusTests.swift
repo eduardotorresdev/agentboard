@@ -82,6 +82,17 @@ struct BusTests {
         #expect(otherDone, "a stream out of credit must not hold another stream back")
     }
 
+    @Test func chunkSizeFollowsMeasuredBandwidth() {
+        #expect(BusScheduler.chunkSize(bytesPerSecond: nil) == 16 * 1024)
+        #expect(BusScheduler.chunkSize(bytesPerSecond: 100_000) == 16 * 1024)
+        #expect(BusScheduler.chunkSize(bytesPerSecond: 3_000_000) == 30_000)
+        #expect(BusScheduler.chunkSize(bytesPerSecond: 1e9) == BusFrame.maxPayload)
+        var scheduler = BusScheduler()
+        scheduler.noteGranted(1, at: 100)
+        scheduler.noteGranted(40_000, at: 100.01)
+        #expect(abs(scheduler.chunkSize - 40_000) <= 1)
+    }
+
     @Test func chunkedTransferArrivesWholeOrNotAtAll() throws {
         let data = Self.bytes(150_000)
         let zstd = BusZstd()

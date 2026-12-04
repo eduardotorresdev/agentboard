@@ -61,6 +61,11 @@ pub fn ping(payload: &[u8]) -> Option<i64> {
     serde_json::from_slice::<serde_json::Value>(payload).ok()?.get("ping")?.as_i64()
 }
 
+/// The ms a pong echoes: when its ping was sent.
+pub fn pong(payload: &[u8]) -> Option<i64> {
+    serde_json::from_slice::<serde_json::Value>(payload).ok()?.get("pong")?.as_i64()
+}
+
 /// The events a core sent a board, kept for when it reconnects: the last `CAPACITY`, none older than `AGE` seconds.
 #[derive(Default)]
 pub struct Journal {

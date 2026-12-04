@@ -1,29 +1,37 @@
+import CryptoKit
 import Darwin
 import Foundation
 import Testing
 @testable import AgentRuntime
 
-/// A board's `bus` channel against a host written from `core/crates/host/src/lanes.rs`: a vault
-/// request on `control` and an echoing port on a `tunnel` stream, over one descriptor.
+/// A board's bus against a host written from `core/crates/host/src/lanes.rs`: a vault request on
+/// `sync` and an echoing port on a `tunnel` stream, on a background line that joined the session.
 struct HostBusTests {
-    /// Says hello, answers `vault` requests with a key, and echoes every tunnel chunk back.
+    /// Says hello, takes a join, answers `vault` requests with a key on the lane asked (once per
+    /// id: a repeat gets the same reply), and echoes every tunnel chunk back.
     private static func fakeHost(_ fd: Int32) {
+        let outgoing = BusZstd(), incoming = BusZstd()
         func send(_ frame: BusFrame) {
-            let bytes = frame.encoded()
+            let bytes = outgoing.compress(frame).encoded()
             _ = bytes.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
         }
-        func control(_ message: [String: Any]) {
-            send(BusFrame(lane: .control, payload: try! JSONSerialization.data(withJSONObject: message)))
+        func say(_ lane: BusLane, _ message: [String: Any]) {
+            send(BusFrame(lane: lane, flags: .last, payload: try! JSONSerialization.data(withJSONObject: message)))
         }
-        control(["bus": 1])
-        var buffer = Data(), chunk = [UInt8](repeating: 0, count: 64 * 1024)
+        say(.control, ["bus": 1, "session": "s1"])
+        var buffer = Data(), chunk = [UInt8](repeating: 0, count: 64 * 1024), seq = 0
         while true {
-            while let frame = try? BusFrame.next(in: &buffer) {
-                if frame.lane == .control, let message = (try? JSONSerialization.jsonObject(with: frame.payload)) as? [String: Any],
-                   message["vault"] != nil {
-                    control(["id": message["id"]!, "reply": ["key": "secret"]])
-                } else if frame.lane == .tunnel {
+            while let raw = try? BusFrame.next(in: &buffer), let frame = try? incoming.decompress(raw) {
+                if frame.lane == .tunnel {
                     send(frame)
+                    continue
+                }
+                guard let message = (try? JSONSerialization.jsonObject(with: frame.payload)) as? [String: Any] else { continue }
+                if message["join"] != nil {
+                    say(.control, ["joined": true])
+                } else if message["vault"] != nil {
+                    seq += 1
+                    say(frame.lane, ["seq": seq, "id": message["id"]!, "reply": ["key": "secret"]])
                 }
             }
             let count = read(fd, &chunk, chunk.count)
@@ -33,12 +41,14 @@ struct HostBusTests {
         close(fd)
     }
 
-    @Test func vaultAndTunnelRideLanesOfOneChannel() throws {
-        var pair: [Int32] = [0, 0]
-        try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
-        let host = pair[1]
-        Thread.detachNewThread { Self.fakeHost(host) }
-        let bus = try #require(HostBus.on(pair[0]))
+    @Test func vaultAndTunnelRideTheBackgroundLine() throws {
+        let bus = try #require(HostBus.on(key: SymmetricKey(size: .bits256)) {
+            var pair: [Int32] = [0, 0]
+            guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { return nil }
+            let host = pair[1]
+            Thread.detachNewThread { Self.fakeHost(host) }
+            return pair[0]
+        })
 
         let reply = try #require(bus.ask("vault", Data(#"{"get":{}}"#.utf8)))
         #expect(reply.last == 10)

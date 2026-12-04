@@ -245,8 +245,15 @@ pub enum CoreEvent {
         #[serde(rename = "_0")]
         stats: HostStats,
     },
-    /// Since 12, right before a snapshot: the session's output offset it was taken at.
-    TerminalOffset { session: Uuid, offset: u64 },
+    /// Since 12, right before a snapshot: the session's output offset it was taken at. `bulk`: the
+    /// snapshot is over 64 KiB and comes on the background line instead; the board keeps its screen
+    /// and holds the session's output until it arrives.
+    TerminalOffset {
+        session: Uuid,
+        offset: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bulk: Option<bool>,
+    },
 }
 
 /// What the core's machine is using, as it reports it every couple of seconds.

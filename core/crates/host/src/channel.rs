@@ -83,6 +83,9 @@ pub struct Accepted {
     pub from_board: Sealed,
     /// Seals what the host sends.
     pub to_board: Sealed,
+    /// The bus session key derived from this channel's keys (docs/bus.md "Session"): a `bus` channel's
+    /// background line proves with it that it belongs to this one.
+    pub session_key: [u8; 32],
 }
 
 /// Answers a board's first message with a fresh ephemeral key.
@@ -111,7 +114,7 @@ fn accept_with(identity: &SigningKey, board_key: &[u8], ephemeral: StaticSecret)
     // With what it is for: the identity key never signs bytes a stranger chose alone.
     answer[32..].copy_from_slice(&identity.sign(&[INFO, &salt[..]].concat()).to_bytes());
     // First half board→host, second half host→board.
-    Ok(Accepted { answer, ephemerals: salt, from_board: Sealed::new(&keys[..32]), to_board: Sealed::new(&keys[32..]) })
+    Ok(Accepted { answer, ephemerals: salt, from_board: Sealed::new(&keys[..32]), to_board: Sealed::new(&keys[32..]), session_key: bus::session_key(&keys[..]) })
 }
 
 /// The identity key and the name in a board's proof ("Board identity"), when its signature is
@@ -168,7 +171,7 @@ impl Carrying {
 /// is carried for a board that isn't on the list in `boards` ("Board identity").
 pub fn serve(mut wire: Wire, identity: &SigningKey, tickets: Option<(&Tickets, &dyn Fn())>, core: &Path, boards: &Path) -> Result<(), String> {
     let next = |wire: &mut Wire| wire.incoming.next().ok_or("the board left before the channel was set up");
-    let Accepted { answer, ephemerals, mut from_board, mut to_board } = accept(identity, &next(&mut wire)?)?;
+    let Accepted { answer, ephemerals, mut from_board, mut to_board, session_key } = accept(identity, &next(&mut wire)?)?;
     if !wire.outgoing.send(answer.to_vec()) {
         return Err("the board left before the channel was set up".into());
     }
@@ -219,7 +222,7 @@ pub fn serve(mut wire: Wire, identity: &SigningKey, tickets: Option<(&Tickets, &
     }
     if carrying == Carrying::Bus {
         wire.incoming.patience(None);
-        return crate::lanes::serve(wire, from_board, to_board, boards, &caller);
+        return crate::lanes::serve(wire, from_board, to_board, boards, &caller, session_key);
     }
     let target = match carrying {
         Carrying::Boards | Carrying::Vault | Carrying::Bus => unreachable!("handled above"),

@@ -382,8 +382,24 @@ public enum HostChannel {
             close(inner)
             line.dispose()
         }
+        let both = sealing.withUnsafeBytes { Data($0) } + opening.withUnsafeBytes { Data($0) }
+        channelKeys.lock.withLock { channelKeys.byChannel[pair[0]] = SymmetricKey(data: both) }
         return pair[0]
     }
+
+    /// The bus session key of the channel `fd` is (docs/bus.md "Session"), derived from the channel's
+    /// keys as the host derives it; once, for the bus that takes the channel.
+    static func sessionKey(of fd: Int32) -> SymmetricKey? {
+        channelKeys.lock.withLock { channelKeys.byChannel.removeValue(forKey: fd) }.map { BusSession.key(channelKey: $0) }
+    }
+
+    private final class ChannelKeys: @unchecked Sendable {
+        let lock = NSLock()
+        // shortcut: a channel that never carries `bus` leaves its entry until its descriptor number is reused.
+        var byChannel: [Int32: SymmetricKey] = [:]
+    }
+
+    private static let channelKeys = ChannelKeys()
 
     // MARK: Lines
 

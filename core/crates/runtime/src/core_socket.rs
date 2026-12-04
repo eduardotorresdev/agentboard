@@ -124,7 +124,8 @@ impl BusWriter {
         message.extend_from_slice(payload);
         if self.background {
             self.next_stream = self.next_stream.wrapping_add(1);
-            for frame in bus::chunk_stream(Lane::Bulk, self.next_stream, &message, bus::chunk::MAX_CHUNK) {
+            let size = self.scheduler.chunk_size();
+            for frame in bus::chunk_stream(Lane::Bulk, self.next_stream, &message, size) {
                 self.scheduler.push(frame);
             }
             return self.pump(out);
@@ -281,6 +282,16 @@ impl CoreSocket {
     fn credited(&self, stream: u32, bytes: u64) {
         self.with_bus(|bus, out| {
             bus.scheduler.credits.grant(stream, bytes);
+            bus.scheduler.note_granted(bytes, std::time::Instant::now());
+            bus.pump(out);
+        });
+    }
+
+    /// The interactive line's round trip, measured from its ping and pong: a background line holds its
+    /// chunks while it is over 25 ms above its minimum, and sends what waited once it falls back.
+    pub fn note_rtt(&self, rtt: std::time::Duration) {
+        self.with_bus(|bus, out| {
+            bus.scheduler.record_rtt(rtt);
             bus.pump(out);
         });
     }
@@ -468,6 +479,10 @@ impl CoreSocket {
     }
 
     /// Ends the connection; frames not written yet are dropped.
+    pub fn is_closed(&self) -> bool {
+        self.inner.outbox.lock().unwrap().closed
+    }
+
     pub fn close(&self) {
         let mut outbox = self.inner.outbox.lock().unwrap();
         if std::mem::replace(&mut outbox.closed, true) {

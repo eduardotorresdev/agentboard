@@ -363,10 +363,12 @@ mod tests {
         let host = usual();
         let (mut stream, mut board) = host.channel(&host.ticket(), "bus");
         let mut unread = Vec::new();
+        // The host compresses per lane: what goes round is opened as a board would.
+        let mut codec = bus::LaneCodec::default();
         let mut next = |stream: &mut TcpStream, board: &mut Board| loop {
             if let Some((frame, used)) = bus::decode(&unread).unwrap() {
                 unread.drain(..used);
-                return frame.unwrap();
+                return codec.open(frame.unwrap()).unwrap();
             }
             unread.extend(board.open(&receive(stream).expect("the host speaks")).unwrap());
         };
@@ -376,15 +378,22 @@ mod tests {
             send(stream, &board.seal(&bytes));
         };
         let json = |frame: &Frame| serde_json::from_slice::<serde_json::Value>(&frame.payload).unwrap();
-        assert_eq!(json(&next(&mut stream, &mut board)), serde_json::json!({"bus": 1}));
+        let hello = json(&next(&mut stream, &mut board));
+        assert_eq!(hello["bus"], 1);
+        assert!(hello["session"].is_string(), "{hello}");
 
-        say(&mut stream, &mut board, Frame::new(Lane::Control, 0, br#"{"id":7,"vault":{"get":{}}}"#.to_vec()));
-        let reply = json(&next(&mut stream, &mut board));
-        assert_eq!(reply["id"], 7);
+        say(&mut stream, &mut board, Frame::new(Lane::Control, bus::flags::LAST_CHUNK, br#"{"id":7,"vault":{"get":{}}}"#.to_vec()));
+        let reply = loop {
+            let frame = next(&mut stream, &mut board);
+            if frame.lane == Lane::Control {
+                break json(&frame);
+            }
+        };
+        assert_eq!((reply["id"].clone(), reply["seq"].clone()), (serde_json::json!(7), serde_json::json!(1)));
         assert!(reply["reply"].get("key").is_some() || reply["reply"].get("error").is_some(), "{reply}");
 
         let open = serde_json::json!({"open": {"stream": 1, "port": host.port}}).to_string();
-        say(&mut stream, &mut board, Frame::new(Lane::Control, 0, open.into_bytes()));
+        say(&mut stream, &mut board, Frame::new(Lane::Control, bus::flags::LAST_CHUNK, open.into_bytes()));
         let data: Vec<u8> = (0..40 * 1024).map(|at| (at % 251) as u8).collect();
         say(&mut stream, &mut board, Frame::new(Lane::Tunnel, 0, [&1u32.to_be_bytes()[..], &0u64.to_be_bytes()[..], &data].concat()));
         let (mut echoed, mut credited) = (Vec::new(), 0);
@@ -397,6 +406,8 @@ mod tests {
                     echoed.extend_from_slice(bytes);
                 }
                 Lane::Control => credited += json(&frame)["credit"]["bytes"].as_u64().unwrap(),
+                // The host's pings.
+                Lane::Status => {}
                 lane => panic!("{lane:?}"),
             }
         }

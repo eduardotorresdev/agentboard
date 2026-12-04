@@ -218,3 +218,17 @@ fn session_proof_matches_the_swift_fixture() {
     assert_eq!(key.to_vec(), unhex(fixture["session_key_hex"].as_str().unwrap()));
     assert_eq!(join_proof(&key, fixture["session"].as_str().unwrap()), fixture["proof"].as_str().unwrap());
 }
+
+#[test]
+fn chunk_size_follows_measured_bandwidth_within_16_and_64_kib() {
+    assert_eq!(chunk_size_for(None), chunk::MIN_CHUNK);
+    assert_eq!(chunk_size_for(Some(100_000.0)), chunk::MIN_CHUNK);
+    assert_eq!(chunk_size_for(Some(3_000_000.0)), 30_000);
+    assert_eq!(chunk_size_for(Some(1e9)), chunk::MAX_CHUNK);
+
+    let mut scheduler = Scheduler::default();
+    let start = std::time::Instant::now();
+    scheduler.note_granted(1, start);
+    scheduler.note_granted(40_000, start + Duration::from_millis(10));
+    assert_eq!(scheduler.chunk_size(), 40_000);
+}
