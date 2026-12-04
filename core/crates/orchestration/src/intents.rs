@@ -81,7 +81,14 @@ pub fn perform_with(intent: &str, args: &IntentArgs, home: &Path, data_folder: &
             let unpushed = git(Some(&worktree), &["rev-list", "--count", "HEAD", "--not", "--remotes"]).ok().and_then(|out| out.parse().ok()).unwrap_or(0);
             Ok(IntentResult { changed_files: Some(changed), unpushed_commits: Some(unpushed), ..Default::default() })
         }
-        "git.status" => Ok(status(Path::new(required(&args.worktree, "worktree")?))),
+        "git.status" => {
+            let worktree = Path::new(required(&args.worktree, "worktree")?);
+            let mut result = status(worktree);
+            if args.files == Some(true) {
+                result.files = Some(file_states(worktree));
+            }
+            Ok(result)
+        }
         "git.pull" => {
             let worktree = PathBuf::from(required(&args.worktree, "worktree")?);
             let result = git(Some(&worktree), &["pull", "--ff-only"]).map_err(failed)?;
@@ -120,10 +127,19 @@ pub fn perform_with(intent: &str, args: &IntentArgs, home: &Path, data_folder: &
             file.take(length as u64).read_to_end(&mut data).map_err(|error| failed(error.to_string()))?;
             Ok(IntentResult { data: Some(Data(data)), ..Default::default() })
         }
+        "fs.index" => {
+            let path = Path::new(required(&args.path, "path")?);
+            let listed = git(Some(path), &["ls-files", "-co", "--exclude-standard"]).map_err(failed)?;
+            Ok(IntentResult { paths: Some(listed.lines().filter(|line| !line.is_empty()).map(String::from).collect()), ..Default::default() })
+        }
         "fs.write" => {
             let path = Path::new(required(&args.path, "path")?);
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|error| failed(error.to_string()))?;
+            }
+            if let Some(offset) = args.offset {
+                let data = args.data.as_ref().map(|data| data.0.as_slice()).unwrap_or_default();
+                return write_piece(data, offset, args.size, path);
             }
             // Whole or not at all: written beside it, then renamed over it.
             // A name of its own per write, so two writes to one file never share a temp file.
@@ -357,6 +373,49 @@ pub fn status(worktree: &Path) -> IntentResult {
     }
 }
 
+/// `git.status`'s `files`: each changed file by its state (see `IntentResult::files`).
+pub fn file_states(worktree: &Path) -> std::collections::BTreeMap<String, String> {
+    // Not `git()`: it trims, and the first line's leading space is part of its state.
+    let ran = std::process::Command::new("git").arg("-C").arg(worktree).args(["status", "--porcelain", "-uall"]).stdin(std::process::Stdio::null()).output();
+    let output = ran.ok().filter(|ran| ran.status.success()).map(|ran| String::from_utf8_lossy(&ran.stdout).into_owned()).unwrap_or_default();
+    let mut states = std::collections::BTreeMap::new();
+    for line in output.lines().filter(|line| line.chars().count() > 3) {
+        let code: String = line.chars().take(2).collect();
+        let mut path: String = line.chars().skip(3).collect();
+        if let Some(at) = path.find(" -> ") {
+            path = path[at + 4..].to_string();
+        }
+        if path.len() > 1 && path.starts_with('"') && path.ends_with('"') {
+            path = path[1..path.len() - 1].to_string();
+        }
+        let state = if code == "??" { "U" } else if code.contains('D') { "D" } else if code.contains('A') { "A" } else { "M" };
+        states.insert(path, state.to_string());
+    }
+    states
+}
+
+/// `fs.write` in pieces: into `.<name>.part` beside `path`, in order (a piece at 0 starts it
+/// over), renamed to `path` once `size` bytes are in.
+fn write_piece(data: &[u8], offset: i64, size: Option<i64>, path: &Path) -> Result<IntentResult, IntentError> {
+    use std::io::Write;
+    let name = path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
+    let part = path.with_file_name(format!(".{name}.part"));
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).truncate(false).open(&part).map_err(|error| failed(error.to_string()))?;
+    if offset == 0 {
+        file.set_len(0).map_err(|error| failed(error.to_string()))?;
+    }
+    let end = file.metadata().map_err(|error| failed(error.to_string()))?.len() as i64;
+    if end != offset.max(0) {
+        return Err(invalid(format!("A piece out of order: {end} bytes in, this one at {offset}.")));
+    }
+    file.write_all(data).map_err(|error| failed(error.to_string()))?;
+    let written = offset + data.len() as i64;
+    if size.is_some_and(|size| written >= size) {
+        std::fs::rename(&part, path).map_err(|error| failed(error.to_string()))?;
+    }
+    Ok(IntentResult { size: Some(written), ..Default::default() })
+}
+
 fn entry(path: &Path, name: String) -> IntentEntry {
     match std::fs::metadata(path) {
         Ok(meta) if meta.is_dir() => IntentEntry { name, kind: "folder".into(), size: None },
@@ -432,6 +491,40 @@ mod tests {
         assert_eq!(stat.entries.unwrap().iter().map(|entry| (entry.kind.as_str(), entry.size)).collect::<Vec<_>>(), [("file", Some(11)), ("missing", None)]);
         assert_eq!(perform("media.get", &IntentArgs { hash: Some("../a.txt".into()), ..Default::default() }, &root, &root).unwrap_err().code, "invalid");
         assert_eq!(perform("nope", &IntentArgs::default(), &root, &root).unwrap_err().code, "unknown");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn says_each_changed_file_state() {
+        let (root, repository) = repository();
+        std::fs::create_dir_all(repository.join("src")).unwrap();
+        std::fs::write(repository.join("src/new.txt"), "x").unwrap();
+        let status = perform("git.status", &IntentArgs { worktree: Some(text(&repository)), files: Some(true), ..Default::default() }, &root, &root).unwrap();
+        assert_eq!(status.files, Some([("src/new.txt".to_string(), "U".to_string())].into()));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn indexes_the_files_git_knows_or_would_add() {
+        let (root, repository) = repository();
+        std::fs::write(repository.join(".gitignore"), "skip\n").unwrap();
+        std::fs::write(repository.join("skip"), "x").unwrap();
+        std::fs::write(repository.join("a.txt"), "x").unwrap();
+        let index = perform("fs.index", &IntentArgs { path: Some(text(&repository)), ..Default::default() }, &root, &root).unwrap();
+        assert_eq!(index.paths, Some(vec![".gitignore".to_string(), "a.txt".into()]));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn writes_a_file_in_pieces_shown_once_whole() {
+        let (root, _) = repository();
+        let file = text(&root.join("deep/a.txt"));
+        let piece = |offset: i64, data: &[u8]| perform("fs.write", &IntentArgs { path: Some(file.clone()), data: Some(Data(data.to_vec())), offset: Some(offset), size: Some(11), ..Default::default() }, &root, &root);
+        assert_eq!(piece(0, b"hello ").unwrap().size, Some(6));
+        assert!(!Path::new(&file).exists());
+        assert_eq!(piece(3, b"x").unwrap_err().code, "invalid");
+        assert_eq!(piece(6, b"world").unwrap().size, Some(11));
+        assert_eq!(std::fs::read(&file).unwrap(), b"hello world");
         let _ = std::fs::remove_dir_all(root);
     }
 

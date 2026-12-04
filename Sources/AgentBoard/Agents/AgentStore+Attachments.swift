@@ -74,10 +74,25 @@ extension AgentStore {
 
     /// Writes `data` to `path` on the store's host in pieces no larger than `piece` bytes, so a
     /// large file never rides one `run` and its progress moves; it shows at `path` only once whole.
-    /// shortcut: pieces through `run`, until `bulk` streams `fs.write` with progress (docs/bus.md, step 3).
     func write(_ data: Data, to path: String, piece: Int, progress: (Double) -> Void = { _ in }) async -> Bool {
-        let partial = path + ".part"
         var offset = 0
+        while offset < data.count {
+            let end = min(offset + piece, data.count)
+            let args = IntentArgs(path: path, data: data.subdata(in: offset..<end), offset: offset, size: data.count)
+            guard let asked = await intent("fs.write", args) else { break }
+            guard case .success(let wrote) = asked else { return false }
+            // A core from before pieces wrote this one whole at `path`: take it away, then `run` below.
+            guard wrote.size == end else {
+                _ = await run("rm", ["-f", "--", path])
+                offset = 0
+                break
+            }
+            offset = end
+            progress(Double(offset) / Double(data.count))
+        }
+        if offset == data.count, offset > 0 { return true }
+        let partial = path + ".part"
+        offset = 0
         repeat {
             let end = min(offset + piece, data.count)
             let script = offset == 0 ? "mkdir -p \"$(dirname \"$1\")\" && cat > \"$1\"" : "cat >> \"$1\""

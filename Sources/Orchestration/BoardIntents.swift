@@ -20,13 +20,21 @@ public struct IntentArgs: Codable, Sendable, Equatable {
     public var hash: String?
     /// `fs.write`: the bytes, until `bulk` streams them (docs/bus.md, step 3).
     public var data: Data?
+    /// `fs.write` in pieces: where this piece goes in the file, and the whole file's size; the
+    /// file shows at `path` once that many bytes are in.
+    public var offset: Int?
+    public var size: Int?
+    /// `git.status`: also each changed file's state.
+    public var files: Bool?
 
     public init(project: String? = nil, origin: String? = nil, name: String? = nil, branch: String? = nil, base: String? = nil,
                 worktree: String? = nil, force: Bool? = nil, message: String? = nil, path: String? = nil, paths: [String]? = nil,
-                depth: Int? = nil, range: IntentRange? = nil, hash: String? = nil, data: Data? = nil) {
+                depth: Int? = nil, range: IntentRange? = nil, hash: String? = nil, data: Data? = nil, offset: Int? = nil,
+                size: Int? = nil, files: Bool? = nil) {
         self.project = project; self.origin = origin; self.name = name; self.branch = branch; self.base = base
         self.worktree = worktree; self.force = force; self.message = message; self.path = path; self.paths = paths
-        self.depth = depth; self.range = range; self.hash = hash; self.data = data
+        self.depth = depth; self.range = range; self.hash = hash; self.data = data; self.offset = offset; self.size = size
+        self.files = files
     }
 }
 
@@ -85,20 +93,27 @@ public struct IntentResult: Codable, Sendable, Equatable {
     public var data: Data?
     /// `media.get` on the same disk: where the file is, instead of its bytes.
     public var localPath: String?
+    /// `git.status` with `files`: each changed file, relative to the worktree, by its state:
+    /// `M` changed, `A` added, `D` deleted, `U` untracked.
+    public var files: [String: String]?
+    /// `fs.index`: every file of the worktree git knows or would add, relative to it.
+    public var paths: [String]?
+    /// `fs.write` in pieces: the bytes in so far.
+    public var size: Int?
 
     enum CodingKeys: String, CodingKey {
         case path, branch, warning, folder, start, problem, worktrees, changedFiles, unpushedCommits, ahead, behind, changed,
-             result, entries, data
+             result, entries, data, files, paths, size
         case localPath = "local_path"
     }
 
     public init(path: String? = nil, branch: String? = nil, warning: String? = nil, folder: String? = nil, start: String? = nil,
                 problem: String? = nil, worktrees: [IntentWorktree]? = nil, changedFiles: Int? = nil, unpushedCommits: Int? = nil,
                 ahead: Int? = nil, behind: Int? = nil, changed: Int? = nil, result: String? = nil, entries: [IntentEntry]? = nil,
-                data: Data? = nil, localPath: String? = nil) {
+                data: Data? = nil, localPath: String? = nil, files: [String: String]? = nil, paths: [String]? = nil, size: Int? = nil) {
         self.path = path; self.branch = branch; self.warning = warning; self.folder = folder; self.start = start
         self.problem = problem; self.worktrees = worktrees; self.changedFiles = changedFiles; self.unpushedCommits = unpushedCommits
         self.ahead = ahead; self.behind = behind; self.changed = changed; self.result = result; self.entries = entries
-        self.data = data; self.localPath = localPath
+        self.data = data; self.localPath = localPath; self.files = files; self.paths = paths; self.size = size
     }
 }

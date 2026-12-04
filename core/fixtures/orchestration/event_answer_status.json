@@ -5,7 +5,11 @@
       "ahead" : 2,
       "behind" : 1,
       "branch" : "main",
-      "changed" : 3
+      "changed" : 3,
+      "files" : {
+        "new.txt" : "U",
+        "src\/a.swift" : "M"
+      }
     }
   }
 }

@@ -161,6 +161,7 @@ fn requests_encode_as_swift_does() {
         "setSketch", "removeSketches", "intent_worktree.list", "intent_worktree.check", "intent_worktree.create", "intent_worktree.remove",
         "intent_worktree.pendingWork", "intent_git.status", "intent_git.pull", "intent_git.commitAndPush", "intent_fs.list", "intent_fs.stat", "intent_fs.read",
         "intent_fs.write", "intent_media.get", "watchRunners", "wantMedia",
+        "intent_fs.write_piece", "intent_fs.index",
     ];
     let requests: Vec<BoardRequest> = names.iter().map(|name| round_trip(&format!("request_{name}"))).collect();
     let at = |name: &str| names.iter().position(|each| *each == name).unwrap();
@@ -178,6 +179,10 @@ fn requests_encode_as_swift_does() {
     assert_eq!(intent("fs.read").range, Some(IntentRange { offset: 4, length: 8 }));
     assert_eq!(intent("fs.write").data.map(|data| data.0), Some(b"hi".to_vec()));
     assert_eq!(intent("media.get").hash.as_deref(), Some("a.png"));
+    assert_eq!(intent("git.status").files, Some(true));
+    assert_eq!(intent("fs.index").path.as_deref(), Some("/Users/me/shop"));
+    let BoardRequest::Intent { args: piece, .. } = &requests[at("intent_fs.write_piece")] else { panic!("not a piece") };
+    assert_eq!((piece.offset, piece.size, piece.data.clone().map(|data| data.0)), (Some(2), Some(4), Some(b"lo".to_vec())));
     assert_eq!(requests[at("setImageGroup_new")], BoardRequest::SetImageGroup(only(ImageGroup { id: id(7), ..ImageGroup::new(Direction::Horizontal, "blue", vec![id(6)]) })));
     let created = names.iter().position(|name| *name == "createProject").unwrap();
     assert_eq!(requests[created], BoardRequest::CreateProject { request: id(8), name: Some("shop".into()), clone: None });
@@ -218,7 +223,7 @@ fn events_encode_as_swift_does() {
     let names = [
         "cardAdded", "cardUpdated", "cardRemoved", "connections", "message", "runners", "runners_none", "toolCall", "postItAdded", "postItUpdated", "postItRemoved", "imageAdded", "imageUpdated",
         "imageRemoved", "attention", "held", "promptReturned", "elements", "decisions", "created", "created_refused", "fileTreeAdded", "fileTreeUpdated", "fileTreeRemoved", "imageGroups",
-        "sketch", "sketchesRemoved", "progress", "answer_check", "answer_status", "answer_pendingWork", "answer_list", "answer_media", "answer_error", "worktrees", "git", "image", "mediaFile", "mediaFile_too_large",
+        "sketch", "sketchesRemoved", "progress", "answer_check", "answer_status", "answer_index", "answer_piece", "answer_pendingWork", "answer_list", "answer_media", "answer_error", "worktrees", "git", "image", "mediaFile", "mediaFile_too_large",
     ];
     let events: Vec<BoardEvent> = names.iter().map(|name| round_trip(&format!("event_{name}"))).collect();
     let at = |name: &str| &events[names.iter().position(|each| *each == name).unwrap()];
@@ -226,6 +231,12 @@ fn events_encode_as_swift_does() {
     let BoardEvent::Answer { id: answered, ok: Some(check), error: None } = at("answer_check") else { panic!("not an answer") };
     assert_eq!(*answered, id(8));
     assert_eq!((check.start.as_deref(), check.problem.as_deref(), check.result.as_deref()), (Some("remote"), Some("open"), Some("origin")));
+    let BoardEvent::Answer { ok: Some(status), .. } = at("answer_status") else { panic!("not an answer") };
+    assert_eq!(status.files, Some([("new.txt".to_string(), "U".to_string()), ("src/a.swift".into(), "M".into())].into()));
+    let BoardEvent::Answer { ok: Some(index), .. } = at("answer_index") else { panic!("not an answer") };
+    assert_eq!(index.paths, Some(vec!["README.md".to_string(), "src/a.swift".into()]));
+    let BoardEvent::Answer { ok: Some(piece), .. } = at("answer_piece") else { panic!("not an answer") };
+    assert_eq!(piece.size, Some(4));
     let BoardEvent::Answer { ok: Some(work), .. } = at("answer_pendingWork") else { panic!("not an answer") };
     assert_eq!((work.changed_files, work.unpushed_commits), (Some(4), Some(1)));
     let BoardEvent::Answer { ok: Some(listed), .. } = at("answer_list") else { panic!("not an answer") };

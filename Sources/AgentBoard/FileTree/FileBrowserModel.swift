@@ -30,7 +30,7 @@ final class FileBrowserModel {
     /// read there, a moment after they are asked for, and again each time a folder opens.
     @ObservationIgnored private let host: (() -> AgentStore?)?
     /// Every file of the host's worktree, as git lists them, for search; read once per reload.
-    @ObservationIgnored private var index: Task<[String], Never>?
+    @ObservationIgnored private var index: Task<[String]?, Never>?
     private(set) var expanded: Set<String> = []
     private(set) var children: [String: [FileEntry]] = [:]
     /// Git's letter per changed path (M, A, D, U for untracked), and the folders holding one.
@@ -168,15 +168,15 @@ final class FileBrowserModel {
     private func refreshStatus() {
         let root = root, host = host
         Task {
-            let arguments = ["-C", root, "status", "--porcelain", "-uall"]
-            let output = if let host { await Self.output(host(), arguments) } else { await Task.detached { Self.git(arguments) }.value }
+            let states: [String: String]
+            if let host {
+                states = (try? await host()?.intent("git.status", IntentArgs(worktree: root, files: true))?.get())?.files ?? [:]
+            } else {
+                states = await Task.detached { Intents.fileStates(in: root) }.value
+            }
             var status: [String: Character] = [:]
-            for line in output.split(separator: "\n") where line.count > 3 {
-                let code = line.prefix(2)
-                var path = String(line.dropFirst(3))
-                if let arrow = path.range(of: " -> ") { path = String(path[arrow.upperBound...]) }
-                if path.hasPrefix("\""), path.hasSuffix("\""), path.count > 1 { path = String(path.dropFirst().dropLast()) }
-                let letter: Character = code == "??" ? "U" : code.contains("D") ? "D" : code.contains("A") ? "A" : "M"
+            for (path, state) in states {
+                let letter = state.first ?? "M"
                 status[path] = letter
                 // Folders show the change they hold.
                 var folder = (path as NSString).deletingLastPathComponent
@@ -200,13 +200,18 @@ final class FileBrowserModel {
         if let host, index == nil {
             // One listing for every search until the next reload, however large the repository.
             let store = host()
-            index = Task {
-                await Self.output(store, ["-C", root, "ls-files", "-co", "--exclude-standard"]).split(separator: "\n").map(String.init)
-            }
+            index = Task { (try? await store?.intent("fs.index", IntentArgs(path: root))?.get())?.paths }
         }
         let index = index
         searchTask = Task {
-            let found = if let index { Self.find(query, among: await index.value) } else { await Task.detached { Self.find(query, in: root) }.value }
+            let found: [FileEntry]
+            if let paths = await index?.value {
+                found = Self.find(query, among: paths)
+            } else if files == nil {
+                found = await Task.detached { Self.find(query, in: root) }.value
+            } else {
+                found = []
+            }
             guard !Task.isCancelled else { return }
             matches = found
         }
@@ -233,18 +238,5 @@ final class FileBrowserModel {
             if result.count >= limit { break }
         }
         return result
-    }
-
-    nonisolated private static func git(_ arguments: [String]) -> String {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        process.arguments = arguments
-        let output = Pipe()
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        guard (try? process.run()) != nil else { return "" }
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        return String(decoding: data, as: UTF8.self)
     }
 }

@@ -248,6 +248,15 @@ pub struct IntentArgs {
     pub hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<Data>,
+    /// `fs.write` in pieces: where this piece goes in the file, and the whole file's size; the
+    /// file shows at `path` once that many bytes are in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<i64>,
+    /// `git.status`: also each changed file's state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -322,6 +331,16 @@ pub struct IntentResult {
     pub data: Option<Data>,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "local_path")]
     pub local_path: Option<String>,
+    /// `git.status` with `files`: each changed file, relative to the worktree, by its state:
+    /// `M` changed, `A` added, `D` deleted, `U` untracked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<std::collections::BTreeMap<String, String>>,
+    /// `fs.index`: every file of the worktree git knows or would add, relative to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<String>>,
+    /// `fs.write` in pieces: the bytes in so far.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<i64>,
 }
 
 /// The one unlabelled value of a Swift enum case: `{"_0": value}`.
