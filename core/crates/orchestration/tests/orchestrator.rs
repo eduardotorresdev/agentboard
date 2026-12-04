@@ -1401,7 +1401,9 @@ fn agents_create_and_read_images() {
     assert!(!failed && replaced == "Replaced the picture of “Login screen”.", "{replaced}");
     let swapped = core.images().remove(0);
     assert_eq!((swapped.pixel_size, swapped.frame.size, swapped.id), (connections::Size::new(3200.0, 1600.0), connections::Size::new(480.0, 272.0), record.id));
-    assert!(swapped.file.ends_with(".jpeg") && !stored(&core).contains(&record.file), "the old picture's file stayed");
+    assert!(swapped.file.ends_with(".jpeg"));
+    // The same picture is still another card's (login screen 2): kept until its last card goes.
+    assert!(stored(&core).contains(&record.file), "a file still in use went");
     let read = core.call_result("image_read", json!({"image": record.id.to_string()}), a.id);
     assert_eq!(read["content"][0]["text"], "Login screen, 3200×1600 pixels.");
     assert_eq!(read["content"][1]["mimeType"], "image/jpeg");
@@ -1573,7 +1575,7 @@ fn storing_files() {
     assert_eq!(ImageFiles::store_file(&huge, &folder), Err(Failure::TooLarge));
     assert!(!ImageFiles::folder(&folder).exists());
     let kept = ImageFiles::store(&jpeg(30, 20), &folder).unwrap();
-    assert!(kept.file.ends_with(".jpeg") && Uuid::parse(kept.file.trim_end_matches(".jpeg")).is_some());
+    assert!(kept.file.ends_with(".jpeg") && kept.file.trim_end_matches(".jpeg").len() == 64, "named by its SHA-256");
     assert_eq!(ImageFiles::reading(&kept.file, &folder).map(|(data, kind)| (data, kind)), Some((jpeg(30, 20), "image/jpeg".to_string())));
     assert_eq!(ImageFiles::reading("missing.png", &folder), None);
     for (name, plain) in [("a.png", true), ("", false), (".", false), ("..", false), ("../a.png", false), ("/a.png", false), ("b/a.png", false)] {

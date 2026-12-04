@@ -358,10 +358,13 @@ impl Shared {
             log(format!("{caller} opened a stream"));
         }
         stream.set_write_timeout(Some(ToolServer::STREAM_WRITE_TIMEOUT))?;
-        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n")?;
-        // Only now may events be written to it: never before the head.
-        if let Some(connection) = self.connections.lock().unwrap().get_mut(&id) {
-            connection.1 = true;
+        // Events go only after the head, and from the moment it went: the head is written holding the lock.
+        {
+            let mut connections = self.connections.lock().unwrap();
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n")?;
+            if let Some(connection) = connections.get_mut(&id) {
+                connection.1 = true;
+            }
         }
         let mut chunk = [0; 4096];
         loop {
