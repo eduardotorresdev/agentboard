@@ -11,7 +11,7 @@ struct WorktreeCanvas: View {
     let chats: ChatStore
     let worktree: Worktree
     let board: BoardController
-    /// The user's own board shows its title where a worktree shows its branch, and has no files to browse.
+    /// A loose workspace shows its title where a worktree shows its branch, and has no files to browse.
     var title: String?
     /// Where templates are kept, and the project folder they are kept for.
     var database: Database?

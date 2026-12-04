@@ -77,8 +77,8 @@ final class ProjectStore {
     /// Titles agents gave worktrees (see `WorktreeTitle`), keyed by worktree path.
     private(set) var agentTitles: [String: String] = [:]
     var errorMessage: String?
-    /// The user's own board in the shown organization (see `MyBoard`).
-    var board: Worktree { MyBoard.worktree(in: organizationID) }
+    /// The shown organization's workspaces of no project (see `LooseWorkspace`), oldest first.
+    private(set) var looseWorkspaces: [Worktree] = []
 
     let database: Database?
     /// Title writes go through their own connection on this queue, so a database another
@@ -100,6 +100,7 @@ final class ProjectStore {
             organizationID = stored
         }
         if database?.madeWorkspaces == true { makeListedWorktreesWorkspaces() }
+        if database?.madeLooseWorkspaces == true { keepOldBoards() }
         reload()
     }
 
@@ -117,19 +118,45 @@ final class ProjectStore {
         }
     }
 
+    /// Once, when loose workspaces came: each organization's own board, if it was ever opened,
+    /// stays as a loose workspace with its cards.
+    private func keepOldBoards() {
+        guard let database else { return }
+        for organization in (try? database.organizations()) ?? [] {
+            let board = LooseWorkspace.legacyBoard(in: organization.id)
+            if FileManager.default.fileExists(atPath: board) { try? database.addLooseWorkspace(board, to: organization.id) }
+        }
+    }
+
+    /// Makes a loose workspace in the shown organization and returns it.
+    @discardableResult
+    func addLooseWorkspace() -> Worktree? {
+        do {
+            let workspace = try LooseWorkspace.make(in: organizationID)
+            try database?.addLooseWorkspace(workspace.path, to: organizationID)
+            looseWorkspaces.append(workspace)
+            return workspace
+        } catch {
+            errorMessage = "\(error)"
+            return nil
+        }
+    }
+
+    /// Takes the loose workspace off the sidebar. Its folder stays, so nothing agents made in it is lost.
+    func removeLooseWorkspace(_ workspace: Worktree) {
+        do {
+            try database?.removeLooseWorkspace(workspace.path)
+            looseWorkspaces.removeAll { $0 == workspace }
+        } catch {
+            errorMessage = "\(error)"
+        }
+    }
+
     /// Lists the worktree as one of the project's workspaces. Worktrees agents make for themselves
     /// aren't: they'd fill the sidebar.
     func addWorkspace(_ worktree: Worktree, to project: Project) {
         workspaces[project.id, default: []].insert(worktree.id)
         do { try database?.addWorkspace(worktree.id, to: project.id) } catch { errorMessage = "\(error)" }
-    }
-
-    /// The project's own board (see `ProjectBoard`), which opens when the project is clicked.
-    func board(of project: Project) -> Worktree { ProjectBoard.worktree(of: project.id, in: organizationID) }
-
-    /// The shown project whose board is at `path`.
-    func project(ofBoard path: String) -> Project? {
-        projects.first { board(of: $0).path == path }
     }
 
     /// Adds the folder at `url` and returns the stored project.
@@ -160,7 +187,7 @@ final class ProjectStore {
     }
 
     /// Where an agent works, for a title: project first, then worktree. A worktree outside
-    /// every project, and the user's own board, have no project.
+    /// every project, and a loose workspace, have no project.
     struct Place: Equatable {
         var project: String?
         var worktree: String
@@ -172,10 +199,9 @@ final class ProjectStore {
         Place(project: project(ofPath: path)?.name, worktree: displayName(ofPath: path))
     }
 
-    /// The shown project `path` belongs to: its board, checkout, a workspace or another worktree git lists.
+    /// The shown project `path` belongs to: its checkout, a workspace or another worktree git lists.
     func project(ofPath path: String) -> Project? {
-        if let project = project(ofBoard: path) { return project }
-        return MyBoard.isBoard(path) ? nil : projects.first { project in
+        LooseWorkspace.contains(path) ? nil : projects.first { project in
             project.path == path || local[project.id]?.contains { $0.path == path } == true
                 || worktrees[project.id]?.contains { $0.path == path } == true
         }
@@ -183,7 +209,7 @@ final class ProjectStore {
 
     /// The same for a worktree that may not be in the shown organization (Needs you).
     func displayName(ofPath path: String) -> String {
-        if MyBoard.isBoard(path) { return aliases[path] ?? MyBoard.defaultTitle }
+        if LooseWorkspace.contains(path) { return aliases[path] ?? LooseWorkspace.defaultTitle }
         // NSString, not URL(fileURLWithPath:): that one asks the disk whether the path is a
         // folder, on every sidebar redraw, and a host's path (/home/…) waits on the automounter.
         return WorktreeTitle.resolve(user: aliases[path], agent: agentTitles[path], folder: (path as NSString).lastPathComponent)
@@ -398,8 +424,7 @@ final class ProjectStore {
             if !organizations.contains(where: { $0.id == organizationID }) { organizationID = OrganizationHome.defaultID }
             projects = try database.projects(in: organizationID)
             watcher.watch(projects.map(\.path))
-            MyBoard.prepare(in: organizationID)
-            for project in projects { ProjectBoard.prepare(board(of: project)) }
+            looseWorkspaces = try database.looseWorkspaces(in: organizationID).map { Worktree(path: $0, branch: nil) }
             // Names of paths missing on disk stay: a volume may be unmounted. Only removing the
             // worktree in the app forgets them.
             aliases = try database.aliases()

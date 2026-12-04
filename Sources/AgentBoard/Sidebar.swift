@@ -3,7 +3,7 @@ import AgentRuntime
 import AppKit
 import SwiftUI
 
-/// The organization, its projects and their worktrees, and at the foot the controls, the
+/// The organization, its loose workspaces, its projects and their worktrees, and at the foot the controls, the
 /// computer's stats, the computers and the plan's usage, on a solid panel inset over the
 /// canvas's leading edge.
 struct Sidebar: View {
@@ -60,7 +60,7 @@ struct Sidebar: View {
             OrganizationSwitcher(store: store, agents: hosts.local, hosts: hosts)
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
-                    boardRow
+                    ForEach(store.looseWorkspaces) { looseRow(for: $0) }
                     projectsHeader
                     let keys = store.projects.map { Self.reorderKey($0) }
                     VStack(alignment: .leading, spacing: 0) {
@@ -162,15 +162,10 @@ struct Sidebar: View {
         let isCollapsed = collapsed.contains(project.id)
         let worktrees = store.worktrees[project.id]
         let keys = worktrees?.map(\.id) ?? []
-        let board = WorktreeSelection(projectID: project.id, worktree: store.board(of: project))
         return VStack(alignment: .leading, spacing: 6) {
-            ProjectHeader(name: project.name, count: worktrees?.count, isCollapsed: isCollapsed, isSelected: selection == board,
-                          onAddWorktree: worktrees == nil ? nil : { addingWorktreeTo = project },
-                          onSelect: {
-                              // The release of a hold or drag isn't a click.
-                              guard drag == nil else { return }
-                              withAnimation(.snappy(duration: 0.3)) { selection = board }
-                          }) {
+            ProjectHeader(name: project.name, count: worktrees?.count, isCollapsed: isCollapsed,
+                          onAddWorktree: worktrees == nil ? nil : { addingWorktreeTo = project }) {
+                // The release of a hold or drag isn't a click.
                 guard drag == nil else { return }
                 withAnimation(.snappy(duration: 0.28)) {
                     if isCollapsed { collapsed.remove(project.id) } else { collapsed.insert(project.id) }
@@ -328,12 +323,16 @@ struct Sidebar: View {
                 .tracking(Theme.Font.eyebrowTracking)
                 .foregroundStyle(Theme.inkMuted)
             Spacer(minLength: 4)
+            SidebarIconButton(symbol: LooseWorkspace.symbol, title: L("New Loose Workspace"),
+                              help: L("A folder of its own, outside any project, with no git: agents set it up as they need."),
+                              action: addLooseWorkspace)
             SidebarIconButton(symbol: "plus", title: L("Add Project"), help: L("Clone, create, or open a project."), action: onAddProject)
         }
         .padding(.leading, 8)
         .padding(.top, 4)
         .contextMenu {
             Button(L("Add Project"), action: onAddProject)
+            Button(L("New Loose Workspace"), action: addLooseWorkspace)
             Button(L("Refresh")) {
                 store.reload()
                 store.refreshHostWorktrees(probing: true)
@@ -341,27 +340,37 @@ struct Sidebar: View {
         }
     }
 
-    /// The user's own board, over the projects: it belongs to none.
-    private var boardRow: some View {
-        let board = store.board
-        let tag = WorktreeSelection(projectID: nil, worktree: board)
-        let source: WorktreeRow.Source = store.isNamedByUser(board) ? .user : .fallback
-        return WorktreeRow(name: store.displayName(of: board), source: source, contents: contents(of: board),
-                           isBoard: true, isSelected: selection == tag, isRenaming: renaming == board,
+    /// Makes a loose workspace, opens it and starts naming it.
+    private func addLooseWorkspace() {
+        guard let workspace = store.addLooseWorkspace() else { return }
+        withAnimation(.snappy(duration: 0.3)) { selection = WorktreeSelection(projectID: nil, worktree: workspace) }
+        renaming = workspace
+    }
+
+    /// A workspace of no project, over the projects.
+    private func looseRow(for workspace: Worktree) -> some View {
+        let tag = WorktreeSelection(projectID: nil, worktree: workspace)
+        let source: WorktreeRow.Source = store.isNamedByUser(workspace) ? .user : .fallback
+        return WorktreeRow(name: store.displayName(of: workspace), source: source, contents: contents(of: workspace),
+                           isLoose: true, isSelected: selection == tag, isRenaming: renaming == workspace,
                            selectionSpace: selectionSpace,
                            onSelect: { withAnimation(.snappy(duration: 0.3)) { selection = tag } },
-                           onStartRename: { renaming = board },
+                           onStartRename: { renaming = workspace },
                            onRename: { draft, opened, confirmed in
                                if case .set(let name) = WorktreeTitle.renameAction(draft: draft, opened: opened,
                                                                                     openedIsFallback: source == .fallback, confirmed: confirmed) {
-                                   store.rename(board, to: name)
+                                   store.rename(workspace, to: name)
                                }
                                renaming = nil
                            })
-            .help(L("A free canvas of your own, outside any project: plan here and have agents set up projects and workspaces."))
             .contextMenu {
-                Button(L("Rename")) { renaming = board }
-                if source == .user { Button(L("Reset Name")) { store.rename(board, to: "") } }
+                Button(L("Rename")) { renaming = workspace }
+                if source == .user { Button(L("Reset Name")) { store.rename(workspace, to: "") } }
+                Divider()
+                Button(L("Remove from Sidebar"), role: .destructive) {
+                    if selection == tag { selection = nil }
+                    store.removeLooseWorkspace(workspace)
+                }
             }
     }
 
@@ -550,24 +559,21 @@ private struct PendingRemoval {
     }
 }
 
-/// A project's name over its workspaces, after its tile; clicking opens the project's board, and
-/// its chevron folds the workspaces away.
+/// A project's name over its workspaces, after its tile; clicking it or its chevron folds the
+/// workspaces away.
 private struct ProjectHeader: View {
     let name: String
     /// Workspaces in the project, nil when it isn't a git repository.
     let count: Int?
     let isCollapsed: Bool
-    /// The project's board is open.
-    let isSelected: Bool
     /// Adds a workspace; nil when the project can't have one.
     let onAddWorktree: (() -> Void)?
-    let onSelect: () -> Void
     let onToggle: () -> Void
     @State private var isHovered = false
 
     var body: some View {
         HStack(spacing: 6) {
-            Button(action: onSelect) {
+            Button(action: onToggle) {
                 HStack(spacing: 9) {
                     ProjectTile(name: name)
                     Text(name)
@@ -588,8 +594,6 @@ private struct ProjectHeader: View {
             .buttonStyle(.plain)
             .accessibilityLabel(name)
             .accessibilityValue(isCollapsed ? L("Collapsed") : L("Expanded"))
-            .accessibilityAddTraits(isSelected ? .isSelected : [])
-            .accessibilityAction(named: isCollapsed ? L("Expand") : L("Collapse"), onToggle)
             if isHovered {
                 SidebarIconButton(symbol: "chevron.down", title: isCollapsed ? L("Expand") : L("Collapse"),
                                   help: isCollapsed ? L("Shows the project's workspaces.") : L("Hides the project's workspaces."),
@@ -604,7 +608,6 @@ private struct ProjectHeader: View {
         .padding(.leading, 8)
         .padding(.trailing, 4)
         .frame(height: 32)
-        .background(isSelected ? Theme.accentSoft : .clear, in: .rect(cornerRadius: Theme.Radius.control, style: .continuous))
         .onHover { isHovered = $0 }
         .animation(.snappy(duration: 0.2), value: isHovered)
     }
@@ -676,8 +679,8 @@ private struct WorktreeRow: View {
     var host: String?
     /// Its host isn't online: what is known of it shows, dimmed.
     var isOffline = false
-    /// The user's own board: a top-level row with its own tile and fill, apart from the projects.
-    var isBoard = false
+    /// A loose workspace: a top-level row with its own tile and fill, apart from the projects.
+    var isLoose = false
     let isSelected: Bool
     let isRenaming: Bool
     let selectionSpace: Namespace.ID
@@ -710,8 +713,8 @@ private struct WorktreeRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            if isBoard {
-                Image(systemName: MyBoard.symbol)
+            if isLoose {
+                Image(systemName: LooseWorkspace.symbol)
                     .font(Theme.Font.caption.weight(.bold))
                     .foregroundStyle(Theme.onDeep)
                     .frame(width: ProjectTile.size, height: ProjectTile.size)
@@ -738,7 +741,7 @@ private struct WorktreeRow: View {
         }
         .padding(.leading, 8)
         .padding(.trailing, 12)
-        .frame(height: isBoard ? 40 : 34)
+        .frame(height: isLoose ? 40 : 34)
         .background { background }
         .contentShape(.rect)
         .onTapGesture(count: 2, perform: onStartRename)
@@ -756,7 +759,7 @@ private struct WorktreeRow: View {
         if isRenaming {
             TextField(L("Name"), text: $draft, prompt: Text(name))
                 .textFieldStyle(.plain)
-                .font(isBoard ? Theme.Font.heading : Theme.Font.body)
+                .font(isLoose ? Theme.Font.heading : Theme.Font.body)
                 .focused($fieldFocused)
                 .onAppear {
                     draft = name
@@ -768,9 +771,9 @@ private struct WorktreeRow: View {
                 .onChange(of: fieldFocused) { _, focused in if !focused { onRename(draft, opened, false) } }
         } else {
             Text(name)
-                .font(isBoard ? Theme.Font.heading : Theme.Font.body.weight(needsUser ? .bold : isSelected ? .medium : .regular))
+                .font(isLoose ? Theme.Font.heading : Theme.Font.body.weight(needsUser ? .bold : isSelected ? .medium : .regular))
                 // Dimmed with the muted ink, which still passes AA, not with opacity.
-                .foregroundStyle(isBoard ? Theme.deep : isOffline ? Theme.inkMuted : needsUser || isSelected ? Theme.ink : Theme.ink.opacity(0.82))
+                .foregroundStyle(isLoose ? Theme.deep : isOffline ? Theme.inkMuted : needsUser || isSelected ? Theme.ink : Theme.ink.opacity(0.82))
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .help(name)
@@ -779,7 +782,7 @@ private struct WorktreeRow: View {
 
     @ViewBuilder private var background: some View {
         let shape = RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
-        if isBoard {
+        if isLoose {
             // Always filled, apart from the projects: blue when open.
             shape.fill(isSelected ? Theme.accentSoft : isHovered ? Theme.surfaceDeep : Theme.surface)
         } else if isSelected && isFloating {

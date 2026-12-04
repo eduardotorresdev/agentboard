@@ -34,6 +34,9 @@ final class Database {
     /// True when this connection made the `workspaces` table: the store then makes the worktrees
     /// the sidebar listed before it existed into workspaces, once.
     private(set) var madeWorkspaces = false
+    /// True when this connection made the `loose_workspaces` table: the store then keeps each
+    /// organization's old board as a loose workspace, once.
+    private(set) var madeLooseWorkspaces = false
 
     static func defaultURL() throws -> URL {
         let dir = DataFolder.url
@@ -57,6 +60,7 @@ final class Database {
         // The core has the same file open.
         sqlite3_busy_timeout(db, 3000)
         madeWorkspaces = try !tableExists("workspaces")
+        madeLooseWorkspaces = try !tableExists("loose_workspaces")
         try execute("""
             CREATE TABLE IF NOT EXISTS projects (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -146,6 +150,10 @@ final class Database {
                 project INTEGER NOT NULL,
                 worktree TEXT NOT NULL,
                 PRIMARY KEY (project, worktree)
+            );
+            CREATE TABLE IF NOT EXISTS loose_workspaces (
+                path TEXT PRIMARY KEY,
+                organization TEXT NOT NULL
             )
             """)
         if try !columns(of: "projects").contains("organization") {
@@ -309,6 +317,31 @@ final class Database {
         guard sqlite3_step(stmt) == SQLITE_DONE else { throw error() }
     }
 
+    /// The organization's loose workspaces (see `LooseWorkspace`), by folder, oldest first.
+    func looseWorkspaces(in organization: UUID) throws -> [String] {
+        let stmt = try prepare("SELECT path FROM loose_workspaces WHERE organization = ? ORDER BY rowid")
+        defer { sqlite3_finalize(stmt) }
+        bind(stmt, 1, organization.uuidString)
+        var result: [String] = []
+        while sqlite3_step(stmt) == SQLITE_ROW { result.append(String(cString: sqlite3_column_text(stmt, 0))) }
+        return result
+    }
+
+    func addLooseWorkspace(_ path: String, to organization: UUID) throws {
+        let stmt = try prepare("INSERT OR IGNORE INTO loose_workspaces (path, organization) VALUES (?, ?)")
+        defer { sqlite3_finalize(stmt) }
+        bind(stmt, 1, path)
+        bind(stmt, 2, organization.uuidString)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { throw error() }
+    }
+
+    func removeLooseWorkspace(_ path: String) throws {
+        let stmt = try prepare("DELETE FROM loose_workspaces WHERE path = ?")
+        defer { sqlite3_finalize(stmt) }
+        bind(stmt, 1, path)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { throw error() }
+    }
+
     func organizations() throws -> [Organization] {
         let stmt = try prepare("SELECT id, name, color, icon FROM organizations ORDER BY rowid")
         defer { sqlite3_finalize(stmt) }
@@ -335,6 +368,7 @@ final class Database {
     /// Removes the organization and its projects.
     func deleteOrganization(id: UUID) throws {
         for sql in ["DELETE FROM workspaces WHERE project IN (SELECT id FROM projects WHERE organization = ?)",
+                    "DELETE FROM loose_workspaces WHERE organization = ?",
                     "DELETE FROM projects WHERE organization = ?", "DELETE FROM organizations WHERE id = ?"] {
             let stmt = try prepare(sql)
             defer { sqlite3_finalize(stmt) }
