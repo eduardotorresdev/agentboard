@@ -222,6 +222,7 @@ final class AgentStore {
         link.onConnect = { [weak self] client, state, waiting in self?.connected(client, state.applying(waiting)) }
         link.onEvent = { [weak self] event in self?.received(event) }
         link.onDown = { [weak self] in self?.coreDown() }
+        link.onLost = { [weak self] in self?.dropIntents() }
         link.onIncompatible = { [weak self] core in self?.incompatible(core) }
         Task { [self] in
             let started = host != nil ? await link.start(retrying: true) : await link.start { [weak self] in

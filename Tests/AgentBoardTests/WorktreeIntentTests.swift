@@ -1,3 +1,4 @@
+@testable import AgentRuntime
 import Foundation
 @testable import AgentBoard
 @testable import Orchestration
@@ -65,4 +66,77 @@ private func git(_ arguments: [String], in folder: String) throws {
     try process.run()
     process.waitUntilExit()
     guard process.terminationStatus == 0 else { throw CocoaError(.fileWriteUnknown) }
+}
+
+/// What `Intents.perform` does on this machine's disk, as the Rust core's
+/// `reads_writes_and_refuses_what_it_should` checks it there.
+@Test func intentsReadWriteAndRefuseWhatTheyShould() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("abfs-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    func perform(_ intent: String, _ args: IntentArgs) throws -> IntentResult {
+        try Intents.perform(intent, args, home: root.path, dataFolder: root)
+    }
+    let file = root.appendingPathComponent("deep/a.txt").path
+    _ = try perform("fs.write", IntentArgs(path: file, data: Data("hello world".utf8)))
+    #expect(try perform("fs.read", IntentArgs(path: file, range: IntentRange(offset: 6, length: 5))).data == Data("world".utf8))
+    #expect(try perform("fs.read", IntentArgs(path: file)).data == Data("hello world".utf8))
+    let stat = try perform("fs.stat", IntentArgs(paths: [file, root.appendingPathComponent("gone").path])).entries
+    #expect(stat?.map(\.kind) == ["file", "missing"] && stat?.map(\.size) == [11, nil])
+    let listed = try perform("fs.list", IntentArgs(path: root.path, depth: 1)).entries
+    #expect(listed?.map(\.name) == ["deep"] && listed?.map(\.kind) == ["folder"])
+    for path in ["../x", "a/b", "..", ""] {
+        #expect(throws: IntentError(code: "invalid", message: "No such picture.")) { try perform("media.get", IntentArgs(hash: path)) }
+    }
+    #expect((try? perform("nope", IntentArgs())) == nil)
+    // No clone yet and a name with nothing to slug: the folder gets the usual name, never an empty one.
+    let unnamed = try perform("worktree.check", IntentArgs(project: "/nowhere/shop", origin: "https://example.com/me/shop.git", name: "🎉"))
+    #expect(unnamed.branch == "worktree")
+    #expect(unnamed.folder?.hasSuffix("/worktree") == true)
+}
+
+/// An intent the core never answers: the store gives up after its patience, or at once when
+/// the core goes away, never leaving the caller waiting.
+@MainActor @Test func aPendingIntentEndsWhenTheCoreStopsOrPatienceRunsOut() async throws {
+    let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("abpending-\(UUID().uuidString.prefix(8))")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let socket = NSTemporaryDirectory() + "abpend-\(UUID().uuidString.prefix(8)).sock"
+    defer {
+        unlink(socket)
+        unlink(socket + ".lock")
+        try? FileManager.default.removeItem(at: folder)
+    }
+    let server = CoreServer(socketPath: socket, queue: .main)
+    server.lock = open(socket + ".lock", O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+    let orchestrator = Orchestrator(server: server, dataFolder: folder, providers: [], searchPath: "/usr/bin:/bin")
+    server.service = orchestrator
+    try server.start(listening: nil)
+    // Reading a pipe nobody writes blocks the core's work until the test lets it go.
+    let pipe = folder.appendingPathComponent("pipe").path
+    try #require(mkfifo(pipe, 0o600) == 0)
+    defer { Thread.detachNewThread { for _ in 0..<2 { FileHandle(forWritingAtPath: pipe).map { try? $0.close() } } } }
+
+    let store = AgentStore(connect: { CoreClient.open(socketPath: socket, timeout: 10) })
+    try await waitUntil { store.core != nil }
+
+    let started = Date()
+    await #expect(throws: IntentError.self) {
+        do { _ = try await store.ask("fs.read", IntentArgs(path: pipe), patience: 0.5) } catch let error as IntentError {
+            #expect(error.code == "timeout")
+            throw error
+        }
+    }
+    #expect(Date().timeIntervalSince(started) < 5)
+
+    let waiting = Task { try await store.ask("fs.read", IntentArgs(path: pipe), patience: 60) }
+    try await Task.sleep(for: .milliseconds(300))
+    let stopped = Date()
+    server.stop()
+    _ = orchestrator
+    do {
+        _ = try await waiting.value
+        Issue.record("answered by a core that stopped")
+    } catch let error as IntentError {
+        #expect(error.code == "unreachable")
+    }
+    #expect(Date().timeIntervalSince(stopped) < 5, "at once, not after the core's 10 seconds of grace or the 60 of patience")
 }

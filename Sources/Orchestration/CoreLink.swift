@@ -22,6 +22,8 @@ public final class CoreLink {
     public var onEvent: ((BoardEvent) -> Void)?
     /// Called once when the core has been gone for `patience` seconds; connecting goes on.
     public var onDown: (() -> Void)?
+    /// Called at once on each loss: what was asked on the lost connection will never be answered.
+    public var onLost: (() -> Void)?
     /// Called when the core answering speaks no protocol version this build does (another
     /// build's), with the ones it speaks; connecting goes on, for when it is replaced.
     public var onIncompatible: ((CoreProtocol.Versions) -> Void)?
@@ -73,6 +75,7 @@ public final class CoreLink {
         client = nil
         lostSince = Date()
         old.disconnect()
+        onLost?()
         reconnect()
     }
 
@@ -122,6 +125,7 @@ public final class CoreLink {
     private func lost() {
         client = nil
         lostSince = lostSince ?? Date()
+        onLost?()
         reconnect()
     }
 
