@@ -574,17 +574,39 @@ struct Avatar: View {
 struct ProjectView: View {
     let project: OrganizationGroup.Project
     let hosts: Hosts
+    @State private var removed: Set<String> = []
+    @State private var busy: Set<String> = []
+    @State private var pendingRemoval: PendingRemoval?
+    @State private var problem: String?
+
+    /// A worktree with work that removing it would lose, and how much.
+    struct PendingRemoval: Identifiable {
+        let worktree: Worktree
+        let changed: Int
+        let unpushed: Int
+        var id: String { worktree.id }
+        var warning: String {
+            [changed > 0 ? "\(changed) changed file\(changed == 1 ? "" : "s")" : nil,
+             unpushed > 0 ? "\(unpushed) commit\(unpushed == 1 ? "" : "s") not pushed" : nil]
+                .compactMap { $0 }.joined(separator: " and ") + " would be lost."
+        }
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
                 Text("WORKTREES").font(Theme.Font.eyebrow).tracking(Theme.Font.eyebrowTracking).foregroundStyle(Theme.inkMuted)
-                ForEach(project.worktrees) { worktree in
+                if let problem { Text(problem).font(Theme.Font.caption).foregroundStyle(Theme.danger) }
+                ForEach(project.worktrees.filter { !removed.contains($0.id) }) { worktree in
                     let link = hosts.link(id: worktree.host)
-                    let state = link.map { hosts.state($0.host) } ?? ("Offline", Theme.inkMuted)
+                    let state = busy.contains(worktree.id) ? ("Working…", Theme.accentText) : link.map { hosts.state($0.host) } ?? ("Offline", Theme.inkMuted)
                     let row = ListRow(title: worktree.title, detail: link?.host.name, state: state)
                     switch hosts.phase(link) {
-                    case .connected: NavigationLink(value: worktree) { row }
+                    case .connected:
+                        if let link {
+                            NavigationLink(value: worktree) { row }
+                                .contextMenu { actions(worktree, on: link) }
+                        }
                     // Opens the host's screen, which says how to trust this phone.
                     case .pending: if let link { NavigationLink(value: link.host) { row } }
                     default: row.opacity(0.6)
@@ -596,6 +618,75 @@ struct ProjectView: View {
         .background(Theme.canvas)
         .navigationTitle(project.name)
         .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog(pendingRemoval.map { "Remove \($0.worktree.title)?" } ?? "",
+                            isPresented: Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }),
+                            titleVisibility: .visible, presenting: pendingRemoval) { removal in
+            Button("Commit and Push") { commitPushAndRemove(removal.worktree) }
+            Button("Remove", role: .destructive) { remove(removal.worktree, force: true) }
+            Button("Cancel", role: .cancel) {}
+        } message: { removal in
+            Text(removal.warning)
+        }
+    }
+
+    /// As the Mac's sidebar menu: pull the branch, or remove the worktree (the project's own
+    /// checkout stays).
+    @ViewBuilder private func actions(_ worktree: Worktree, on link: HostLink) -> some View {
+        Button { run(worktree) { _ = try await link.ask("git.pull", ["worktree": worktree.path]) } } label: {
+            Label("Pull", systemImage: "arrow.down.circle")
+        }
+        if !worktree.isMain, repository(of: worktree) != nil {
+            Button(role: .destructive) { requestRemoval(of: worktree, on: link) } label: {
+                Label("Remove Workspace", systemImage: "trash")
+            }
+        }
+    }
+
+    /// The project's own checkout on the worktree's host: where git removes it from.
+    private func repository(of worktree: Worktree) -> String? {
+        project.worktrees.first { $0.isMain && $0.host == worktree.host }?.path
+    }
+
+    /// Removes right away when nothing would be lost; otherwise asks first.
+    private func requestRemoval(of worktree: Worktree, on link: HostLink) {
+        run(worktree) {
+            let work = try await link.ask("worktree.pendingWork", ["worktree": worktree.path])
+            let changed = work["changedFiles"] as? Int ?? 0, unpushed = work["unpushedCommits"] as? Int ?? 0
+            if changed == 0 && unpushed == 0 {
+                try await removeNow(worktree, on: link, force: false)
+            } else {
+                pendingRemoval = PendingRemoval(worktree: worktree, changed: changed, unpushed: unpushed)
+            }
+        }
+    }
+
+    private func remove(_ worktree: Worktree, force: Bool) {
+        guard let link = hosts.link(id: worktree.host) else { return }
+        run(worktree) { try await removeNow(worktree, on: link, force: force) }
+    }
+
+    private func commitPushAndRemove(_ worktree: Worktree) {
+        guard let link = hosts.link(id: worktree.host) else { return }
+        run(worktree) {
+            _ = try await link.ask("git.commitAndPush", ["worktree": worktree.path, "message": "Save work before removing the worktree"])
+            try await removeNow(worktree, on: link, force: false)
+        }
+    }
+
+    private func removeNow(_ worktree: Worktree, on link: HostLink, force: Bool) async throws {
+        guard let repository = repository(of: worktree) else { return }
+        _ = try await link.ask("worktree.remove", ["project": repository, "worktree": worktree.path, "force": force])
+        withAnimation(.smooth) { _ = removed.insert(worktree.id) }
+    }
+
+    /// Runs `work` for `worktree`, its row saying so meanwhile; git's own words show when it fails.
+    private func run(_ worktree: Worktree, _ work: @escaping () async throws -> Void) {
+        problem = nil
+        busy.insert(worktree.id)
+        Task {
+            do { try await work() } catch { problem = error.localizedDescription }
+            busy.remove(worktree.id)
+        }
     }
 }
 
