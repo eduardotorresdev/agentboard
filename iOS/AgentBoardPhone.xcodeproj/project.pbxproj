@@ -47,6 +47,7 @@
 		DB5DD0BE02734EE42E419103 /* MetalTerminal.swift in Sources */ = {isa = PBXBuildFile; fileRef = FDC0A33A4CCFD54E4E369192 /* MetalTerminal.swift */; };
 		DECA60A8BE115E4B63E13287 /* Decisions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6ECC99A0EE7610936FBFF6A2 /* Decisions.swift */; };
 		E132F572DA376AD7F104E6F6 /* HostLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = 183F64FDA7A9218A44664CDF /* HostLink.swift */; };
+		E30690F460F5FE8A007275CE /* ChatPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 38C16F0940B1B36DD6DAA3D6 /* ChatPage.swift */; };
 		EDFF32E4C1E2435965E217D4 /* Connections in Frameworks */ = {isa = PBXBuildFile; productRef = 3B25DF701F4D807409BFA8A1 /* Connections */; };
 		F44D9058F3AA3876AC14B418 /* DebugPerf.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB3B14BB1AEFEE58807F3243 /* DebugPerf.swift */; };
 		F8A3980890B46D058C99D28E /* TerminalScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 16B2CD1E11EC1FEBA49AA2EB /* TerminalScreen.swift */; };
@@ -75,6 +76,7 @@
 		26750E5597818271CC4E4308 /* LooseWorkspaceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LooseWorkspaceTests.swift; sourceTree = "<group>"; };
 		2D5A670F61F8D329B0500E56 /* AgentBoardPhone.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = AgentBoardPhone.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		30078F5107173B38313FAE6C /* AgentBoardPhoneTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = AgentBoardPhoneTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		38C16F0940B1B36DD6DAA3D6 /* ChatPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatPage.swift; sourceTree = "<group>"; };
 		3AF1E3869419037C882F91A1 /* LooseWorkspace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LooseWorkspace.swift; sourceTree = "<group>"; };
 		454215782E0990CF1A271927 /* RunnerChrome.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunnerChrome.swift; sourceTree = "<group>"; };
 		47F5172C3F44CCDAF4ABB67C /* CanvasView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CanvasView.swift; sourceTree = "<group>"; };
@@ -106,7 +108,7 @@
 		EA79EE3E87B5B3991578985D /* WireTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WireTests.swift; sourceTree = "<group>"; };
 		ED443F083DF27FEDA2996AF8 /* ComposerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComposerTests.swift; sourceTree = "<group>"; };
 		F5CBF368C6A627849C63E75C /* StreamPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamPage.swift; sourceTree = "<group>"; };
-		1AF5BE129D06A219FD0F0299 /* agentboard */ = {isa = PBXFileReference; lastKnownFileType = folder; name = agentboard; path = ..; sourceTree = SOURCE_ROOT; };
+		FCC80BA1334F76A56F77C227 /* correcao */ = {isa = PBXFileReference; lastKnownFileType = folder; name = correcao; path = ..; sourceTree = SOURCE_ROOT; };
 		FDC0A33A4CCFD54E4E369192 /* MetalTerminal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetalTerminal.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -164,6 +166,7 @@
 				47F5172C3F44CCDAF4ABB67C /* CanvasView.swift */,
 				AFDFE035C097B7A99729B379 /* CardStatus.swift */,
 				A2E49A6830ED49F9E3FAFBE2 /* Catalog.swift */,
+				38C16F0940B1B36DD6DAA3D6 /* ChatPage.swift */,
 				64E84B6EC048E8DA9CAAF5BC /* ComputeIcon.swift */,
 				CB3B14BB1AEFEE58807F3243 /* DebugPerf.swift */,
 				6ECC99A0EE7610936FBFF6A2 /* Decisions.swift */,
@@ -190,7 +193,7 @@
 		BD9BDB1D6F1983BD437FCF05 /* Packages */ = {
 			isa = PBXGroup;
 			children = (
-				1AF5BE129D06A219FD0F0299 /* agentboard */,
+				FCC80BA1334F76A56F77C227 /* correcao */,
 			);
 			name = Packages;
 			sourceTree = "<group>";
@@ -341,6 +344,7 @@
 				3F19EDD464AAA398A1DB21F0 /* CanvasView.swift in Sources */,
 				08133E19E74BA1D86E70C4A2 /* CardStatus.swift in Sources */,
 				4B6C5EFB7CF86B543918D81F /* Catalog.swift in Sources */,
+				E30690F460F5FE8A007275CE /* ChatPage.swift in Sources */,
 				B02AC5D8401E80CA56F6449A /* ComputeIcon.swift in Sources */,
 				F44D9058F3AA3876AC14B418 /* DebugPerf.swift in Sources */,
 				DECA60A8BE115E4B63E13287 /* Decisions.swift in Sources */,

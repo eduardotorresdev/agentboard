@@ -1,6 +1,7 @@
 import AgentRuntime
 import Connections
 import Foundation
+import notify
 import Observation
 import Orchestration
 import SwiftUI
@@ -20,8 +21,9 @@ struct ChatMessage: Codable, Hashable, Identifiable {
 /// The chat cards: one tab per agent a line joins to the card. The user's message reaches the
 /// agent as a prompt and the agent answers with `chat_send`, so the card holds the conversation
 /// on its own, apart from the terminal.
-// shortcut: kept in this Mac's database only, so the phone and other Macs don't see them; move
-// them to the core (like file trees) when another board needs them.
+// shortcut: kept in this Mac's database only; the phone reads and writes the message files through
+// this Mac as its host, then posts `changed`. Move them to the core (like file trees) when other
+// hosts' boards need them.
 @MainActor
 @Observable
 final class ChatStore {
@@ -36,6 +38,9 @@ final class ChatStore {
     private(set) var messages: [UUID: [ChatMessage]] = [:]
     /// Chat and agent pairs whose agent hasn't answered the user's last message yet.
     private(set) var waiting: Set<[UUID]> = []
+    /// The Darwin notification posted after another process (the phone) wrote a chat's file.
+    static let changed = "dev.agentboard.chats"
+    @ObservationIgnored private var token: Int32 = 0
 
     init(database: Database?) {
         self.database = database
@@ -43,6 +48,29 @@ final class ChatStore {
         for chat in stored {
             if let data = try? Data(contentsOf: Self.file(of: chat.record.id)),
                let saved = try? JSONDecoder().decode([ChatMessage].self, from: data) { messages[chat.record.id] = saved }
+        }
+        notify_register_dispatch(Self.changed, &token, .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.mergeFiles() }
+        }
+    }
+
+    /// Takes in what another process wrote to the files: both sides' messages, by id, in time
+    /// order, so an answer that landed meanwhile isn't lost. An agent whose last message is the
+    /// user's is waiting for it.
+    private func mergeFiles() {
+        for chat in stored.map(\.record.id) {
+            guard let data = try? Data(contentsOf: Self.file(of: chat)),
+                  let saved = try? JSONDecoder().decode([ChatMessage].self, from: data) else { continue }
+            let mine = messages[chat] ?? []
+            var merged = mine
+            for message in saved where !merged.contains(where: { $0.id == message.id }) { merged.append(message) }
+            merged.sort { $0.time < $1.time }
+            guard merged != mine else { continue }
+            withAnimation(.smooth) { messages[chat] = merged }
+            for agent in Set(merged.map(\.agent)) where merged.last(where: { $0.agent == agent })?.mine == true {
+                waiting.insert([chat, agent])
+            }
+            save(chat)
         }
     }
 

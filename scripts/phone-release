@@ -34,7 +34,7 @@ EOF
 
 echo "Uploading to TestFlight"
 xcodebuild -exportArchive -archivePath $out/Phone.xcarchive -exportOptionsPlist $out/export.plist \
-  -exportPath $out/export -allowProvisioningUpdates >>$log 2>&1 || { grep -iE "error" $log | tail -20; echo "Upload failed; see $log"; exit 1; }
+  -exportPath $out/export -allowProvisioningUpdates >>$log 2>&1 || { grep -E "error:" $log | tail -20; echo "Upload failed; see $log"; exit 1; }
 echo "Uploaded build $build; TestFlight shows it after Apple finishes processing"
 
 if [[ ${1:-} == --install ]]; then
