@@ -240,32 +240,43 @@ private func waitUntil(_ condition: () -> Bool) async throws {
     #expect(ProjectTile.colorIndex(for: "api-gateway") == 2)
 }
 
-// MARK: The user's own board
+// MARK: Loose workspaces
 
-@MainActor @Test func theUsersBoardIsTitledByThemAndAgentsStartInItOrInAWorktree() async throws {
+/// A loose workspace is a folder of its own, in no project and with no branch: it is kept across
+/// launches, titled only by the user, agents start in it, and removing it leaves its folder.
+@MainActor @Test func looseWorkspacesAreKeptTitledByTheUserAndBelongToNoProject() async throws {
     let (store, _, worktree) = try storeWithWorktree()
-    let board = store.board
-    #expect(MyBoard.isBoard(board.path) && !MyBoard.isBoard(worktree.path))
-    #expect(!MyBoard.isBoard((board.path as NSString).deletingLastPathComponent + "/claude/board"))
-    #expect(FileManager.default.fileExists(atPath: board.path))
-    #expect(store.displayName(of: board) == MyBoard.defaultTitle)
-    store.rename(board, to: "Life")
-    #expect(store.displayName(of: board) == "Life")
+    let loose = try #require(store.addLooseWorkspace())
+    #expect(store.looseWorkspaces == [loose] && loose.branch == nil)
+    #expect(LooseWorkspace.contains(loose.path) && !LooseWorkspace.contains(worktree.path))
+    #expect(!LooseWorkspace.contains((loose.path as NSString).deletingLastPathComponent + "/a/b"))
+    #expect(FileManager.default.fileExists(atPath: loose.path))
+    #expect(store.project(ofPath: loose.path) == nil)
+    #expect(store.displayName(of: loose) == LooseWorkspace.defaultTitle)
+    store.rename(loose, to: "Life")
+    #expect(store.displayName(of: loose) == "Life")
+    // Read back from the database.
+    store.reload(listing: false)
+    #expect(store.looseWorkspaces == [loose])
 
     let agents = AgentStore(database: FileManager.default.temporaryDirectory.appendingPathComponent("abcards-\(UUID().uuidString).sqlite"),
                             connect: { .failure(.noCore) })
     let tools = ProjectTools(projects: store, agents: agents)
-    let caller = AgentRecord(id: UUID(), worktree: board.path, providerID: "claude", name: "Claude",
+    let caller = AgentRecord(id: UUID(), worktree: loose.path, providerID: "claude", name: "Claude",
                              frame: .zero, organization: store.organizationID)
     agents.insert(caller)
     // What `agent_start` asks before starting an agent somewhere else.
     #expect(!(await tools.call("worktree_resolve", arguments: ["path": worktree.path], caller: caller.id).isError))
-    #expect(!(await tools.call("worktree_resolve", arguments: ["path": board.path], caller: caller.id).isError))
+    #expect(!(await tools.call("worktree_resolve", arguments: ["path": loose.path], caller: caller.id).isError))
     #expect(await tools.call("worktree_resolve", arguments: ["path": NSTemporaryDirectory()], caller: caller.id).isError)
-    // Only the user titles their board.
+    // Only the user titles it.
     #expect(!(await tools.call("worktree_set_title", arguments: ["title": "Other"], caller: caller.id).isError))
-    store.rename(board, to: "")
-    #expect(store.displayName(of: board) == MyBoard.defaultTitle)
+    #expect(store.displayName(of: loose) == "Life")
+
+    store.removeLooseWorkspace(loose)
+    #expect(store.looseWorkspaces.isEmpty && FileManager.default.fileExists(atPath: loose.path))
+    store.reload(listing: false)
+    #expect(store.looseWorkspaces.isEmpty)
 }
 
 // MARK: Workspaces
@@ -296,15 +307,6 @@ private func waitUntil(_ condition: () -> Bool) async throws {
     // Only once: a worktree made after that isn't one.
     _ = try Git.addWorktree(branch: "later", to: project.path)
     #expect(ProjectStore(databaseURL: url).worktrees[id]?.count == 2)
-}
-
-/// A project's board is its own canvas, outside the repository, and names the project.
-@MainActor @Test func aProjectsBoardIsItsOwnCanvas() throws {
-    let (store, project, _) = try storeWithWorktree()
-    let board = store.board(of: project)
-    #expect(!board.path.hasPrefix(project.path))
-    #expect(store.project(ofBoard: board.path) == project)
-    #expect(store.place(ofPath: board.path).project == project.name)
 }
 
 /// New workspaces start from the default branch, not from what the checkout is on.

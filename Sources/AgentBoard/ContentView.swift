@@ -4,7 +4,7 @@ import Orchestration
 import SwiftUI
 
 struct WorktreeSelection: Hashable {
-    /// nil for the user's own board, which no project holds. A project's board has its project.
+    /// nil for a loose workspace, which no project holds.
     let projectID: Project.ID?
     let worktree: Worktree
 }
@@ -261,7 +261,7 @@ struct ContentView: View {
             Button(L("Add Post-it")) { boardController.addPostIt() }
                 .keyboardShortcut("p", modifiers: [.command, .shift])
             Button(L("New Workspace")) {
-                // The open project; the first one on the user's own board.
+                // The open project; the first one in a loose workspace.
                 addingWorktreeTo = store.projects.first { $0.id == selection?.projectID } ?? store.projects.first
             }
             .keyboardShortcut("n", modifiers: .command)
@@ -354,11 +354,10 @@ struct ContentView: View {
     private var detail: some View {
         if let selection, let agents = hosts[selection.worktree.host] {
             WorktreeCanvas(agents: agents, browsers: browsers, simulators: simulators, fileTrees: fileTrees, chats: chats, worktree: selection.worktree, board: boardController,
-                           // A board, the user's own or a project's, has no branch: its title shows.
-                           title: selection.projectID == nil || store.project(ofBoard: selection.worktree.path) != nil
-                               ? store.displayName(of: selection.worktree) : nil,
+                           // A loose workspace has no branch: its title shows.
+                           title: selection.projectID == nil ? store.displayName(of: selection.worktree) : nil,
                            database: store.database,
-                           // The user's own board keeps its templates under its own folder.
+                           // A loose workspace keeps its templates under its own folder.
                            project: store.projects.first { $0.id == selection.projectID }?.path ?? selection.worktree.path,
                            place: store.place(ofPath: selection.worktree.path))
                 // Another host's cards are another store's: the board is built again for it.
@@ -367,7 +366,7 @@ struct ContentView: View {
             SkyCanvas()
         } else {
             SkyBlobEmptyState(title: L("Select a workspace"),
-                              message: L("Pick a project or a workspace in the sidebar to open it on the canvas."))
+                              message: L("Pick a workspace in the sidebar to open it on the canvas."))
             // Centered on the canvas the sidebar leaves uncovered.
             .padding(.leading, showsSidebar ? sidebarInset : 0)
         }
@@ -397,10 +396,9 @@ struct ContentView: View {
         select(path: path)
     }
 
-    /// Opens the shown organization's workspace at `path`, its own board, or a project's board.
+    /// Opens the shown organization's workspace at `path`, a project's or a loose one.
     private func select(path: String) {
-        if path == store.board.path { selection = WorktreeSelection(projectID: nil, worktree: store.board) }
-        if let project = store.project(ofBoard: path) { select(project) }
+        if let loose = store.looseWorkspaces.first(where: { $0.path == path }) { selection = WorktreeSelection(projectID: nil, worktree: loose) }
         for project in store.projects {
             if let worktree = store.worktrees[project.id]?.first(where: { $0.path == path }) {
                 selection = WorktreeSelection(projectID: project.id, worktree: worktree)
@@ -460,9 +458,9 @@ struct ContentView: View {
         }
     }
 
-    /// Opens the project's board.
+    /// Opens the project's first workspace; one without any leaves the canvas empty.
     private func select(_ project: Project) {
-        selection = WorktreeSelection(projectID: project.id, worktree: store.board(of: project))
+        selection = store.worktrees[project.id]?.first.map { WorktreeSelection(projectID: project.id, worktree: $0) }
     }
 
     #if BENCH

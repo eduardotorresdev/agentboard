@@ -101,20 +101,20 @@ extension AgentStore {
                 let place = projects.place(ofPath: record.worktree)
                 let mention = BoardMention(name: record.name, type: "agent", id: record.id, provider: record.providerID)
                 found.append(RemoteAgent(project: place.project ?? RemoteAgent.project(ofFolder: record.worktree), worktree: place.worktree,
-                                         isBoard: MyBoard.isBoard(record.worktree), agent: mention, host: hostName,
+                                         isBoard: LooseWorkspace.contains(record.worktree), agent: mention, host: hostName,
                                          path: record.worktree, hostID: store.host?.id))
             }
         }
         return found.sorted { $0.shown.localizedStandardCompare($1.shown) == .orderedAscending }
     }
 
-    /// The `@@` list for `query`: the agents of the composer's project by its board and
-    /// workspaces, then the rest (see `RemoteAgent.grouped`). On a board of no project, the rest alone.
+    /// The `@@` list for `query`: the agents of the composer's project by its workspaces, then
+    /// the rest (see `RemoteAgent.grouped`). In a loose workspace, the rest alone.
     func remoteItems(for id: UUID, matching query: String) -> [PickerItem] {
         let agents = remoteAgents(for: id).filter { $0.matches(query) }
         guard let here = record(id)?.worktree, let projects = projectTools?.projects,
               let project = projects.project(ofPath: here) else { return agents.map(PickerItem.remote) }
-        let places = ([projects.board(of: project)] + (projects.worktrees[project.id] ?? [])).map {
+        let places = (projects.worktrees[project.id] ?? []).map {
             RemoteGroup(title: projects.displayName(of: $0), path: $0.path, host: $0.host)
         }
         return RemoteAgent.grouped(agents, places: places, project: project.name)
@@ -813,7 +813,7 @@ enum PickerQuery: Equatable {
 
 /// An agent of another worktree, offered after `@@`.
 struct RemoteAgent: Hashable {
-    /// Nil on the user's own board, which no project holds.
+    /// Nil in a loose workspace, which no project holds.
     let project: String?
     let worktree: String
     let isBoard: Bool
@@ -827,7 +827,7 @@ struct RemoteAgent: Hashable {
     /// The project a folder git no longer lists under any project belongs to, by the
     /// `<project>-worktrees/<branch>` layout new worktrees get; else the folder itself.
     static func project(ofFolder path: String) -> String? {
-        guard !MyBoard.isBoard(path) else { return nil }
+        guard !LooseWorkspace.contains(path) else { return nil }
         let parent = ((path as NSString).deletingLastPathComponent as NSString).lastPathComponent
         return parent.hasSuffix("-worktrees") ? String(parent.dropLast("-worktrees".count)) : (path as NSString).lastPathComponent
     }
@@ -1072,7 +1072,7 @@ private struct RemoteAgentRow<Icon: View>: View {
                 ProjectTile(name: project).scaleEffect(0.8).frame(width: 16, height: 16)
                 name(project)
             }
-            Image(systemName: remote.isBoard ? MyBoard.symbol : "arrow.triangle.branch")
+            Image(systemName: remote.isBoard ? LooseWorkspace.symbol : "arrow.triangle.branch")
                 .font(Theme.Font.caption).foregroundStyle(Theme.inkMuted).frame(width: 16)
             name(remote.host.map { "\(remote.worktree) · \($0)" } ?? remote.worktree)
             agentIcon

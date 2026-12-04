@@ -66,7 +66,7 @@
 "Starts %@ from the current commit." = "Começa %@ a partir do commit atual.";
 "Detached HEAD" = "HEAD destacado";
 "Select a workspace" = "Selecione um workspace";
-"Pick a project or a workspace in the sidebar to open it on the canvas." = "Escolha um projeto ou um workspace na barra lateral para abri-lo no canvas.";
+"Pick a workspace in the sidebar to open it on the canvas." = "Escolha um workspace na barra lateral para abri-lo no canvas.";
 "Failed to open database: %@" = "Não foi possível abrir o banco de dados: %@";
 
 /* Worktree canvas */
@@ -355,9 +355,8 @@
 "Couldn't add %lld files" = "Não foi possível adicionar %lld arquivos";
 "No cards" = "Sem cards";
 "Let Agents Rename" = "Deixar agentes renomearem";
-"My Board" = "Meu Quadro";
+"Workspace" = "Workspace";
 "Reset Name" = "Restaurar nome";
-"A free canvas of your own, outside any project: plan here and have agents set up projects and workspaces." = "Um canvas livre só seu, fora de qualquer projeto: planeje aqui e peça aos agentes para configurar projetos e workspaces.";
 "%@ · Named by you; agents can't rename it" = "%@ · Nome dado por você; agentes não podem renomear";
 "%@ isn't a file." = "%@ não é um arquivo.";
 
@@ -924,3 +923,6 @@
 "Version %@ is the newest." = "A versão %@ é a mais recente.";
 "Cloning…" = "Clonando…";
 "Fetching…" = "Buscando…";
+"New Loose Workspace" = "Novo workspace avulso";
+"A folder of its own, outside any project, with no git: agents set it up as they need." = "Uma pasta própria, fora de qualquer projeto, sem git: os agentes a preparam como precisarem.";
+"Remove from Sidebar" = "Remover da barra lateral";
