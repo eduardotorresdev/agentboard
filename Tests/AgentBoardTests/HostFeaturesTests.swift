@@ -68,8 +68,24 @@ private func write(_ text: String, to url: URL) throws {
     #expect(await kind(root.appendingPathComponent("Sources").path, on: store) == "folder")
     #expect(await kind(root.appendingPathComponent("a file.txt").path, on: store) == "file")
 
-    // The card's model over the same seam: folders first, a file's lines, git's status, search.
-    let model = FileBrowserModel(root: root.path, host: { store })
+}
+
+/// The file card's model reads a worktree the same on this Mac (its disk) and on a host (its core).
+@MainActor @Test(arguments: CoreMode.allCases) func theFileCardReadsItsWorktreeOnEitherCore(_ mode: CoreMode) async throws {
+    let rig = try await Rig(mode)
+    defer { rig.cleanUp() }
+    let root = rig.home.appendingPathComponent("work")
+    try write("let a = 1\nlet b = 2\n", to: root.appendingPathComponent("Sources/main.swift"))
+    try write("secret", to: root.appendingPathComponent(".env"))
+    try write("x", to: root.appendingPathComponent("a file.txt"))
+    try Data([0x89, 0x50, 0x00, 0x01]).write(to: root.appendingPathComponent("blob.bin"))
+    try Data(repeating: 0x61, count: 5000).write(to: root.appendingPathComponent("big.txt"))
+    try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("linked"), withDestinationURL: root.appendingPathComponent("Sources"))
+    git("init", "-b", "main", root.path)
+    let store = rig.store(mode)
+
+    // Folders first, a file's lines, git's status, search.
+    let model = FileBrowserModel(root: root.path, host: mode == .thisMac ? nil : { store })
     try await waitUntil { !model.rows.isEmpty && !model.status.isEmpty }
     #expect(model.rows.map(\.entry.name) == ["linked", "Sources", ".env", "a file.txt", "big.txt", "blob.bin"])
     #expect(model.status["Sources/main.swift"] == "U" && model.status["Sources"] == "U")
@@ -146,14 +162,60 @@ private func write(_ text: String, to url: URL) throws {
     #expect(fileTrees.connectedAgents(of: tree.id).map(\.id) == [agent.id])
 }
 
+/// A file tree added through a worktree's store is kept by that store's core, and its card reads
+/// the worktree's files wherever they are.
+@MainActor @Test(arguments: CoreMode.allCases) func aFileTreeIsKeptByItsWorktreesCore(_ mode: CoreMode) async throws {
+    let rig = try await Rig(mode)
+    defer { rig.cleanUp() }
+    let root = rig.home.appendingPathComponent("tree")
+    try write("x", to: root.appendingPathComponent("a.txt"))
+    let store = rig.store(mode)
+    let fileTrees = FileTreeStore(database: try Database(url: rig.folder.appendingPathComponent("cards.sqlite")))
+    fileTrees.attach(to: store)
+    try await waitUntil { store.fileTrees != nil }
+    let tree = fileTrees.add(to: root.path, on: rig.host(mode), at: .zero)
+    #expect(fileTrees.trees(in: root.path, on: rig.host(mode)).map(\.id) == [tree.id])
+    try await waitUntil { rig.orchestrator.fileTrees.map(\.id) == [tree.id] }
+    #expect(rig.orchestrator.fileTrees.map(\.id) == [tree.id])
+
+    let model = fileTrees.browser(for: tree)
+    try await waitUntil { model.rows.contains { $0.entry.name == "a.txt" } }
+    #expect(model.rows.map(\.entry.name) == ["a.txt"])
+}
+
 // MARK: Pictures
 
 private let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")!
 
-@MainActor @Test func aPictureGoesToTheHostBeforeItsCardAndOneMadeThereComesBack() async throws {
+/// A picture added through a worktree's store lands in its core's folder before its card is
+/// made, and removing the card takes it off the core.
+@MainActor @Test(arguments: CoreMode.allCases) func aPictureReachesItsWorktreesCore(_ mode: CoreMode) async throws {
+    let rig = try await Rig(mode)
+    defer { rig.cleanUp() }
+    let store = rig.store(mode)
+    if mode == .host {
+        store.hostDataFolder = rig.coreData.path
+        store.dataFolder = rig.folder.appendingPathComponent("copies")
+    } else {
+        store.dataFolder = rig.coreData
+    }
+    try await waitUntil { store.isLoaded }
+
+    let record = try await store.addImage(.data(png), named: "Shot", to: "/w", at: .zero)
+    #expect(try Data(contentsOf: ImageFiles.url(of: record.file, in: rig.coreData)) == png)
+    #expect(FileManager.default.fileExists(atPath: ImageFiles.url(of: record.file, in: store.dataFolder).path))
+    try await waitUntil { rig.orchestrator.images.contains { $0.id == record.id } }
+    #expect(rig.orchestrator.images.contains { $0.id == record.id }, "the core found the file and kept the card")
+
+    store.removeImage(record.id)
+    try await waitUntil { !rig.orchestrator.images.contains { $0.id == record.id } }
+    #expect(!rig.orchestrator.images.contains { $0.id == record.id })
+}
+
+@MainActor @Test func aPictureMadeOnTheHostComesBackWhenItsCardShows() async throws {
     let rig = try await Rig()
     defer { rig.cleanUp() }
-    let hostData = rig.folder.appendingPathComponent("host-data")
+    let hostData = rig.coreData
     let store = rig.hosts.store(for: rig.host)
     store.hostDataFolder = hostData.path
     store.dataFolder = rig.folder.appendingPathComponent("copies")
@@ -224,6 +286,26 @@ private let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfF
     #expect(remote.map(\.command) == ["pnpm build", "pnpm dev"])
     #expect(await PackageScript.read(in: rig.home.appendingPathComponent("plain").path, on: store).map(\.command) == ["npm run start"])
     #expect(await PackageScript.read(in: root.path, on: store).isEmpty)
+}
+
+/// A runner made from a worktree's scripts is a card of that worktree's core, and its store is
+/// the one that owns it.
+@MainActor @Test(arguments: CoreMode.allCases) func aRunnerIsACardOfItsWorktreesCore(_ mode: CoreMode) async throws {
+    let rig = try await Rig(mode)
+    defer { rig.cleanUp() }
+    let folder = rig.home.appendingPathComponent("plain")
+    try write(#"{"scripts":{"start":"node ."}}"#, to: folder.appendingPathComponent("package.json"))
+    let store = rig.store(mode)
+    try await waitUntil { store.isLoaded }
+
+    var scripts = PackageScript.read(in: folder.path)
+    if mode == .host { scripts = await PackageScript.read(in: folder.path, on: store) }
+    #expect(scripts.map(\.command) == ["npm run start"])
+
+    let record = store.addRunner(command: "true", name: "probe", directory: folder.path, to: folder.path, at: .zero)
+    try await waitUntil { rig.orchestrator.cards.contains { $0.id == record.id } }
+    #expect(rig.orchestrator.cards.contains { $0.id == record.id })
+    #expect(rig.hosts.store(of: record.id) === store)
 }
 
 // MARK: Pull and the tools
