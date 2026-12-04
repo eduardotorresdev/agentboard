@@ -172,7 +172,13 @@ public final class CoreLink {
             switch found {
             case .success(let client): return adopt(client)
             case .failure(.incompatible(let core)): incompatible(core)
-            case .failure(.noCore): break
+            case .failure(.noCore):
+                // No core answered: the session is gone with it, so what was asked on it ends now.
+                if let lostOne = resumable {
+                    resumable = nil
+                    lostOne.giveUpResuming()
+                    onLost?()
+                }
             }
             if !reportedDown, let lostSince, Date().timeIntervalSince(lostSince) >= patience {
                 reportedDown = true

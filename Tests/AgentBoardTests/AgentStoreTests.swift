@@ -53,7 +53,6 @@ private func waitUntil(_ seconds: Double = 20, _ condition: @MainActor () -> Boo
     }
     try await waitUntil(60) { (ticks().last ?? 0) >= 10 }
     let pid = try #require(session.processID, "\(session.state)")
-    let firstClient = try #require(store.core)
 
     // Watched throughout: a card that shows as failed even for a moment fails the test.
     var states: [AgentSession.State] = []
@@ -71,12 +70,12 @@ private func waitUntil(_ seconds: Double = 20, _ condition: @MainActor () -> Boo
         _ = (oldOrchestrator, newOrchestrator)
     }
     #expect(handedOff)
-    try await waitUntil { store.core !== firstClient && store.core?.mirrors(session, id: record.id) == true }
+    // From protocol 12 the client reconnects itself (docs/bus.md step 4), so it may be the same object.
+    try await waitUntil { store.core?.mirrors(session, id: record.id) == true }
     let after = ticks().last ?? 0
     try await waitUntil { (ticks().last ?? 0) >= after + 20 }
     watching.cancel()
 
-    #expect(store.core !== firstClient)
     #expect(store.notice == nil)
     #expect(states == [.running], "states seen: \(states)")
     #expect(session.processID == pid)
