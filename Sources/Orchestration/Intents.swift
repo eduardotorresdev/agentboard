@@ -3,28 +3,26 @@ import Foundation
 /// What a core does for an intent (docs/bus.md, "Intents"), on its own machine. Blocking: run
 /// it off the main thread. The Rust core does the same (core/crates/orchestration/src/intents.rs).
 package enum Intents {
-    /// Where clones of other machines' projects go: `<home>/agentboard/projects`. Tests point it elsewhere.
-    nonisolated(unsafe) package static var home = NSHomeDirectory()
-
-    package static func perform(_ intent: String, _ args: IntentArgs, dataFolder: URL) throws -> IntentResult {
+    /// Does `intent`; `home` is where clones of other machines' projects go (`<home>/agentboard/projects`).
+    package static func perform(_ intent: String, _ args: IntentArgs, home: String, dataFolder: URL) throws -> IntentResult {
         switch intent {
         case "worktree.list":
-            guard let repository = try repository(args, making: false) else { return IntentResult(worktrees: []) }
+            guard let repository = try repository(args, home: home, making: false) else { return IntentResult(worktrees: []) }
             guard let listed = Git.worktrees(at: repository, cancellable: false) else { throw failed("\(repository) isn't a git repository.") }
             return IntentResult(path: repository, worktrees: listed.map { IntentWorktree(path: $0.path, branch: $0.branch) })
         case "worktree.check":
             let name = try required(args.name, "name")
-            guard let repository = try repository(args, making: false) else {
+            guard let repository = try repository(args, home: home, making: false) else {
                 // No clone yet: what `worktree.create` will make, judged by the name alone.
-                let branch = args.branch ?? slug(name)
-                let folder = usualClone(of: try required(args.project, "project"))
+                let given = args.branch ?? slug(name), branch = given.isEmpty ? "worktree" : given
+                let folder = usualClone(of: try required(args.project, "project"), home: home)
                 return IntentResult(branch: branch, folder: Git.worktreeLocation(for: branch, in: folder).path, start: "new")
             }
             return check(name, slug: args.branch, in: repository)
         case "worktree.create":
             let branch = try required(args.branch, "branch")
             guard !branch.hasPrefix("-"), Git.isValidBranchName(branch) else { throw invalid("“\(branch)” isn't a valid branch name.") }
-            guard let repository = try repository(args, making: true) else { throw invalid("The project isn't on this machine.") }
+            guard let repository = try repository(args, home: home, making: true) else { throw invalid("The project isn't on this machine.") }
             let isClone = repository != args.project
             if isClone { try Git.run(["-C", repository, "fetch", "origin"]) }
             var start: Git.WorktreeStart?
@@ -33,7 +31,7 @@ package enum Intents {
             return IntentResult(path: made.path, branch: branch, warning: made.warning)
         case "worktree.remove":
             let worktree = try required(args.worktree, "worktree")
-            guard let repository = try repository(args, making: false) else { throw invalid("The project isn't on this machine.") }
+            guard let repository = try repository(args, home: home, making: false) else { throw invalid("The project isn't on this machine.") }
             try Git.removeWorktree(at: worktree, from: repository, force: args.force ?? false)
             return IntentResult()
         case "worktree.pendingWork":
@@ -86,11 +84,11 @@ package enum Intents {
     /// The project on this machine: its own folder when no `origin` is given (the board's own
     /// machine); else this machine's clone of `origin`, as `GitHost` kept it (made when `making`;
     /// nil when missing).
-    package static func repository(_ args: IntentArgs, making: Bool) throws -> String? {
+    package static func repository(_ args: IntentArgs, home: String, making: Bool) throws -> String? {
         let project = try required(args.project, "project")
         let isHere = FileManager.default.fileExists(atPath: project + "/.git")
         guard let origin = args.origin else { return isHere ? project : nil }
-        let usual = usualClone(of: project), other = usual + "-" + Git.shortHash(of: Git.normalized(origin))
+        let usual = usualClone(of: project, home: home), other = usual + "-" + Git.shortHash(of: Git.normalized(origin))
         for folder in [usual, other] where FileManager.default.fileExists(atPath: folder) {
             if Git.originURL(of: folder).map(Git.normalized) == Git.normalized(origin) { return folder }
         }
@@ -101,7 +99,7 @@ package enum Intents {
         return clone
     }
 
-    static func usualClone(of project: String) -> String {
+    static func usualClone(of project: String, home: String) -> String {
         home + "/agentboard/projects/" + URL(fileURLWithPath: project).lastPathComponent
     }
 

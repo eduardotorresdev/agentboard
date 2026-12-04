@@ -255,8 +255,9 @@ private let clone = "/home/dev/agentboard/projects/repo"
 
 /// A core in this process on a socket of its own, standing in for another host's.
 @MainActor
-private func core(at path: String, folder: URL) throws -> (CoreServer, Orchestrator) {
+private func core(at path: String, folder: URL, version: Int = CoreProtocol.version) throws -> (CoreServer, Orchestrator) {
     let server = CoreServer(socketPath: path, queue: .main)
+    server.versions = CoreProtocol.Versions(version: version, oldest: CoreProtocol.oldest)
     server.lock = open(path + ".lock", O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
     let orchestrator = Orchestrator(server: server, dataFolder: folder, providers: [], searchPath: "/usr/bin:/bin")
     server.service = orchestrator
@@ -280,7 +281,8 @@ struct Rig {
     let hosts: HostStores
     let project: Project
 
-    init() async throws {
+    /// `coreVersion`: the protocol the host's core speaks; 10 is one from before intents.
+    init(coreVersion: Int = CoreProtocol.version) async throws {
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("agentboard-rig-\(UUID().uuidString.prefix(8))")
         let origin = folder.appendingPathComponent("origin.git"), home = folder.appendingPathComponent("home")
         self.home = home
@@ -293,7 +295,7 @@ struct Rig {
         git("-C", repo.path, "push", "-u", "origin", "main")
 
         socket = NSTemporaryDirectory() + "abhost-\(UUID().uuidString.prefix(8)).sock"
-        (server, orchestrator) = try core(at: socket, folder: folder.appendingPathComponent("host-data"))
+        (server, orchestrator) = try core(at: socket, folder: folder.appendingPathComponent("host-data"), version: coreVersion)
 
         let stub = StubServer.make { call in call.path == "/v1/hosts" ? (200, hostsJSON) : (200, "{}") }
         let file = folder.appendingPathComponent("account.json")
@@ -306,7 +308,7 @@ struct Rig {
         }
         // Not the home of whoever runs the tests.
         hosts.homes[host] = home.path
-        Intents.home = home.path
+        orchestrator.home = home.path
         projects = ProjectStore(databaseURL: folder.appendingPathComponent("board.sqlite"))
         projects.hosts = hosts
         let hosts = hosts, projects = projects
@@ -430,6 +432,56 @@ struct Rig {
     try await waitUntil { rig.projects.hostWorktrees[rig.host]?[rig.repo.path]?.contains(remote) == false }
     #expect(!FileManager.default.fileExists(atPath: path))
     #expect(rig.projects.errorMessage == nil)
+}
+
+/// A host whose core predates intents (protocol 10): the board does the same work through
+/// `run`, as it did before.
+@MainActor @Test func aHostWithACoreFromBeforeIntentsStillCreatesAndRemovesWorktrees() async throws {
+    let rig = try await Rig(coreVersion: 10)
+    defer { rig.cleanUp() }
+    let store = rig.hosts.store(for: rig.host)
+    try await waitUntil { store.core != nil }
+    #expect(store.core?.version == 10 && !store.speaksIntents)
+
+    let made = try await rig.projects.createWorktree(branch: "old-core", in: rig.repo.path, on: rig.host)
+    #expect(FileManager.default.fileExists(atPath: made.path + "/.git"))
+    let worktree = Worktree(path: made.path, branch: "old-core", host: rig.host)
+    try "x".write(toFile: made.path + "/new.txt", atomically: true, encoding: .utf8)
+    #expect(await rig.projects.pendingWork(worktree)?.changedFiles == 1)
+
+    rig.projects.removeWorktree(worktree, from: rig.project, force: true)
+    try await waitUntil { !FileManager.default.fileExists(atPath: made.path) }
+    #expect(!FileManager.default.fileExists(atPath: made.path))
+    #expect(rig.projects.errorMessage == nil)
+}
+
+/// This Mac's worktrees go through this Mac's core as a host's go through its own: the core
+/// does the git work and tells every board what changed.
+@MainActor @Test func thisMacsWorktreesGoThroughItsCoreToo() async throws {
+    let rig = try await Rig()
+    defer { rig.cleanUp() }
+    try await waitUntil { rig.projects.localIntents != nil }
+    let local = try #require(rig.projects.localIntents)
+    let kept = local.onWorktrees
+    #expect(kept != nil, "the project store hears this Mac's worktrees")
+    var heard: [String] = [], pulled: [String] = []
+    local.onWorktrees = { heard.append($0); kept?($0, $1) }
+    local.onGitStatus = { worktree, _ in pulled.append(worktree) }
+
+    let worktree = try #require(try rig.projects.addWorktree(branch: "here", to: rig.project))
+    git("-C", worktree.path, "push", "-u", "origin", "here")
+    try "x".write(toFile: worktree.path + "/new.txt", atomically: true, encoding: .utf8)
+    #expect(await rig.projects.pendingWork(worktree)?.changedFiles == 1)
+
+    await rig.projects.pull(worktree).value
+    #expect(rig.projects.errorMessage == nil)
+    try await waitUntil { pulled.contains(worktree.path) }
+    #expect(pulled.contains(worktree.path), "pulled by the core, which says so")
+
+    try await rig.projects.remove(worktree, from: rig.project, force: true)
+    #expect(!FileManager.default.fileExists(atPath: worktree.path))
+    try await waitUntil { heard.contains(rig.repo.path) }
+    #expect(heard.contains(rig.repo.path), "removed by the core, which tells every board")
 }
 
 // MARK: The tools

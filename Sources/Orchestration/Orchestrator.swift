@@ -15,6 +15,8 @@ public final class Orchestrator: CoreService {
     let database: CardDatabase?
     let providers: [any AgentProvider]
     let dataFolder: URL
+    /// Where intents clone other machines' projects (`<home>/agentboard/projects`). Tests point it elsewhere.
+    package var home = NSHomeDirectory()
     private(set) var cards: [AgentRecord] = []
     /// The post-its (see PostItTools).
     private(set) var postIts: [PostItRecord] = []
@@ -523,15 +525,15 @@ public final class Orchestrator: CoreService {
     /// Does an intent off the main thread and answers the board that asked; one that changes a
     /// project's worktrees or a worktree's git tells every board (`worktrees`, `git`).
     private func perform(_ id: UUID, _ intent: String, _ args: IntentArgs, for board: CoreBoard) {
-        let dataFolder = dataFolder
+        let dataFolder = dataFolder, home = home
         Task {
             let outcome = await Task.detached { () -> (Result<IntentResult, IntentError>, BoardEvent?) in
                 do {
-                    let result = try Intents.perform(intent, args, dataFolder: dataFolder)
+                    let result = try Intents.perform(intent, args, home: home, dataFolder: dataFolder)
                     var pushed: BoardEvent?
                     switch intent {
                     case "worktree.create", "worktree.remove":
-                        if let project = args.project, let listed = try? Intents.perform("worktree.list", args, dataFolder: dataFolder).worktrees {
+                        if let project = args.project, let listed = try? Intents.perform("worktree.list", args, home: home, dataFolder: dataFolder).worktrees {
                             pushed = .worktrees(project: project, worktrees: listed)
                         }
                     case "git.pull", "git.commitAndPush":
