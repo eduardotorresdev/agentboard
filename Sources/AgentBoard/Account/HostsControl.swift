@@ -373,7 +373,7 @@ struct HostDialog: View {
                 }
                 if standing.isUsable {
                     if let listed = hosts.boards[host.id] { computers(listed, on: host) }
-                    if hosts[host.id]?.hostPath == RelayTransport.id {
+                    if hosts[host.id]?.hostPath == RelayTransport.id, HostChannel.ids().contains(DirectTransport.id) {
                         let when = L("Direct when this Mac and the host share a network, or the host's port 47470 is reachable.")
                         option(isTryingDirect ? L("Trying the direct connection…") : L("Try the direct connection now"),
                                stillRelayed ? L("The host didn't answer directly; still relayed.") + " " + when : when) {

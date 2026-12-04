@@ -94,6 +94,7 @@ final class HostStores {
     @ObservationIgnored private var listing: Task<Void, Never>?
     @ObservationIgnored private let network = NWPathMonitor()
     @ObservationIgnored private var wake: NSObjectProtocol?
+    @ObservationIgnored private var active: NSObjectProtocol?
     /// Opens a channel to a host as this Mac, carrying what is named.
     typealias Opener = @Sendable (UUID, HostChannel.Carrying) -> HostChannel.Opened
     @ObservationIgnored private let open: Opener
@@ -219,6 +220,10 @@ final class HostStores {
         wake = NotificationCenter.default.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.networkChanged() }
         }
+        // Back in front: hosts that are down try again at once instead of waiting out their backoff.
+        active = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.remote.values.filter { $0.core == nil }.forEach { $0.link.networkChanged() } }
+        }
         network.start(queue: DispatchQueue(label: "host-network"))
         account.onSignOut = { [weak self] in
             self?.macHost.signOut()
@@ -252,6 +257,8 @@ final class HostStores {
                                  transports: [DirectTransport()], timeout: 5).channel
             }.value
         }
+        // Without `direct` in the order there is no direct path to move onto.
+        guard HostChannel.ids().contains(DirectTransport.id) else { return }
         retrying = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(60))

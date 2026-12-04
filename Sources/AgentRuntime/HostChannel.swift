@@ -84,15 +84,20 @@ public enum HostChannel {
     /// commas; `tailscale` when unset), so a build can be pointed back to `direct,relay` while
     /// Tailscale settles (docs/transports.md, "Rollout"). Unknown ids are skipped.
     public static func transports(server: URL, token: String, order: String? = nil) -> [HostTransport] {
-        let order = order ?? UserDefaults.standard.string(forKey: "transports") ?? TailscaleTransport.id
-        return order.split(separator: ",").compactMap { id -> HostTransport? in
-            switch id.trimmingCharacters(in: .whitespaces) {
+        ids(order).compactMap { id -> HostTransport? in
+            switch id {
             case TailscaleTransport.id: TailscaleTransport()
             case DirectTransport.id: DirectTransport()
             case RelayTransport.id: RelayTransport(server: server, token: token)
             default: nil
             }
         }
+    }
+
+    /// The ids in `order`, or in the `transports` user default when nil.
+    public static func ids(_ order: String? = nil) -> [String] {
+        (order ?? UserDefaults.standard.string(forKey: "transports") ?? TailscaleTransport.id)
+            .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
     }
 
     /// Opens a channel to `host`, whose identity key is `hostKey` (the `public_key` it
