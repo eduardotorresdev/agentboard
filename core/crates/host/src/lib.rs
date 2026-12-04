@@ -7,6 +7,7 @@ mod boards;
 mod channel;
 mod config;
 mod direct;
+mod lanes;
 mod relay;
 mod service;
 mod setup;

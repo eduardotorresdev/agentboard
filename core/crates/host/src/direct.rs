@@ -356,6 +356,54 @@ mod tests {
         assert_eq!(host.core_taken.load(Ordering::SeqCst), 1);
     }
 
+    /// A `bus` channel: a vault request on `control` and a loopback port on a `tunnel` stream.
+    #[test]
+    fn vault_and_tunnel_ride_lanes_of_one_channel() {
+        use bus::{Frame, Lane};
+        let host = usual();
+        let (mut stream, mut board) = host.channel(&host.ticket(), "bus");
+        let mut unread = Vec::new();
+        let mut next = |stream: &mut TcpStream, board: &mut Board| loop {
+            if let Some((frame, used)) = bus::decode(&unread).unwrap() {
+                unread.drain(..used);
+                return frame.unwrap();
+            }
+            unread.extend(board.open(&receive(stream).expect("the host speaks")).unwrap());
+        };
+        let say = |stream: &mut TcpStream, board: &mut Board, frame: Frame| {
+            let mut bytes = Vec::new();
+            bus::encode(&frame, &mut bytes);
+            send(stream, &board.seal(&bytes));
+        };
+        let json = |frame: &Frame| serde_json::from_slice::<serde_json::Value>(&frame.payload).unwrap();
+        assert_eq!(json(&next(&mut stream, &mut board)), serde_json::json!({"bus": 1}));
+
+        say(&mut stream, &mut board, Frame::new(Lane::Control, 0, br#"{"id":7,"vault":{"get":{}}}"#.to_vec()));
+        let reply = json(&next(&mut stream, &mut board));
+        assert_eq!(reply["id"], 7);
+        assert!(reply["reply"].get("key").is_some() || reply["reply"].get("error").is_some(), "{reply}");
+
+        let open = serde_json::json!({"open": {"stream": 1, "port": host.port}}).to_string();
+        say(&mut stream, &mut board, Frame::new(Lane::Control, 0, open.into_bytes()));
+        let data: Vec<u8> = (0..40 * 1024).map(|at| (at % 251) as u8).collect();
+        say(&mut stream, &mut board, Frame::new(Lane::Tunnel, 0, [&1u32.to_be_bytes()[..], &0u64.to_be_bytes()[..], &data].concat()));
+        let (mut echoed, mut credited) = (Vec::new(), 0);
+        while echoed.len() < data.len() || credited < data.len() as u64 {
+            let frame = next(&mut stream, &mut board);
+            match frame.lane {
+                Lane::Tunnel => {
+                    let (id, offset, bytes) = bus::parse_chunk(&frame.payload).unwrap();
+                    assert_eq!((id, offset), (1, echoed.len() as u64));
+                    echoed.extend_from_slice(bytes);
+                }
+                Lane::Control => credited += json(&frame)["credit"]["bytes"].as_u64().unwrap(),
+                lane => panic!("{lane:?}"),
+            }
+        }
+        assert!(echoed == data);
+        assert_eq!(host.core_taken.load(Ordering::SeqCst), 0);
+    }
+
     #[test]
     fn nothing_reaches_the_core_without_a_ticket_of_its_own() {
         let host = usual();
