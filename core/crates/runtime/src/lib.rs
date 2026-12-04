@@ -23,6 +23,7 @@
 mod agent_provider;
 mod agent_session;
 pub mod core_protocol;
+pub mod core_resume;
 mod core_server;
 pub mod core_socket;
 pub mod data_folder;

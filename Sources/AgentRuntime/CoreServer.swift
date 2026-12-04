@@ -52,6 +52,10 @@ public final class CoreServer: @unchecked Sendable {
     private var idleChecks = 0
     private var hostSampler = HostSampler()
     private var sendsHostStats = false
+    /// The answers to the last `run`s, for a board that resends one after resuming.
+    private var answered = Answers<CoreEvent>()
+    /// How long a board on protocol 12 that went away is kept, events and all, for it to resume.
+    public var resumeWindow = Journal.age
     /// How long the core lingers with no board connected and no program running.
     private let idleTimeout: Double
 
@@ -90,13 +94,14 @@ public final class CoreServer: @unchecked Sendable {
         listener.resume()
         self.listener = listener
         scheduleIdleCheck()
+        scheduleLiveness()
     }
 
     public func stop() {
         onQueue {
             listener?.cancel()
             listener = nil
-            clients.values.forEach { $0.socket.close() }
+            clients.values.forEach { $0.socket?.close() }
             clients.removeAll()
         }
     }
@@ -129,7 +134,7 @@ public final class CoreServer: @unchecked Sendable {
                 guard let self, let hosted else { return }
                 self.onSessionStatus?(id, status)
                 let event = CoreEvent.status(id: id, status: status)
-                for client in self.clients.values where client.hearsAllStatuses && !hosted.has(client) { client.socket.send(event) }
+                for client in self.clients.values where client.hearsAllStatuses && !hosted.has(client) { client.send(event) }
             }
         }
         return hosted
@@ -181,15 +186,36 @@ public final class CoreServer: @unchecked Sendable {
             let connection = accept(fd, nil, nil)
             guard connection >= 0 else { return }
             boardsAccepted += 1
-            let client = CoreBoard(socket: CoreSocket(fd: connection, queue: queue), number: boardsAccepted)
-            let key = ObjectIdentifier(client)
-            clients[key] = client
-            client.socket.onFrame = { [weak self, weak client] kind, payload in
-                guard let self, let client else { return }
-                self.received(kind, payload, from: client)
-            }
-            client.socket.onClose = { [weak self] in self?.disconnected(key) }
-            client.socket.start()
+            let socket = CoreSocket(fd: connection, queue: queue)
+            let client = CoreBoard(socket: socket, number: boardsAccepted)
+            clients[ObjectIdentifier(client)] = client
+            bind(socket, to: client)
+            socket.start()
+        }
+    }
+
+    /// Hands `socket`'s frames to `client`, and its end to `closed`.
+    private func bind(_ socket: CoreSocket, to client: CoreBoard) {
+        socket.onFrame = { [weak self, weak client] kind, payload in
+            guard let self, let client else { return }
+            self.received(kind, payload, from: client)
+        }
+        socket.onClose = { [weak self, weak client, weak socket] in
+            guard let self, let client, let socket else { return }
+            self.closed(socket, of: client)
+        }
+    }
+
+    /// A board's connection ended. One on protocol 12 is kept away for `resumeWindow`, still
+    /// hearing everything into its journal, so it can resume; any other is gone.
+    private func closed(_ socket: CoreSocket, of client: CoreBoard) {
+        let key = ObjectIdentifier(client)
+        guard clients[key] === client, let away = client.detach(socket) else { return }
+        guard away else { return disconnected(key) }
+        let generation = client.generation
+        queue.asyncAfter(deadline: .now() + resumeWindow) { [weak self, weak client] in
+            guard let self, let client, client.socket == nil, client.generation == generation else { return }
+            self.disconnected(key)
         }
     }
 
@@ -201,6 +227,7 @@ public final class CoreServer: @unchecked Sendable {
     }
 
     private func received(_ kind: FrameKind, _ payload: ArraySlice<UInt8>, from client: CoreBoard) {
+        client.heard(MonotonicClock.now())
         switch kind {
         case .control:
             guard let request = try? JSONDecoder().decode(CoreRequest.self, from: Data(payload)) else { return }
@@ -213,24 +240,41 @@ public final class CoreServer: @unchecked Sendable {
         case .service:
             guard let service else { return }
             MainActor.assumeIsolated { service.received(Data(payload), from: client) }
-        case .snapshot:
+        case .status:
+            if let ms = Liveness.ping(in: payload) { client.socket?.send(.status, Liveness.message("pong", ms)) }
+        case .snapshot, .sequenced:
             break
         }
     }
 
     private func handle(_ request: CoreRequest, from client: CoreBoard) {
         switch request {
-        case .hello(let version, let oldest, let answersQuestions):
+        case .hello(let version, let oldest, let answersQuestions, let resume):
             client.answersQuestions = answersQuestions
             guard let agreed = versions.agreed(with: .init(version: version, oldest: oldest ?? version)) else {
                 // It hangs up on seeing the version; closing here could drop the welcome unsent.
-                return client.socket.send(CoreEvent.welcome(version: versions.version, oldest: versions.oldest, sessions: [:], service: nil))
+                return client.socket?.send(CoreEvent.welcome(version: versions.version, oldest: versions.oldest, sessions: [:], service: nil)) ?? ()
+            }
+            if agreed >= 12, let resume, let away = clients.values.first(where: { $0 !== client && $0.session == resume.session }) {
+                let welcome = CoreEvent.welcome(version: agreed, oldest: versions.oldest, sessions: sessions.mapValues(\.session.status),
+                                                service: nil, session: resume.session, resumed: true)
+                if away.version == agreed, let socket = client.socket, away.resume(on: socket, after: resume.seq, welcome: welcome) {
+                    clients[ObjectIdentifier(client)] = nil
+                    bind(socket, to: away)
+                    away.answersQuestions = answersQuestions
+                    onLog?("board \(away.number) resumed after event \(resume.seq)")
+                    return
+                }
+                // What it missed is no longer kept: it starts over, as a new board.
+                away.socket?.close()
+                disconnected(ObjectIdentifier(away))
             }
             client.version = agreed
             onLog?("board \(client.number) connected, protocol \(agreed)")
             let state = service.flatMap { service in MainActor.assumeIsolated { service.boardConnected(client) } }
-            client.socket.send(CoreEvent.welcome(version: agreed, oldest: versions.oldest, sessions: sessions.mapValues(\.session.status),
-                                                 service: state))
+            let session = agreed >= 12 ? UUID() : nil
+            client.welcome(CoreEvent.welcome(version: agreed, oldest: versions.oldest, sessions: sessions.mapValues(\.session.status),
+                                             service: state, session: session), session: session)
         case .start(let id, let spec, let cols, let rows):
             let hosted: Hosted
             if let existing = sessions[id] {
@@ -240,6 +284,7 @@ public final class CoreServer: @unchecked Sendable {
                 hosted = self.hosted(id, AgentSession(cols: cols, rows: rows))
                 sessions[id] = hosted
                 hosted.add(client)
+                client.resynced(id)
             }
             hosted.session.resize(cols: cols, rows: rows)
             hosted.session.start(spec)
@@ -247,9 +292,25 @@ public final class CoreServer: @unchecked Sendable {
             client.hearsAllStatuses = true
         case .attach(let id):
             guard let hosted = sessions[id] else {
-                return client.socket.send(CoreEvent.status(id: id, status: SessionStatus(state: .stopped, processID: nil, exitCode: nil)))
+                return client.send(CoreEvent.status(id: id, status: SessionStatus(state: .stopped, processID: nil, exitCode: nil)))
             }
             attach(client, to: hosted)
+        case .terminalResume(let id, let offset):
+            guard let hosted = sessions[id] else {
+                return client.send(CoreEvent.status(id: id, status: SessionStatus(state: .stopped, processID: nil, exitCode: nil)))
+            }
+            client.send(CoreEvent.status(id: id, status: hosted.session.status))
+            hosted.session.withTerminal { terminal in
+                if let gap = hosted.output(since: offset) {
+                    client.resynced(id)
+                    gap.withUnsafeBytes { client.sendOutput(id, $0) }
+                } else {
+                    client.send(CoreEvent.terminalOffset(session: id, offset: hosted.outputEnd))
+                    client.sendSnapshot(id, terminal.snapshot())
+                    client.resynced(id)
+                }
+                hosted.add(client)
+            }
         case .resize(let id, let cols, let rows):
             sessions[id]?.session.resize(cols: cols, rows: rows)
         case .observe(let id, let observed):
@@ -269,6 +330,18 @@ public final class CoreServer: @unchecked Sendable {
         case .takeOver:
             handOff(to: client)
         case .run(let call, let executable, let arguments, let directory, let input):
+            switch answered.begin(call) {
+            case .running: return
+            case .answered(let event): return client.send(event)
+            case .new: break
+            }
+            let answer = { [weak self, weak client] (event: CoreEvent) in
+                guard let self else { return }
+                self.queue.async {
+                    self.answered.finish(call, event)
+                    client?.send(event)
+                }
+            }
             #if os(macOS)
             // Off the queue: the program may take as long as it likes.
             Thread.detachNewThread {
@@ -284,7 +357,7 @@ public final class CoreServer: @unchecked Sendable {
                 let typed = input.map { _ in Pipe() }
                 process.standardInput = typed ?? FileHandle.nullDevice
                 do { try process.run() } catch {
-                    return client.socket.send(CoreEvent.ran(call: call, status: -1, output: Data(), error: Data("\(error.localizedDescription)".utf8)))
+                    return answer(CoreEvent.ran(call: call, status: -1, output: Data(), error: Data("\(error.localizedDescription)".utf8)))
                 }
                 if let typed, let input {
                     Thread.detachNewThread {
@@ -303,15 +376,15 @@ public final class CoreServer: @unchecked Sendable {
                 let failed = errors.fileHandleForReading.readDataToEndOfFile()
                 reading.wait()
                 process.waitUntilExit()
-                client.socket.send(CoreEvent.ran(call: call, status: process.terminationStatus, output: printed, error: failed))
+                answer(CoreEvent.ran(call: call, status: process.terminationStatus, output: printed, error: failed))
             }
             #else
-            client.socket.send(CoreEvent.ran(call: call, status: -1, output: Data(), error: Data("Running programs needs a Mac.".utf8)))
+            answer(CoreEvent.ran(call: call, status: -1, output: Data(), error: Data("Running programs needs a Mac.".utf8)))
             #endif
         case .subscribeHost:
             // Asked by a board reaching this Mac as a host (`agentboard relay`).
             client.hearsHost = true
-            client.socket.send(CoreEvent.host(hostSampler.sample()))
+            client.send(CoreEvent.host(hostSampler.sample()))
             scheduleHostStats()
         }
     }
@@ -320,9 +393,9 @@ public final class CoreServer: @unchecked Sendable {
     /// (see `CoreHandoff`), then exits; carries on as before if that fails. Once the service is
     /// ready, blocks the queue throughout, so no board request falls in between.
     private func handOff(to client: CoreBoard) {
-        guard lock >= 0, listener != nil, !handingOff, let connection = client.socket.detach() else {
+        guard lock >= 0, listener != nil, !handingOff, let connection = client.socket?.detach() else {
             onLog?("refused to hand over: lock \(lock), listening \(listener != nil), handing over already \(handingOff)")
-            return client.socket.close()
+            return client.socket?.close() ?? ()
         }
         clients[ObjectIdentifier(client)] = nil
         handingOff = true
@@ -373,7 +446,7 @@ public final class CoreServer: @unchecked Sendable {
             // Duplicates: the new core has its own now, and here they'd only keep it all open.
             ([listening] + masters + state.descriptors).forEach { _ = close($0) }
             if let service { MainActor.assumeIsolated { service.handedOff() } }
-            clients.values.forEach { $0.socket.close() }
+            clients.values.forEach { $0.socket?.close() }
             clients.removeAll()
             onExit = nil
             onHandedOff?()
@@ -395,10 +468,29 @@ public final class CoreServer: @unchecked Sendable {
     /// step, so no output falls between them or arrives twice.
     private func attach(_ client: CoreBoard, to hosted: Hosted) {
         if verbose { onLog?("board \(client.number) attached to \(hosted.id)") }
-        client.socket.send(CoreEvent.status(id: hosted.id, status: hosted.session.status))
+        client.send(CoreEvent.status(id: hosted.id, status: hosted.session.status))
         hosted.session.withTerminal { terminal in
-            client.socket.send(.snapshot, id: hosted.id, terminal.snapshot())
+            // Where the snapshot stands in the output, for resuming from it later.
+            if client.session != nil { client.send(CoreEvent.terminalOffset(session: hosted.id, offset: hosted.outputEnd)) }
+            client.sendSnapshot(hosted.id, terminal.snapshot())
+            client.resynced(hosted.id)
             hosted.add(client)
+        }
+    }
+
+    /// Every second: pings boards on protocol 12 that went quiet, and hangs up on the silent ones.
+    private func scheduleLiveness() {
+        queue.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, self.listener != nil else { return }
+            let now = MonotonicClock.now()
+            for client in self.clients.values where client.session != nil {
+                switch client.tick(now) {
+                case .none: break
+                case .ping: client.socket?.send(.status, Liveness.message("ping", Int64(now * 1000)))
+                case .dead: client.socket?.close()
+                }
+            }
+            self.scheduleLiveness()
         }
     }
 
@@ -440,7 +532,7 @@ public final class CoreServer: @unchecked Sendable {
             let hearing = self.clients.values.filter(\.hearsHost)
             guard self.listener != nil, !hearing.isEmpty else { return }
             let stats = self.hostSampler.sample()
-            for client in hearing { client.socket.send(CoreEvent.host(stats)) }
+            for client in hearing { client.send(CoreEvent.host(stats)) }
             self.scheduleHostStats()
         }
     }
@@ -459,9 +551,19 @@ public final class CoreServer: @unchecked Sendable {
     }
 }
 
-/// A board connected to the core.
+/// A board connected to the core. From protocol 12 it outlives its connection for a while
+/// (`CoreServer.resumeWindow`): what is sent meanwhile is kept in its journal for it to resume.
 public final class CoreBoard: Hashable, @unchecked Sendable {
-    let socket: CoreSocket
+    private let lock = NSLock()
+    private var _socket: CoreSocket?
+    /// From 12: the session it names to resume, and the events kept for it.
+    private var _session: UUID?
+    private var journal: Journal?
+    /// The sessions whose output goes to it; nil: all. Emptied while it is away, filled again as
+    /// it resumes each terminal, so no output lands past a gap.
+    private var synced: Set<UUID>?
+    private var liveness = Liveness(now: MonotonicClock.now())
+    private var _generation = 0
     /// The protocol version agreed on with it, once it said hello.
     public internal(set) var version: Int?
     /// Whether its hello said it answers agents' questions; nil from a board that predates saying it.
@@ -474,12 +576,82 @@ public final class CoreBoard: Hashable, @unchecked Sendable {
     /// In the order the core accepted boards, for its log.
     let number: Int
     init(socket: CoreSocket, number: Int) {
-        self.socket = socket
+        _socket = socket
         self.number = number
     }
 
+    /// Its connection; nil while it is away.
+    var socket: CoreSocket? { lock.withLock { _socket } }
+    var session: UUID? { lock.withLock { _session } }
+    /// Counts its connections, to tell a late close or expiry from a current one.
+    var generation: Int { lock.withLock { _generation } }
+
     /// Sends the board a frame for its side of the service.
-    public func send(_ payload: Data) { socket.send(.service, Array(payload)) }
+    public func send(_ payload: Data) { sequenced(.service, Array(payload)) }
+
+    func send(_ event: CoreEvent) {
+        guard let json = try? JSONEncoder().encode(event) else { return }
+        sequenced(.control, Array(json))
+    }
+
+    /// Sends a frame, and from 12 keeps it in the journal and numbers it.
+    private func sequenced(_ kind: FrameKind, _ payload: [UInt8]) {
+        lock.withLock {
+            guard journal != nil else { return _socket?.send(kind, payload) ?? () }
+            let seq = journal!.append(kind, payload, now: MonotonicClock.now())
+            _socket?.send(.sequenced, Journal.wrap(seq, kind, payload))
+        }
+    }
+
+    func sendOutput(_ id: UUID, _ bytes: UnsafeRawBufferPointer) {
+        lock.withLock { if synced?.contains(id) != false { _socket?.send(.data, id: id, bytes) } }
+    }
+
+    func sendSnapshot(_ id: UUID, _ bytes: [UInt8]) {
+        lock.withLock { _socket?.send(.snapshot, id: id, bytes) }
+    }
+
+    func resynced(_ id: UUID) { lock.withLock { _ = synced?.insert(id) } }
+
+    /// Sends its welcome, then keeps every event for `session` (protocol 12) from there on.
+    func welcome(_ event: CoreEvent, session: UUID?) {
+        lock.withLock {
+            _socket?.send(event)
+            _session = session
+            if session != nil { journal = Journal() }
+        }
+    }
+
+    /// `socket` ended: nil when it is no longer this board's; else whether the board waits to resume.
+    func detach(_ socket: CoreSocket) -> Bool? {
+        lock.withLock {
+            guard _socket === socket else { return nil }
+            _socket = nil
+            synced = []
+            return _session != nil
+        }
+    }
+
+    /// Takes the board's new connection, if its journal still holds every event after `seq`:
+    /// sends `welcome` and those events on it, and hangs up the old one if it was still open.
+    func resume(on socket: CoreSocket, after seq: UInt64, welcome: CoreEvent) -> Bool {
+        lock.withLock {
+            guard let missed = journal?.since(seq, now: MonotonicClock.now()) else { return false }
+            let old = _socket
+            _socket = socket
+            _generation += 1
+            synced = []
+            liveness = Liveness(now: MonotonicClock.now())
+            socket.send(welcome)
+            for event in missed { socket.send(.sequenced, Journal.wrap(event.seq, event.kind, event.payload)) }
+            old?.close()
+            return true
+        }
+    }
+
+    func heard(_ now: Double) { lock.withLock { liveness.hear(now) } }
+
+    func tick(_ now: Double) -> Liveness.Action { lock.withLock { _socket == nil ? .none : liveness.tick(now) } }
 
     public static func == (a: CoreBoard, b: CoreBoard) -> Bool { a === b }
     public func hash(into hasher: inout Hasher) { hasher.combine(ObjectIdentifier(self)) }
@@ -493,6 +665,7 @@ private final class Hosted {
     private let lock = NSLock()
     private var subscribersByID: [ObjectIdentifier: CoreBoard] = [:]
     private var observers: Set<ObjectIdentifier> = []
+    private var tail = OutputTail()
     /// Called once the program has ended (set by `close`).
     var onEnded: (() -> Void)?
     /// Sends a status event to the boards that don't mirror this session.
@@ -553,11 +726,21 @@ private final class Hosted {
 
     func broadcastStatus() { send(CoreEvent.status(id: id, status: session.status)) }
 
+    /// The offset past the session's last output. Read with the terminal locked, to match a snapshot.
+    var outputEnd: UInt64 { lock.withLock { tail.end } }
+
+    /// The output after `offset`, if still kept. Read with the terminal locked.
+    func output(since offset: UInt64) -> [UInt8]? { lock.withLock { tail.since(offset) } }
+
     private func broadcast(_ bytes: UnsafeRawBufferPointer) {
-        for client in lock.withLock({ Array(subscribersByID.values) }) { client.socket.send(.data, id: id, bytes) }
+        let clients = lock.withLock { () -> [CoreBoard] in
+            tail.append(bytes)
+            return Array(subscribersByID.values)
+        }
+        for client in clients { client.sendOutput(id, bytes) }
     }
 
     private func send(_ event: CoreEvent) {
-        for client in lock.withLock({ Array(subscribersByID.values) }) { client.socket.send(event) }
+        for client in lock.withLock({ Array(subscribersByID.values) }) { client.send(event) }
     }
 }

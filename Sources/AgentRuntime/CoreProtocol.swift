@@ -47,7 +47,8 @@ public enum CoreProtocol {
     /// 10: nothing new on the wire: the tools changed (removing board elements, decisions as one
     /// run of questions, `image_read` with the user's marks), so an older core is replaced; `deliver` may name one agent (`to`).
     /// 11: intents (`BoardRequest.intent`, answered with `answer`) and the pushed `worktrees` and `git` events (docs/bus.md).
-    public static let version = 11
+    /// 12: liveness and resuming (docs/bus.md step 4): `status` pings, `sequenced` events, `hello`'s `resume`, `terminalResume`.
+    public static let version = 12
     public static let oldest = 2
     public static let versions = Versions(version: version, oldest: oldest)
 
@@ -72,6 +73,10 @@ enum FrameKind: UInt8 {
     case data = 2
     case snapshot = 3
     case service = 4
+    /// From 12, core → board: a `control` or `service` frame with its sequence number first (see `Journal.wrap`).
+    case sequenced = 5
+    /// From 12, both ways: `{"ping":ms}`, answered `{"pong":ms}` (see `Liveness`).
+    case status = 6
 }
 
 /// What a session is doing, as the core reports it.
@@ -91,7 +96,8 @@ enum CoreRequest: Codable {
     /// `oldest`: since 3; a board that doesn't say speaks only `version`. `answersQuestions`:
     /// it shows agents' questions and answers them (a Mac or phone board); nil from one that
     /// predates saying it.
-    case hello(version: Int, oldest: Int?, answersQuestions: Bool? = nil)
+    /// `resume`: since 12, a board picking up the session it had (only the events it missed come back).
+    case hello(version: Int, oldest: Int?, answersQuestions: Bool? = nil, resume: CoreResume? = nil)
     /// Starts (or restarts) the program of session `id`, creating the session if needed; the
     /// sender is attached to it.
     case start(id: UUID, spec: LaunchSpec, cols: Int, rows: Int)
@@ -124,6 +130,9 @@ enum CoreRequest: Codable {
     case run(call: UUID, executable: String, arguments: [String], directory: String?, input: Data?)
     /// The machine's stats from now on, as `host` events. Since 8.
     case subscribeHost
+    /// `attach` for a board that has session `session`'s output up to `offset`: what came
+    /// after, or `terminalOffset` and a snapshot when that is no longer kept. Since 12.
+    case terminalResume(session: UUID, offset: UInt64)
 }
 
 enum CoreEvent: Codable {
@@ -131,12 +140,16 @@ enum CoreEvent: Codable {
     /// state for this board.
     /// `version` is the one agreed on, or the core's own when there is none (nothing else
     /// follows then, and the board hangs up). `oldest`: since 3.
-    case welcome(version: Int, oldest: Int?, sessions: [UUID: SessionStatus], service: Data?)
+    /// `session`: since 12, what the board names to resume; `resumed`: it did, and only the
+    /// events it missed follow (`service` is then nil).
+    case welcome(version: Int, oldest: Int?, sessions: [UUID: SessionStatus], service: Data?, session: UUID? = nil, resumed: Bool? = nil)
     case status(id: UUID, status: SessionStatus)
     /// The answer to `run`: `status` is the exit code, or -1 when the program couldn't start
     /// (`error` then says why).
     case ran(call: UUID, status: Int32, output: Data, error: Data)
     case host(HostStats)
+    /// Since 12, right before a snapshot: the session's output offset it was taken at.
+    case terminalOffset(session: UUID, offset: UInt64)
 }
 
 /// What the core's machine is using, as it reports it every couple of seconds.

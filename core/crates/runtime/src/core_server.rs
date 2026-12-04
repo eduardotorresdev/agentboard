@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::agent_session::{AgentSession, State};
 use crate::core_protocol::{self, CoreEvent, CoreRequest, Data, FrameKind, SessionStatus, Versions};
+use crate::core_resume::{self, Action, Answers, Journal, Liveness, OutputTail, Seen};
 use crate::core_socket::{self, CoreSocket};
 use crate::host_stats::HostSampler;
 use crate::pseudo_terminal::{pipe, FORK_LOCK};
@@ -118,6 +119,10 @@ pub struct CoreServer<S: CoreService = ()> {
     /// Puts a program a board runs about a folder (the folder, the program, its arguments, where
     /// it runs) in that folder's sandbox, when the service has one for it.
     pub run_sandbox: Option<RunSandbox>,
+    /// The answers to the last `run`s, for a board that resends one after resuming.
+    answered: Arc<Mutex<Answers<CoreEvent>>>,
+    /// How long a board on protocol 12 that went away is kept, events and all, for it to resume.
+    pub resume_window: Duration,
 }
 
 pub type RunSandbox = std::sync::Arc<dyn Fn(&str, String, Vec<String>, Option<&str>) -> (String, Vec<String>) + Send + Sync>;
@@ -147,6 +152,8 @@ impl<S: CoreService> CoreServer<S> {
             versions: core_protocol::VERSIONS,
             run_path: format!("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:{}", data_folder::url().join("tools/env/bin").display()),
             run_sandbox: None,
+            answered: Arc::default(),
+            resume_window: Duration::from_secs_f64(Journal::AGE),
         }
     }
 
@@ -186,6 +193,7 @@ impl<S: CoreService> CoreServer<S> {
         })?;
         self.listener = Some(stop);
         self.schedule_idle_check();
+        self.schedule_liveness();
         Ok(())
     }
 
@@ -212,7 +220,7 @@ impl<S: CoreService> CoreServer<S> {
             self.handle_event(event);
         }
         self.listener = None;
-        self.clients.values().for_each(|client| client.inner.socket.close());
+        self.clients.values().for_each(CoreBoard::close);
     }
 
     fn with_service<T>(&mut self, body: impl FnOnce(&mut S, &mut Self) -> T) -> T {
@@ -227,7 +235,7 @@ impl<S: CoreService> CoreServer<S> {
             Event::Accepted(stream) => self.accepted(stream),
             Event::Frame(key, kind, payload) => {
                 if let Some(client) = self.clients.get(&key).cloned() {
-                    self.received(kind, payload, &client);
+                    self.received(kind, payload, &client, key);
                 }
             }
             Event::Disconnected(key) => self.disconnected(key),
@@ -238,7 +246,7 @@ impl<S: CoreService> CoreServer<S> {
                 self.with_service(|service, server| service.session_status(server, id, &status));
                 let event = CoreEvent::Status { id, status };
                 for client in self.clients.values().filter(|client| client.inner.hears_all_statuses.load(Ordering::Relaxed) && !hosted.has(client)) {
-                    client.inner.socket.send_message(&event);
+                    client.send_event(&event);
                 }
             }
             Event::Notified(id, notifications) => self.with_service(|service, server| service.session_notified(server, id, notifications)),
@@ -317,11 +325,19 @@ impl<S: CoreService> CoreServer<S> {
         core_socket::no_sigpipe(&stream);
         self.boards_accepted += 1;
         let key = self.boards_accepted;
+        let socket = CoreSocket::new(stream);
+        let link = Link { socket: Some(socket.clone()), session: None, journal: None, synced: None, liveness: Liveness::new(core_resume::now()), generation: 0 };
         let client = CoreBoard {
-            inner: Arc::new(BoardInner { socket: CoreSocket::new(stream), number: key, version: AtomicI64::new(0), answers_questions: AtomicI8::new(0), hears_all_statuses: AtomicBool::new(false), hears_host: AtomicBool::new(false) }),
+            inner: Arc::new(BoardInner { link: Mutex::new(link), number: key, version: AtomicI64::new(0), answers_questions: AtomicI8::new(0), hears_all_statuses: AtomicBool::new(false), hears_host: AtomicBool::new(false) }),
         };
+        self.clients.insert(key, client);
+        self.listen(key, &socket);
+    }
+
+    /// Hands `socket`'s frames and end to the main loop, under `key`.
+    fn listen(&self, key: u64, socket: &CoreSocket) {
         let (frames, closed) = (self.handle.events.clone(), self.handle.events.clone());
-        client.inner.socket.start(
+        socket.start(
             move |kind, payload| {
                 let _ = frames.send(Event::Frame(key, kind, payload.to_vec()));
             },
@@ -329,10 +345,25 @@ impl<S: CoreService> CoreServer<S> {
                 let _ = closed.send(Event::Disconnected(key));
             },
         );
-        self.clients.insert(key, client);
     }
 
+    /// A board's connection ended. One on protocol 12 is kept away for `resume_window`, still
+    /// hearing everything into its journal, so it can resume; any other is gone.
     fn disconnected(&mut self, key: u64) {
+        let Some(client) = self.clients.get(&key).cloned() else { return };
+        if client.detach() {
+            let generation = client.generation();
+            self.handle.post_after(self.resume_window, move |_, server| {
+                if client.is_away() && client.generation() == generation {
+                    server.forget(key);
+                }
+            });
+            return;
+        }
+        self.forget(key);
+    }
+
+    fn forget(&mut self, key: u64) {
         let Some(client) = self.clients.remove(&key) else { return };
         if client.version().is_some() {
             (self.on_log)(&format!("board {} went away", client.number()));
@@ -341,12 +372,13 @@ impl<S: CoreService> CoreServer<S> {
         self.with_service(|service, server| service.board_disconnected(server, &client));
     }
 
-    fn received(&mut self, kind: FrameKind, payload: Vec<u8>, client: &CoreBoard) {
+    fn received(&mut self, kind: FrameKind, payload: Vec<u8>, client: &CoreBoard, key: u64) {
+        client.inner.link.lock().unwrap().liveness.hear(core_resume::now());
         match kind {
             FrameKind::Control => {
                 // An unknown request (a newer board's) is dropped.
                 if let Ok(request) = serde_json::from_slice(&payload) {
-                    self.handle_request(request, client);
+                    self.handle_request(request, client, key);
                 }
             }
             FrameKind::Data => {
@@ -357,24 +389,48 @@ impl<S: CoreService> CoreServer<S> {
                 }
             }
             FrameKind::Service => self.with_service(|service, server| service.received(server, &payload, client)),
-            FrameKind::Snapshot => {}
+            FrameKind::Status => {
+                if let (Some(ms), Some(socket)) = (core_resume::ping(&payload), client.socket()) {
+                    socket.send(FrameKind::Status, &core_resume::status_message("pong", ms));
+                }
+            }
+            FrameKind::Snapshot | FrameKind::Sequenced => {}
         }
     }
 
-    fn handle_request(&mut self, request: CoreRequest, client: &CoreBoard) {
-        let socket = &client.inner.socket;
+    fn handle_request(&mut self, request: CoreRequest, client: &CoreBoard, key: u64) {
         match request {
-            CoreRequest::Hello { version, oldest, answers_questions } => {
-                client.inner.answers_questions.store(answers_questions.map_or(0, |answers| if answers { 2 } else { 1 }), Ordering::Relaxed);
+            CoreRequest::Hello { version, oldest, answers_questions, resume } => {
+                let answers = answers_questions.map_or(0, |answers| if answers { 2 } else { 1 });
+                client.inner.answers_questions.store(answers, Ordering::Relaxed);
                 let Some(agreed) = self.versions.agreed(Versions { version, oldest: oldest.unwrap_or(version) }) else {
                     // It hangs up on seeing the version; closing here could drop the welcome unsent.
-                    return socket.send_message(&CoreEvent::Welcome { version: self.versions.version, oldest: Some(self.versions.oldest), sessions: Vec::new(), service: None });
+                    return client.send_raw(&CoreEvent::Welcome { version: self.versions.version, oldest: Some(self.versions.oldest), sessions: Vec::new(), service: None, session: None, resumed: None });
                 };
+                let sessions: Vec<_> = self.sessions.iter().map(|(id, hosted)| (*id, hosted.session.status())).collect();
+                let away = resume.as_ref().filter(|_| agreed >= 12).and_then(|resume| self.clients.iter().find(|(other, board)| **other != key && board.session() == Some(resume.session)).map(|(other, board)| (*other, board.clone())));
+                if let (Some(resume), Some((old_key, away))) = (resume, away) {
+                    let welcome = CoreEvent::Welcome { version: agreed, oldest: Some(self.versions.oldest), sessions: sessions.clone(), service: None, session: Some(resume.session), resumed: Some(true) };
+                    if let Some(socket) = client.socket().filter(|_| away.version() == Some(agreed)) {
+                        if away.resume(socket, resume.seq, &welcome) {
+                            // The board's frames come under this connection's key from now on.
+                            self.clients.remove(&key);
+                            self.clients.remove(&old_key);
+                            away.inner.answers_questions.store(answers, Ordering::Relaxed);
+                            self.clients.insert(key, away.clone());
+                            (self.on_log)(&format!("board {} resumed after event {}", away.number(), resume.seq));
+                            return;
+                        }
+                    }
+                    // What it missed is no longer kept: it starts over, as a new board.
+                    away.close();
+                    self.forget(old_key);
+                }
                 client.inner.version.store(agreed, Ordering::Relaxed);
                 (self.on_log)(&format!("board {} connected, protocol {agreed}", client.number()));
                 let state = self.with_service(|service, server| service.board_connected(server, client));
-                let sessions = self.sessions.iter().map(|(id, hosted)| (*id, hosted.session.status())).collect();
-                socket.send_message(&CoreEvent::Welcome { version: agreed, oldest: Some(self.versions.oldest), sessions, service: state.map(Data) });
+                let session = (agreed >= 12).then(Uuid::new);
+                client.welcome(&CoreEvent::Welcome { version: agreed, oldest: Some(self.versions.oldest), sessions, service: state.map(Data), session, resumed: None }, session);
             }
             CoreRequest::Start { id, spec, cols, rows } => {
                 let (cols, rows) = (size(cols), size(rows));
@@ -389,6 +445,7 @@ impl<S: CoreService> CoreServer<S> {
                         let hosted = self.hosted(id, AgentSession::new(cols, rows));
                         self.sessions.insert(id, hosted.clone());
                         hosted.add(client);
+                        client.resynced(id);
                         hosted
                     }
                 };
@@ -398,7 +455,27 @@ impl<S: CoreService> CoreServer<S> {
             CoreRequest::SubscribeStatuses {} => client.inner.hears_all_statuses.store(true, Ordering::Relaxed),
             CoreRequest::Attach { id } => match self.sessions.get(&id).cloned() {
                 Some(hosted) => self.attach(client, &hosted),
-                None => socket.send_message(&CoreEvent::Status { id, status: SessionStatus { state: State::Stopped, process_id: None, exit_code: None } }),
+                None => client.send_event(&CoreEvent::Status { id, status: SessionStatus { state: State::Stopped, process_id: None, exit_code: None } }),
+            },
+            CoreRequest::TerminalResume { session: id, offset } => match self.sessions.get(&id).cloned() {
+                Some(hosted) => {
+                    client.send_event(&CoreEvent::Status { id, status: hosted.session.status() });
+                    hosted.session.with_terminal(|terminal| {
+                        match hosted.output_since(offset) {
+                            Some(gap) => {
+                                client.resynced(id);
+                                client.send_output(id, &gap);
+                            }
+                            None => {
+                                client.send_event(&CoreEvent::TerminalOffset { session: id, offset: hosted.output_end() });
+                                client.send_snapshot(id, &terminal.snapshot());
+                                client.resynced(id);
+                            }
+                        }
+                        hosted.add(client);
+                    });
+                }
+                None => client.send_event(&CoreEvent::Status { id, status: SessionStatus { state: State::Stopped, process_id: None, exit_code: None } }),
             },
             CoreRequest::Resize { id, cols, rows } => {
                 if let Some(hosted) = self.sessions.get(&id) {
@@ -437,22 +514,32 @@ impl<S: CoreService> CoreServer<S> {
             CoreRequest::Shutdown {} => self.shut_down(),
             // shortcut: no handoff to a newer core (CoreHandoff, `adopt`): one asking is turned
             // away. Port it when a running Rust core must be replaced without ending its programs.
-            CoreRequest::TakeOver {} => socket.close(),
+            CoreRequest::TakeOver {} => client.close(),
             CoreRequest::Run { call, executable, arguments, directory, input } => {
-                let socket = socket.clone();
+                match self.answered.lock().unwrap().begin(call) {
+                    Seen::Running => return,
+                    Seen::Answered(event) => return client.send_event(&event),
+                    Seen::New => {}
+                }
+                let (board, answered) = (client.clone(), self.answered.clone());
+                let answer = move |event: CoreEvent| {
+                    answered.lock().unwrap().finish(call, event.clone());
+                    board.send_event(&event);
+                };
                 let (run_path, sandbox) = (self.run_path.clone(), self.run_sandbox.clone());
+                let failed = answer.clone();
                 // Off the main loop: the program may take as long as it likes.
                 let spawned = std::thread::Builder::new().name("agentboard.run".into()).spawn(move || {
                     let (status, output, error) = run(&executable, arguments, directory.as_deref(), input.map(|input| input.0), &run_path, sandbox);
-                    socket.send_message(&CoreEvent::Ran { call, status, output: Data(output), error: Data(error) });
+                    answer(CoreEvent::Ran { call, status, output: Data(output), error: Data(error) });
                 });
                 if let Err(error) = spawned {
-                    client.inner.socket.send_message(&CoreEvent::Ran { call, status: -1, output: Data::default(), error: Data(crate::error_text(&error).into_bytes()) });
+                    failed(CoreEvent::Ran { call, status: -1, output: Data::default(), error: Data(crate::error_text(&error).into_bytes()) });
                 }
             }
             CoreRequest::SubscribeHost {} => {
                 client.inner.hears_host.store(true, Ordering::Relaxed);
-                socket.send_message(&CoreEvent::Host { stats: self.host.sample() });
+                client.send_event(&CoreEvent::Host { stats: self.host.sample() });
                 self.schedule_host_stats();
             }
         }
@@ -465,9 +552,14 @@ impl<S: CoreService> CoreServer<S> {
         if self.verbose {
             (self.on_log)(&format!("board {} attached to {}", client.number(), hosted.id));
         }
-        client.inner.socket.send_message(&CoreEvent::Status { id: hosted.id, status: hosted.session.status() });
+        client.send_event(&CoreEvent::Status { id: hosted.id, status: hosted.session.status() });
         hosted.session.with_terminal(|terminal| {
-            client.inner.socket.send_to(FrameKind::Snapshot, hosted.id, &terminal.snapshot());
+            // Where the snapshot stands in the output, for resuming from it later.
+            if client.session().is_some() {
+                client.send_event(&CoreEvent::TerminalOffset { session: hosted.id, offset: hosted.output_end() });
+            }
+            client.send_snapshot(hosted.id, &terminal.snapshot());
+            client.resynced(hosted.id);
             hosted.add(client);
         });
     }
@@ -518,6 +610,20 @@ impl<S: CoreService> CoreServer<S> {
         });
     }
 
+    /// Every second: pings boards on protocol 12 that went quiet, and hangs up on the silent ones.
+    fn schedule_liveness(&mut self) {
+        self.handle.post_after(Duration::from_secs(1), |_, server| {
+            if server.listener.is_none() {
+                return;
+            }
+            let now = core_resume::now();
+            for client in server.clients.values() {
+                client.tick(now);
+            }
+            server.schedule_liveness();
+        });
+    }
+
     /// Sends the machine's stats to the boards that asked, every 2 seconds while any does.
     fn schedule_host_stats(&mut self) {
         if std::mem::replace(&mut self.host_timer, true) {
@@ -530,7 +636,7 @@ impl<S: CoreService> CoreServer<S> {
                 return;
             }
             let event = CoreEvent::Host { stats: server.host.sample() };
-            listeners.iter().for_each(|client| client.inner.socket.send_message(&event));
+            listeners.iter().for_each(|client| client.send_event(&event));
             server.schedule_host_stats();
         });
     }
@@ -657,7 +763,7 @@ pub struct CoreBoard {
 }
 
 struct BoardInner {
-    socket: CoreSocket,
+    link: Mutex<Link>,
     /// In the order the core accepted boards, for its log.
     number: u64,
     /// The protocol version agreed on with it, once it said hello; 0 before.
@@ -671,10 +777,151 @@ struct BoardInner {
     hears_host: AtomicBool,
 }
 
+/// A board's connection, and from protocol 12 what it needs to resume once that is lost.
+struct Link {
+    /// None while it is away.
+    socket: Option<CoreSocket>,
+    /// The session it names to resume.
+    session: Option<Uuid>,
+    journal: Option<Journal>,
+    /// The sessions whose output goes to it; none: all. Emptied while it is away, filled again as
+    /// it resumes each terminal, so no output lands past a gap.
+    synced: Option<HashSet<Uuid>>,
+    liveness: Liveness,
+    /// Counts its connections, to tell a late expiry from a current one.
+    generation: u64,
+}
+
 impl CoreBoard {
     /// Sends the board a frame for its side of the service.
     pub fn send(&self, payload: &[u8]) {
-        self.inner.socket.send(FrameKind::Service, payload);
+        self.sequenced(FrameKind::Service, payload);
+    }
+
+    fn send_event(&self, event: &CoreEvent) {
+        if let Ok(json) = serde_json::to_vec(event) {
+            self.sequenced(FrameKind::Control, &json);
+        }
+    }
+
+    /// Sends a frame, and from 12 keeps it in the journal and numbers it.
+    fn sequenced(&self, kind: FrameKind, payload: &[u8]) {
+        let mut link = self.inner.link.lock().unwrap();
+        let Link { socket, journal, .. } = &mut *link;
+        match journal {
+            Some(journal) => {
+                let seq = journal.append(kind, payload.to_vec(), core_resume::now());
+                if let Some(socket) = socket {
+                    socket.send(FrameKind::Sequenced, &core_resume::wrap(seq, kind, payload));
+                }
+            }
+            None => {
+                if let Some(socket) = socket {
+                    socket.send(kind, payload);
+                }
+            }
+        }
+    }
+
+    /// Sends an event outside the journal (a welcome).
+    fn send_raw(&self, event: &CoreEvent) {
+        if let Some(socket) = self.socket() {
+            socket.send_message(event);
+        }
+    }
+
+    fn send_output(&self, id: Uuid, bytes: &[u8]) {
+        let link = self.inner.link.lock().unwrap();
+        if link.synced.as_ref().is_none_or(|synced| synced.contains(&id)) {
+            if let Some(socket) = &link.socket {
+                socket.send_to(FrameKind::Data, id, bytes);
+            }
+        }
+    }
+
+    fn send_snapshot(&self, id: Uuid, bytes: &[u8]) {
+        if let Some(socket) = &self.inner.link.lock().unwrap().socket {
+            socket.send_to(FrameKind::Snapshot, id, bytes);
+        }
+    }
+
+    fn resynced(&self, id: Uuid) {
+        if let Some(synced) = &mut self.inner.link.lock().unwrap().synced {
+            synced.insert(id);
+        }
+    }
+
+    fn socket(&self) -> Option<CoreSocket> {
+        self.inner.link.lock().unwrap().socket.clone()
+    }
+
+    fn session(&self) -> Option<Uuid> {
+        self.inner.link.lock().unwrap().session
+    }
+
+    fn generation(&self) -> u64 {
+        self.inner.link.lock().unwrap().generation
+    }
+
+    fn is_away(&self) -> bool {
+        self.inner.link.lock().unwrap().socket.is_none()
+    }
+
+    fn close(&self) {
+        if let Some(socket) = self.socket() {
+            socket.close();
+        }
+    }
+
+    /// Sends its welcome, then keeps every event for `session` (protocol 12) from there on.
+    fn welcome(&self, event: &CoreEvent, session: Option<Uuid>) {
+        let mut link = self.inner.link.lock().unwrap();
+        if let Some(socket) = &link.socket {
+            socket.send_message(event);
+        }
+        link.session = session;
+        link.journal = session.map(|_| Journal::default());
+    }
+
+    /// Its connection ended: whether it waits to resume.
+    fn detach(&self) -> bool {
+        let mut link = self.inner.link.lock().unwrap();
+        link.socket = None;
+        link.synced = Some(HashSet::new());
+        link.session.is_some()
+    }
+
+    /// Takes the board's new connection, if its journal still holds every event after `seq`:
+    /// sends `welcome` and those events on it, and hangs up the old one if it was still open.
+    fn resume(&self, socket: CoreSocket, seq: u64, welcome: &CoreEvent) -> bool {
+        let mut link = self.inner.link.lock().unwrap();
+        let Some(missed) = link.journal.as_mut().and_then(|journal| journal.since(seq, core_resume::now())) else { return false };
+        socket.send_message(welcome);
+        for (seq, kind, payload) in missed {
+            socket.send(FrameKind::Sequenced, &core_resume::wrap(seq, kind, &payload));
+        }
+        if let Some(old) = link.socket.replace(socket) {
+            old.close();
+        }
+        link.generation += 1;
+        link.synced = Some(HashSet::new());
+        link.liveness = Liveness::new(core_resume::now());
+        true
+    }
+
+    /// Pings it when quiet, hangs up when silent (protocol 12 only).
+    fn tick(&self, now: f64) {
+        let mut link = self.inner.link.lock().unwrap();
+        if link.session.is_none() {
+            return;
+        }
+        let action = link.liveness.tick(now);
+        let Some(socket) = &link.socket else { return };
+        match action {
+            Action::None => {}
+            Action::Ping => socket.send(FrameKind::Status, &core_resume::status_message("ping", (now * 1000.0) as i64)),
+            Action::Dead => socket.close(),
+        }
     }
 
     /// The protocol version agreed on with it, once it said hello.
@@ -720,6 +967,7 @@ struct Hosted {
 #[derive(Default)]
 struct Subscribers {
     subscribers: HashMap<u64, CoreBoard>,
+    tail: OutputTail,
     observers: HashSet<u64>,
     /// Called once the program has ended (set by `close_session`).
     on_ended: Option<Box<dyn FnOnce() + Send>>,
@@ -797,15 +1045,26 @@ impl Hosted {
     /// Called with the terminal locked: each board's socket takes the bytes or queues them,
     /// without waiting.
     fn broadcast(&self, bytes: &[u8]) {
-        for client in self.lock.lock().unwrap().subscribers.values() {
-            client.inner.socket.send_to(FrameKind::Data, self.id, bytes);
+        let mut locked = self.lock.lock().unwrap();
+        locked.tail.append(bytes);
+        for client in locked.subscribers.values() {
+            client.send_output(self.id, bytes);
         }
     }
 
+    /// The offset past the session's last output. Read with the terminal locked, to match a snapshot.
+    fn output_end(&self) -> u64 {
+        self.lock.lock().unwrap().tail.end
+    }
+
+    /// The output after `offset`, if still kept. Read with the terminal locked.
+    fn output_since(&self, offset: u64) -> Option<Vec<u8>> {
+        self.lock.lock().unwrap().tail.since(offset)
+    }
+
     fn send(&self, event: &CoreEvent) {
-        let Ok(json) = serde_json::to_vec(event) else { return };
         for client in self.lock.lock().unwrap().subscribers.values() {
-            client.inner.socket.send(FrameKind::Control, &json);
+            client.send_event(event);
         }
     }
 }

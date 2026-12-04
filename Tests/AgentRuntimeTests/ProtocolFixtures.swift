@@ -60,6 +60,8 @@ struct ProtocolFixtures {
             ("run", .run(call: ids[1], executable: "git", arguments: ["status", "--porcelain"], directory: "/tmp", input: Data("typed\n".utf8))),
             ("run_without_directory", .run(call: ids[1], executable: "/usr/bin/true", arguments: [], directory: nil, input: nil)),
             ("subscribeHost", .subscribeHost),
+            ("hello_resuming", .hello(version: 12, oldest: 2, answersQuestions: true, resume: CoreResume(session: ids[2], seq: 4096))),
+            ("terminalResume", .terminalResume(session: ids[0], offset: 123_456)),
         ]
         for (name, request) in requests { try write(request, "request_" + name) }
 
@@ -69,6 +71,9 @@ struct ProtocolFixtures {
         let events: [(String, CoreEvent)] = [
             ("welcome", .welcome(version: 8, oldest: 2, sessions: [ids[0]: status(.running, pid: 4242)], service: Data([0, 1, 2, 250, 255]))),
             ("welcome_incompatible", .welcome(version: 11, oldest: 10, sessions: [:], service: nil)),
+            ("welcome_session", .welcome(version: 12, oldest: 2, sessions: [:], service: Data([1]), session: ids[2])),
+            ("welcome_resumed", .welcome(version: 12, oldest: 2, sessions: [ids[0]: status(.running, pid: 4242)], service: nil, session: ids[2], resumed: true)),
+            ("terminalOffset", .terminalOffset(session: ids[0], offset: 123_456)),
             ("status_starting", .status(id: ids[0], status: status(.starting))),
             ("status_running", .status(id: ids[0], status: status(.running, pid: 4242))),
             ("status_exited", .status(id: ids[0], status: status(.exited, code: 3))),

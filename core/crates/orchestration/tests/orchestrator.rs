@@ -219,7 +219,7 @@ impl Board {
             },
             || {},
         );
-        socket.send_message(&CoreRequest::Hello { version: 8, oldest: Some(2), answers_questions });
+        socket.send_message(&CoreRequest::Hello { version: 8, oldest: Some(2), answers_questions, resume: None });
         loop {
             let (kind, payload) = frames.recv_timeout(TIMEOUT).expect("a welcome");
             if kind != FrameKind::Control {

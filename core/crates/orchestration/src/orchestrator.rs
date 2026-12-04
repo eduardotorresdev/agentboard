@@ -1305,6 +1305,14 @@ impl Turn<'_> {
     /// Does an intent on a thread of its own, answers the board that asked, and tells every
     /// board what changed (`worktrees`, `git`), as `Orchestrator.perform` does in Swift.
     fn intent(&mut self, id: Uuid, intent: String, args: crate::IntentArgs, board: &CoreBoard) {
+        // The answers to the last intents, by id: one sent again after a board resumed is answered again, not done twice.
+        static ANSWERS: std::sync::OnceLock<std::sync::Mutex<runtime::core_resume::Answers<Vec<u8>, Uuid>>> = std::sync::OnceLock::new();
+        let answers = ANSWERS.get_or_init(Default::default);
+        match answers.lock().unwrap().begin(id) {
+            runtime::core_resume::Seen::Running => return,
+            runtime::core_resume::Seen::Answered(answer) => return board.send(&answer),
+            runtime::core_resume::Seen::New => {}
+        }
         let (board, boards, data_folder) = (board.clone(), self.boards.clone(), self.data_folder.clone());
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
         std::thread::spawn(move || {
@@ -1314,7 +1322,9 @@ impl Turn<'_> {
                 Ok(result) => (Some(result), None),
                 Err(error) => (None, Some(error)),
             };
-            board.send(&BoardEvent::Answer { id, ok, error }.encoded());
+            let answer = BoardEvent::Answer { id, ok, error }.encoded();
+            answers.lock().unwrap().finish(id, answer.clone());
+            board.send(&answer);
             if !changed {
                 return;
             }

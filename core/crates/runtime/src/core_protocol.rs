@@ -55,7 +55,8 @@ impl Versions {
 /// 10: nothing new on the wire: the tools changed (removing board elements, `image_read` with the user's marks), so an older core is
 /// replaced; `deliver` may name one agent (`to`).
 /// 11: intents (`BoardRequest::Intent`, answered with `Answer`) and the pushed `worktrees` and `git` events (docs/bus.md).
-pub const VERSION: i64 = 11;
+/// 12: liveness and resuming (docs/bus.md step 4): `status` pings, `sequenced` events, `hello`'s `resume`, `terminalResume`.
+pub const VERSION: i64 = 12;
 pub const OLDEST: i64 = 2;
 pub const VERSIONS: Versions = Versions { version: VERSION, oldest: OLDEST };
 
@@ -89,6 +90,10 @@ pub enum FrameKind {
     Data = 2,
     Snapshot = 3,
     Service = 4,
+    /// From 12, core → board: a `control` or `service` frame with its sequence number first (`core_resume::wrap`).
+    Sequenced = 5,
+    /// From 12, both ways: `{"ping":ms}`, answered `{"pong":ms}`.
+    Status = 6,
 }
 
 impl FrameKind {
@@ -98,6 +103,8 @@ impl FrameKind {
             2 => Some(Self::Data),
             3 => Some(Self::Snapshot),
             4 => Some(Self::Service),
+            5 => Some(Self::Sequenced),
+            6 => Some(Self::Status),
             _ => None,
         }
     }
@@ -134,6 +141,9 @@ pub enum CoreRequest {
         /// none from a board that predates saying it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         answers_questions: Option<bool>,
+        /// Since 12: a board picking up the session it had (only the events it missed come back).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume: Option<Resume>,
     },
     /// Starts (or restarts) the program of session `id`, creating the session if needed; the
     /// sender is attached to it.
@@ -178,6 +188,16 @@ pub enum CoreRequest {
     },
     /// The machine's stats from now on, as `host` events. Since 8.
     SubscribeHost {},
+    /// `attach` for a board that has the session's output up to `offset`: what came after, or
+    /// `terminalOffset` and a snapshot when that is no longer kept. Since 12.
+    TerminalResume { session: Uuid, offset: u64 },
+}
+
+/// Where a board picks its line up again: the session the core gave it and the last event it applied.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Resume {
+    pub session: Uuid,
+    pub seq: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -195,6 +215,12 @@ pub enum CoreEvent {
         sessions: Vec<(Uuid, SessionStatus)>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         service: Option<Data>,
+        /// Since 12: what the board names to resume.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<Uuid>,
+        /// Since 12: it resumed, and only the events it missed follow.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resumed: Option<bool>,
     },
     Status { id: Uuid, status: SessionStatus },
     /// The answer to `run`: `status` is the exit code, or -1 when the program couldn't start
@@ -204,6 +230,8 @@ pub enum CoreEvent {
         #[serde(rename = "_0")]
         stats: HostStats,
     },
+    /// Since 12, right before a snapshot: the session's output offset it was taken at.
+    TerminalOffset { session: Uuid, offset: u64 },
 }
 
 /// What the core's machine is using, as it reports it every couple of seconds.

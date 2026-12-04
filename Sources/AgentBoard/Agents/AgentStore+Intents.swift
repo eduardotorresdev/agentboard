@@ -22,6 +22,7 @@ extension AgentStore {
         defer { timeout.cancel() }
         let result = await withCheckedContinuation { done in
             pendingIntents[id] = done
+            askedIntents[id] = .intent(id: id, intent: intent, args: args)
             send(.intent(id: id, intent: intent, args: args))
         }
         return try result.get()
@@ -41,7 +42,14 @@ extension AgentStore {
 
     /// Answers the intent `id` waits for, once.
     func settle(_ id: UUID, _ result: Result<IntentResult, IntentError>) {
+        askedIntents[id] = nil
         pendingIntents.removeValue(forKey: id)?.resume(returning: result)
+    }
+
+    /// The line resumed: intents asked on the lost one may never have arrived, so they go
+    /// again; the core answers each id once.
+    func resendIntents() {
+        askedIntents.values.forEach(send)
     }
 
     /// The core went away: nothing it was asked will be answered.
