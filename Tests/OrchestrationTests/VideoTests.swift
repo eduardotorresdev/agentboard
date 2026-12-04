@@ -1,6 +1,7 @@
 import AVFoundation
 import Connections
 import CoreGraphics
+import CryptoKit
 import Foundation
 import SQLite3
 import Testing
@@ -91,6 +92,23 @@ struct VideoTests {
         let frames = try #require(await ImageFiles.readingVideo(stored.file, in: dir))
         #expect(frames.count == ImageFiles.readFrames)
         #expect(frames.map(\.second) == frames.map(\.second).sorted())
+    }
+
+    /// A video is named by its SHA-256: the same clip stored twice, from two places, is one file
+    /// and no `.part` is left behind.
+    @Test func videosAreDedupedByHash() async throws {
+        let dir = try folder()
+        let clip = dir.appendingPathComponent("clip.mp4"), again = dir.appendingPathComponent("again.mp4")
+        try await makeVideo(at: clip, seconds: 1)
+        try FileManager.default.copyItem(at: clip, to: again)
+
+        let first = try await ImageFiles.storeMedia(contentsOf: clip, in: dir)
+        let second = try await ImageFiles.storeMedia(contentsOf: again, in: dir)
+        let hash = SHA256.hash(data: try Data(contentsOf: clip)).map { String(format: "%02x", $0) }.joined()
+        #expect(first.file == hash + ".mp4")
+        #expect(second.file == first.file)
+        let stored = try FileManager.default.contentsOfDirectory(atPath: ImageFiles.folder(in: dir).path)
+        #expect(stored == [first.file])
     }
 
     /// An images table from before videos (no duration column) keeps its pictures.

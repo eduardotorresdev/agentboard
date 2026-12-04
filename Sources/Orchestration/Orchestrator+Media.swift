@@ -40,7 +40,9 @@ extension Orchestrator {
         let dataFolder = dataFolder
         Task.detached {
             for file in files {
-                let preview = ImageFiles.preview(of: file, in: dataFolder)
+                // A video's preview is its first frame.
+                let isVideo = ImageFiles.videoExtensions.contains((file as NSString).pathExtension.lowercased())
+                let preview = isVideo ? await ImageFiles.videoPreview(of: file, in: dataFolder) : ImageFiles.preview(of: file, in: dataFolder)
                 let blurHash = preview.flatMap { CGImageSourceCreateWithData($0 as CFData, nil) }
                     .flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }.flatMap { BlurHash.encode($0) }
                 board.send(BoardEvent.image(file: file, preview: preview, blurHash: blurHash).encoded)

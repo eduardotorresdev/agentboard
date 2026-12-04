@@ -1,4 +1,5 @@
 import AVFoundation
+import CryptoKit
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -48,34 +49,52 @@ extension ImageFiles {
         return file.kind == .video ? try await storeVideo(file, in: dataFolder) : try storePicture(file, in: dataFolder)
     }
 
-    /// Copies a playable video into the folder under a new name, as it is, off the caller's thread.
+    /// Copies a playable video into the folder, as it is, off the caller's thread, named by its
+    /// content (SHA-256) like a picture: the same clip stored twice is one file.
     static func storeVideo(_ file: Inspected, in dataFolder: URL) async throws -> Stored {
         let ext = file.url.pathExtension.lowercased()
         guard videoExtensions.contains(ext) else { throw Failure.notPlayable }
         guard file.bytes <= maximumVideoBytes else { throw Failure.tooLarge }
         guard let info = await videoInfo(file.url) else { throw Failure.notPlayable }
-        let name = UUID().uuidString + "." + ext
-        let destination = url(of: name, in: dataFolder)
         try FileManager.default.createDirectory(at: folder(in: dataFolder), withIntermediateDirectories: true)
-        try await Task.detached { try copy(file.url, to: destination, limit: maximumVideoBytes) }.value
+        let name = try await Task.detached { () throws -> String in
+            // Hashed while copied: the name is known only once the whole clip is in.
+            let part = url(of: UUID().uuidString + ".part", in: dataFolder)
+            let name = try copy(file.url, to: part, limit: maximumVideoBytes) + "." + ext
+            let destination = url(of: name, in: dataFolder)
+            if FileManager.default.fileExists(atPath: destination.path) {
+                try? FileManager.default.removeItem(at: part)
+            } else {
+                do { try FileManager.default.moveItem(at: part, to: destination) } catch {
+                    try? FileManager.default.removeItem(at: part)
+                    // Another store of the same clip got there first.
+                    guard FileManager.default.fileExists(atPath: destination.path) else { throw error }
+                }
+            }
+            return name
+        }.value
         return Stored(file: name, pixelSize: info.size, duration: info.duration)
     }
 
-    /// Copies at most `limit` bytes: a file that grew past it since it was measured is refused
-    /// and nothing is left behind.
-    static func copy(_ source: URL, to destination: URL, limit: Int) throws {
+    /// Copies at most `limit` bytes and returns their SHA-256 in hex: a file that grew past the
+    /// limit since it was measured is refused and nothing is left behind.
+    @discardableResult
+    static func copy(_ source: URL, to destination: URL, limit: Int) throws -> String {
         guard let input = try? FileHandle(forReadingFrom: source) else { throw Failure.missing }
         defer { try? input.close() }
         FileManager.default.createFile(atPath: destination.path, contents: nil)
         guard let output = try? FileHandle(forWritingTo: destination) else { throw Failure.missing }
         var written = 0
+        var hash = SHA256()
         do {
             while let chunk = try input.read(upToCount: 1 << 20), !chunk.isEmpty {
                 written += chunk.count
                 guard written <= limit else { throw Failure.tooLarge }
+                hash.update(data: chunk)
                 try output.write(contentsOf: chunk)
             }
             try output.close()
+            return hash.finalize().map { String(format: "%02x", $0) }.joined()
         } catch {
             try? output.close()
             try? FileManager.default.removeItem(at: destination)
@@ -141,10 +160,22 @@ extension ImageFiles {
         return generator
     }
 
-    private static func jpeg(_ image: CGImage) -> Data? {
+    /// A video's first frame as a JPEG at most `previewSide` on its longer side, pushed ahead of
+    /// the clip (`BoardEvent.image`); nil when the file is gone, unplayable or too slow.
+    public static func videoPreview(of file: String, in dataFolder: URL) async -> Data? {
+        let url = url(of: file, in: dataFolder)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return await bounded { () -> Data? in
+            let generator = exactGenerator(AVURLAsset(url: url), side: previewSide)
+            guard let (image, _) = try? await generator.image(at: .zero) else { return nil }
+            return jpeg(image, quality: 0.7)
+        } ?? nil
+    }
+
+    private static func jpeg(_ image: CGImage, quality: Double = 0.8) -> Data? {
         let encoded = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(encoded, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
-        CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary)
+        CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
         return CGImageDestinationFinalize(destination) ? encoded as Data : nil
     }
 

@@ -47,36 +47,48 @@ impl ImageFiles {
         extension(path).is_some_and(|extension| MOVIES.contains(&extension.as_str()))
     }
 
-    /// Copies a playable video into the folder under a new name, as it is.
+    /// Copies a playable video into the folder, as it is, named by its SHA-256 like a picture:
+    /// the same clip stored twice is one file.
     pub(crate) fn store_video(file: &Inspected, data_folder: &Path, tools: Option<&VideoTools>) -> Result<Stored, Failure> {
         let extension = extension(&file.path).filter(|extension| Self::VIDEO_EXTENSIONS.contains(&extension.as_str())).ok_or(Failure::NotPlayable)?;
         if file.bytes > Self::MAXIMUM_VIDEO_BYTES {
             return Err(Failure::TooLarge);
         }
         let (pixel_size, duration) = Self::video_info(&file.path, tools.ok_or(Failure::NoVideoTools)?).ok_or(Failure::NotPlayable)?;
-        let name = format!("{}.{extension}", Uuid::new());
         std::fs::create_dir_all(Self::folder(data_folder)).map_err(|error| Failure::Other(error.to_string()))?;
-        Self::copy(&file.path, &Self::url(&name, data_folder), Self::MAXIMUM_VIDEO_BYTES)?;
+        // Hashed while copied: the name is known only once the whole clip is in.
+        let part = Self::url(&format!("{}.part", Uuid::new()), data_folder);
+        let name = format!("{}.{extension}", Self::copy(&file.path, &part, Self::MAXIMUM_VIDEO_BYTES)?);
+        let destination = Self::url(&name, data_folder);
+        if destination.exists() {
+            let _ = std::fs::remove_file(&part);
+        } else if let Err(error) = std::fs::rename(&part, &destination) {
+            let _ = std::fs::remove_file(&part);
+            return Err(Failure::Other(error.to_string()));
+        }
         Ok(Stored { file: name, pixel_size, duration: Some(duration) })
     }
 
-    /// Copies at most `limit` bytes: a file that grew past it since it was measured is refused
-    /// and nothing is left behind.
-    pub(crate) fn copy(source: &Path, destination: &Path, limit: u64) -> Result<(), Failure> {
+    /// Copies at most `limit` bytes and returns their SHA-256 in hex: a file that grew past the
+    /// limit since it was measured is refused and nothing is left behind.
+    pub(crate) fn copy(source: &Path, destination: &Path, limit: u64) -> Result<String, Failure> {
+        use sha2::{Digest, Sha256};
         let mut input = std::fs::File::open(source).map_err(|_| Failure::Missing)?;
         let mut output = std::fs::File::create(destination).map_err(|_| Failure::Missing)?;
         let mut copy = || {
             let mut chunk = vec![0u8; 1 << 20];
             let mut written = 0u64;
+            let mut hash = Sha256::new();
             loop {
                 let count = input.read(&mut chunk).map_err(|error| Failure::Other(error.to_string()))?;
                 if count == 0 {
-                    return Ok(());
+                    return Ok(hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect());
                 }
                 written += count as u64;
                 if written > limit {
                     return Err(Failure::TooLarge);
                 }
+                hash.update(&chunk[..count]);
                 output.write_all(&chunk[..count]).map_err(|error| Failure::Other(error.to_string()))?;
             }
         };
@@ -133,6 +145,13 @@ impl ImageFiles {
             }
         }
         (!frames.is_empty()).then_some(frames)
+    }
+
+    /// A video's first frame as `preview` gives it (JPEG at most `PREVIEW_SIDE`, BlurHash), for
+    /// a board the clip is on its way to; none when it can't be read.
+    pub fn video_preview(file: &str, data_folder: &Path, tools: &VideoTools) -> Option<(Vec<u8>, Option<String>)> {
+        let jpeg = frame(&Self::url(file, data_folder), 0.0, Self::PREVIEW_SIDE, tools, Instant::now() + Self::TIMEOUT)?;
+        Self::preview_of(&jpeg)
     }
 }
 

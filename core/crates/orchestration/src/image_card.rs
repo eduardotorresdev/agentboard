@@ -196,8 +196,12 @@ impl ImageFiles {
     /// A JPEG of the picture at most `PREVIEW_SIDE` on its longer side, and its BlurHash (4×3),
     /// for a board the file is on its way to. None when it can't be decoded.
     pub fn preview(file: &str, data_folder: &Path) -> Option<(Vec<u8>, Option<String>)> {
-        let data = std::fs::read(Self::url(file, data_folder)).ok()?;
-        let small = image::load_from_memory(&data).ok()?.thumbnail(Self::PREVIEW_SIDE, Self::PREVIEW_SIDE).to_rgb8();
+        Self::preview_of(&std::fs::read(Self::url(file, data_folder)).ok()?)
+    }
+
+    /// `preview` of a picture's bytes (a video's frame comes this way too).
+    pub(crate) fn preview_of(data: &[u8]) -> Option<(Vec<u8>, Option<String>)> {
+        let small = image::load_from_memory(data).ok()?.thumbnail(Self::PREVIEW_SIDE, Self::PREVIEW_SIDE).to_rgb8();
         let mut jpeg = Vec::new();
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 70).encode_image(&small).ok()?;
         let tiny = image::DynamicImage::ImageRgb8(small).thumbnail(32, 32).to_rgba8();

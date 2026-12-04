@@ -115,13 +115,16 @@ final class ImageCardLayer: CALayer {
         picture.maskedCorners = footed ? [] : [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
         showSending(sending, in: layout.picture)
 
-        if !record.isVideo, let video {
+        // A clip still on its way from a host (it has a note) shows its blur and first frame
+        // as a picture until it is here.
+        let arriving = record.isVideo && note != nil && !FileManager.default.fileExists(atPath: ImageFiles.url(of: record.file, in: dataFolder).path)
+        if !record.isVideo || arriving, let video {
             // No longer a video: the player goes, the picture shows.
             video.invalidate()
             video.layer.removeFromSuperlayer()
             self.video = nil
         }
-        if record.isVideo {
+        if record.isVideo, !arriving {
             if shownFile != nil {
                 shownFile = nil
                 picture.contents = nil
