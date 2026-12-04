@@ -238,6 +238,8 @@ public final class CoreClient: @unchecked Sendable {
     /// Leaves the core; its programs keep running.
     public func disconnect() {
         lock.withLock { session = nil }
+        // So the core doesn't keep this board around to resume (protocol 12).
+        if version >= 12 { request(.leave) }
         socket.close()
     }
 

@@ -12,8 +12,8 @@ private final class Asked: @unchecked Sendable {
 
     func attach(to client: CoreClient, answer: String) {
         client.send(.elements([]))  // a board that runs board tools says which elements it has
-        client.onService { [self] data in
-            guard case .toolCall(let call, "board_confirm_removal", let arguments, _)? = BoardEvent(data) else { return }
+        client.onBoardEvent { [self] event in
+            guard case .toolCall(let call, "board_confirm_removal", let arguments, _) = event else { return }
             lock.withLock { _questions.append((try? JSONSerialization.jsonObject(with: arguments)) as? [String: Any] ?? [:]) }
             client.send(.toolResult(call: call, result: WireToolResult(.text(answer))))
         }

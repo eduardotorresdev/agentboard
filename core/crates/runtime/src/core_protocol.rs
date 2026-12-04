@@ -175,6 +175,9 @@ pub enum CoreRequest {
     Shutdown {},
     /// From a newer core: hand it every session without ending them. Not in this core.
     TakeOver {},
+    /// From a board going for good (since 12): the core forgets it when its connection ends,
+    /// instead of keeping it away to resume.
+    Leave {},
     /// Runs a program on the core's machine and answers with `ran`: how a board runs git on
     /// another host. An `executable` without a slash is looked up in the PATH the core launches
     /// agents with; `input` is what the program reads (nothing when none). Since 8; an older

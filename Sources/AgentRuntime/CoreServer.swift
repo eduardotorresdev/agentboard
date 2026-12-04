@@ -329,6 +329,8 @@ public final class CoreServer: @unchecked Sendable {
             shutDown()
         case .takeOver:
             handOff(to: client)
+        case .leave:
+            client.leave()
         case .run(let call, let executable, let arguments, let directory, let input):
             switch answered.begin(call) {
             case .running: return
@@ -621,6 +623,9 @@ public final class CoreBoard: Hashable, @unchecked Sendable {
             if session != nil { journal = Journal() }
         }
     }
+
+    /// The board is going for good: its connection's end is its end.
+    func leave() { lock.withLock { _session = nil; journal = nil } }
 
     /// `socket` ended: nil when it is no longer this board's; else whether the board waits to resume.
     func detach(_ socket: CoreSocket) -> Bool? {

@@ -614,8 +614,8 @@ struct OrchestratorTests {
         client.send(.addCard(a))
         client.send(.elements([]))  // a board that runs board tools says which elements it has
         try await waitUntil { core.card(named: "Ada") != nil }
-        client.onService { data in
-            guard case .toolCall(let call, let name, let arguments, let caller)? = BoardEvent(data) else { return }
+        client.onBoardEvent { event in
+            guard case .toolCall(let call, let name, let arguments, let caller) = event else { return }
             let platform = (try? JSONSerialization.jsonObject(with: arguments) as? [String: Any])?["platform"] as? String
             if name == "board_screenshot" { return client.send(.toolResult(call: call, result: WireToolResult(.text(String(decoding: arguments, as: UTF8.self))))) }
             client.send(.toolResult(call: call, result: WireToolResult(.text("\(name) for \(caller == a.id ? "Ada" : "someone")\(platform.map { " on \($0)" } ?? "")"))))

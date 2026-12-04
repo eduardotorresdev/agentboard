@@ -515,6 +515,7 @@ impl<S: CoreService> CoreServer<S> {
             // shortcut: no handoff to a newer core (CoreHandoff, `adopt`): one asking is turned
             // away. Port it when a running Rust core must be replaced without ending its programs.
             CoreRequest::TakeOver {} => client.close(),
+            CoreRequest::Leave {} => client.leave(),
             CoreRequest::Run { call, executable, arguments, directory, input } => {
                 match self.answered.lock().unwrap().begin(call) {
                     Seen::Running => return,
@@ -881,6 +882,13 @@ impl CoreBoard {
         }
         link.session = session;
         link.journal = session.map(|_| Journal::default());
+    }
+
+    /// The board is going for good: its connection's end is its end.
+    fn leave(&self) {
+        let mut link = self.inner.link.lock().unwrap();
+        link.session = None;
+        link.journal = None;
     }
 
     /// Its connection ended: whether it waits to resume.
