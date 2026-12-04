@@ -115,6 +115,8 @@ pub struct Store {
     pub(crate) sampling: bool,
     pub(crate) network_address: Option<String>,
     pub(crate) reported_runners: RunnerReport,
+    /// What each board of protocol 12 was last sent, by its number (see `BoardFeed`).
+    pub(crate) feeds: Mutex<HashMap<u64, crate::board_deltas::BoardFeed>>,
 
     /// Per agent, each connected post-it as it last reached its context: name and text.
     pub(crate) delivered_post_its: HashMap<Uuid, HashMap<Uuid, (String, String)>>,
@@ -294,6 +296,7 @@ impl Orchestrator {
             sampling: false,
             network_address: None,
             reported_runners: RunnerReport::default(),
+            feeds: Mutex::default(),
             delivered_post_its: HashMap::new(),
             delivered_images: HashMap::new(),
         };
@@ -692,7 +695,47 @@ impl BoardView<'_> {
             return;
         }
         let data = event.encoded();
-        self.boards.iter().filter(|board| Some(*board) != except).for_each(|board| board.send(&data));
+        for board in self.boards.iter().filter(|board| Some(*board) != except) {
+            if board.version().unwrap_or(0) < crate::board_deltas::VERSION {
+                board.send(&data);
+            } else if matches!(event, BoardEvent::Runners(_)) {
+                self.send_runners(board);
+            } else if let Some(changed) = self.feeds.lock().unwrap().entry(board.number()).or_default().deltas.outgoing(&data) {
+                board.send(&changed);
+            }
+        }
+    }
+
+    /// The runners' report to a board of protocol 12: stats only for the runners it watches, at
+    /// most once a second (a change sooner goes out when the second is up).
+    pub(crate) fn send_runners(&self, board: &CoreBoard) {
+        let mut feeds = self.feeds.lock().unwrap();
+        let feed = feeds.entry(board.number()).or_default();
+        let since = feed.runners_sent.map_or(Duration::MAX, |sent| sent.elapsed());
+        if since < Duration::from_secs(1) {
+            if !feed.runners_due {
+                feed.runners_due = true;
+                let board = board.clone();
+                self.handle.post_after(Duration::from_secs(1) - since, move |orchestrator: &mut Orchestrator, server| {
+                    let turn = orchestrator.turn(server);
+                    if let Some(feed) = turn.feeds.lock().unwrap().get_mut(&board.number()) {
+                        feed.runners_due = false;
+                    }
+                    if turn.boards.contains(&board) {
+                        turn.send_runners(&board);
+                    }
+                });
+            }
+            return;
+        }
+        let mut report = self.reported_runners.clone();
+        report.stats.retain(|id, _| feed.watched.contains(id));
+        if feed.runners.as_ref() == Some(&report) {
+            return;
+        }
+        feed.runners = Some(report.clone());
+        feed.runners_sent = Some(std::time::Instant::now());
+        board.send(&BoardEvent::Runners(only(report)).encoded());
     }
 
     /// Why its program can't take a prompt, or none.
@@ -1028,6 +1071,7 @@ impl CoreService for Orchestrator {
     fn board_disconnected(&mut self, server: &mut CoreServer<Self>, board: &CoreBoard) {
         self.store.boards.retain(|other| other != board);
         self.store.tool_boards.retain(|other| other != board);
+        self.store.feeds.lock().unwrap().remove(&board.number());
         if self.store.streams.as_ref().is_some_and(|(serving, _, _)| serving == board) {
             self.store.streams = None;
         }
@@ -1299,6 +1343,10 @@ impl Turn<'_> {
                 board.send(&BoardEvent::StreamTicket { card, port, token }.encoded());
             }
             BoardRequest::Intent { id, intent, args } => self.intent(id, intent, args, board),
+            BoardRequest::WatchRunners(ids) => {
+                self.feeds.lock().unwrap().entry(board.number()).or_default().watched = ids.value.into_iter().collect();
+                self.send_runners(board);
+            }
         }
     }
 

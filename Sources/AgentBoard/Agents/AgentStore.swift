@@ -364,6 +364,8 @@ final class AgentStore {
             }
             begin(record, in: session, on: client)
         }
+        watchedRunners = nil
+        watchShownRunners()
         onRunnersChange?()
     }
 
@@ -785,12 +787,28 @@ final class AgentStore {
     func observe(_ id: UUID, by viewer: AnyObject, onChange: @escaping () -> Void = {}) {
         viewers[id, default: [:]][ObjectIdentifier(viewer)] = onChange
         sessions[id]?.isObserved = true
+        watchShownRunners()
     }
 
     func stopObserving(_ id: UUID, by viewer: AnyObject) {
         viewers[id]?[ObjectIdentifier(viewer)] = nil
         if viewers[id]?.isEmpty == true { viewers[id] = nil }
         sessions[id]?.isObserved = viewers[id] != nil
+        watchShownRunners()
+    }
+
+    /// The runners the core sent stats for last (protocol 12); nil until told on this connection.
+    @ObservationIgnored private var watchedRunners: Set<UUID>?
+
+    /// Tells the core which runners to send stats for: every one in a worktree a board shows,
+    /// so the links of one off screen keep working.
+    private func watchShownRunners() {
+        guard let client = link.client, client.version >= 12 else { return }
+        let worktrees = Set(viewers.keys.compactMap { record($0)?.worktree })
+        let watched = Set(agents.filter { $0.runner != nil && worktrees.contains($0.worktree) }.map(\.id))
+        guard watched != watchedRunners else { return }
+        watchedRunners = watched
+        client.send(.watchRunners(Array(watched)))
     }
 
     // MARK: Attention

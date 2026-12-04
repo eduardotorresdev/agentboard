@@ -160,11 +160,12 @@ fn requests_encode_as_swift_does() {
         "createProject", "createProject_clone", "createWorktree", "addFileTree", "updateFileTree", "removeFileTree", "setImageGroup", "setImageGroup_new", "removeImageGroup",
         "setSketch", "removeSketches", "intent_worktree.list", "intent_worktree.check", "intent_worktree.create", "intent_worktree.remove",
         "intent_worktree.pendingWork", "intent_git.status", "intent_git.pull", "intent_git.commitAndPush", "intent_fs.list", "intent_fs.stat", "intent_fs.read",
-        "intent_fs.write", "intent_media.get",
+        "intent_fs.write", "intent_media.get", "watchRunners",
     ];
     let requests: Vec<BoardRequest> = names.iter().map(|name| round_trip(&format!("request_{name}"))).collect();
     let at = |name: &str| names.iter().position(|each| *each == name).unwrap();
     assert_eq!(requests[at("setSketch")], BoardRequest::SetSketch(only(sketch())));
+    assert_eq!(requests[at("watchRunners")], BoardRequest::WatchRunners(only(vec![id(2), id(4)])));
     assert_eq!(requests[at("removeSketches")], BoardRequest::RemoveSketches(only(vec![id(7), id(6)])));
     assert_eq!(requests[at("setImageGroup")], BoardRequest::SetImageGroup(only(group())));
     let intent = |name: &str| match &requests[at(&format!("intent_{name}"))] {
@@ -356,4 +357,32 @@ fn a_database_round_trips() {
     assert_eq!(database_copy.connections().unwrap(), lines()[1..]);
     // The file for Swift is as the first block left it.
     database.save_connections(&lines()).unwrap();
+}
+
+fn fixture(name: &str) -> Vec<u8> {
+    std::fs::read(folder().join(format!("{name}.json"))).unwrap()
+}
+
+fn json(data: &[u8]) -> Value {
+    serde_json::from_slice(data).unwrap()
+}
+
+#[test]
+fn deltas_are_what_swift_sends_and_come_back_whole() {
+    use orchestration::board_deltas::BoardDeltas;
+    let (mut core, mut board) = (BoardDeltas::default(), BoardDeltas::default());
+    let (first, next) = (fixture("event_connections"), fixture("event_connections_next"));
+    assert_eq!(core.outgoing(&first).as_deref(), Some(&first[..]));
+    board.incoming(&first);
+    let delta = core.outgoing(&next).unwrap();
+    assert!(same(&json(&delta), &json(&fixture("event_delta_connections"))), "{:#}", json(&delta));
+    let whole = board.incoming(&delta);
+    assert_eq!(whole.len(), 1);
+    assert!(same(&json(&whole[0]), &json(&next)));
+    let _: BoardEvent = serde_json::from_slice(&whole[0]).unwrap();
+
+    let removed = core.outgoing(&fixture("event_cardRemoved")).unwrap();
+    assert!(same(&json(&removed), &json(&fixture("event_delta_cards"))));
+    let back = board.incoming(&removed);
+    assert_eq!(serde_json::from_slice::<BoardEvent>(&back[0]).unwrap(), BoardEvent::CardRemoved(only(id(2))));
 }

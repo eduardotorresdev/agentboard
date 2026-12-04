@@ -709,6 +709,8 @@ impl std::hash::Hash for CoreBoard {
     }
 }
 
+const FRAME: std::time::Duration = std::time::Duration::from_millis(5);
+
 /// A session on the core and the boards mirroring it. Output is fanned out from the session's
 /// thread, so the subscriber list has its own lock (taken inside the terminal's, never around it).
 struct Hosted {
@@ -721,6 +723,9 @@ struct Hosted {
 struct Subscribers {
     subscribers: HashMap<u64, CoreBoard>,
     observers: HashSet<u64>,
+    /// Output waiting for its frame, per board of protocol 12, and whether a flush is due.
+    pending: HashMap<u64, Vec<u8>>,
+    flushing: bool,
     /// Called once the program has ended (set by `close_session`).
     on_ended: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -761,6 +766,7 @@ impl Hosted {
         let observed = {
             let mut locked = self.lock.lock().unwrap();
             locked.subscribers.remove(&client.number());
+            locked.pending.remove(&client.number());
             locked.observers.remove(&client.number());
             !locked.observers.is_empty()
         };
@@ -771,6 +777,7 @@ impl Hosted {
         {
             let mut locked = self.lock.lock().unwrap();
             locked.subscribers.clear();
+            locked.pending.clear();
             locked.observers.clear();
         }
         self.session.set_observed(false);
@@ -796,14 +803,48 @@ impl Hosted {
 
     /// Called with the terminal locked: each board's socket takes the bytes or queues them,
     /// without waiting.
-    fn broadcast(&self, bytes: &[u8]) {
-        for client in self.lock.lock().unwrap().subscribers.values() {
-            client.inner.socket.send_to(FrameKind::Data, self.id, bytes);
+    /// Boards of protocol 12 get it in frames of `FRAME` instead: fewer messages, the same feel.
+    fn broadcast(self: &Arc<Self>, bytes: &[u8]) {
+        let schedule = {
+            let mut locked = self.lock.lock().unwrap();
+            let locked = &mut *locked;
+            for (number, client) in &locked.subscribers {
+                if client.version().unwrap_or(0) >= 12 {
+                    locked.pending.entry(*number).or_default().extend_from_slice(bytes);
+                } else {
+                    client.inner.socket.send_to(FrameKind::Data, self.id, bytes);
+                }
+            }
+            let schedule = !locked.pending.is_empty() && !locked.flushing;
+            locked.flushing |= schedule;
+            schedule
+        };
+        if schedule {
+            let weak = Arc::downgrade(self);
+            std::thread::spawn(move || {
+                std::thread::sleep(FRAME);
+                if let Some(hosted) = weak.upgrade() {
+                    hosted.flush();
+                }
+            });
+        }
+    }
+
+    /// Sends the output waiting, under the lock, so nothing sent after can overtake it.
+    fn flush(&self) {
+        let mut locked = self.lock.lock().unwrap();
+        locked.flushing = false;
+        for (number, bytes) in std::mem::take(&mut locked.pending) {
+            if let Some(client) = locked.subscribers.get(&number) {
+                client.inner.socket.send_to(FrameKind::Data, self.id, &bytes);
+            }
         }
     }
 
     fn send(&self, event: &CoreEvent) {
         let Ok(json) = serde_json::to_vec(event) else { return };
+        // A status after output (an exit) must not overtake it.
+        self.flush();
         for client in self.lock.lock().unwrap().subscribers.values() {
             client.inner.socket.send(FrameKind::Control, &json);
         }

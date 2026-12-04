@@ -198,7 +198,7 @@ struct OrchestratorTests {
         let a = agent("Ada", in: folder)
         let client = try await board(core)
         let inbox = Inbox()
-        client.onService { data in if let event = BoardEvent(data) { inbox.add(event) } }
+        client.onBoardEvent { event in inbox.add(event) }
         client.send(.addCard(a))
         client.send(.open(id: a.id, cols: 80, rows: 24, start: true))
         try await waitUntil { core.screen(a.id).contains("ready") }
@@ -226,8 +226,8 @@ struct OrchestratorTests {
         defer { Task { @MainActor in core.stop() } }
         let mac = try await board(core), phone = try await board(core)
         let macInbox = Inbox(), phoneInbox = Inbox()
-        mac.onService { data in if let event = BoardEvent(data) { macInbox.add(event) } }
-        phone.onService { data in if let event = BoardEvent(data) { phoneInbox.add(event) } }
+        mac.onBoardEvent { event in macInbox.add(event) }
+        phone.onBoardEvent { event in phoneInbox.add(event) }
         let card = UUID()
         func tickets(_ inbox: Inbox) -> [(Int?, String?)] {
             inbox.events.compactMap { event -> (Int?, String?)? in
@@ -260,8 +260,8 @@ struct OrchestratorTests {
         let folder = await MainActor.run { core.folder }
         let mac = try await board(core), phone = try await board(core)
         let macInbox = Inbox(), phoneInbox = Inbox()
-        mac.onService { data in if let event = BoardEvent(data) { macInbox.add(event) } }
-        phone.onService { data in if let event = BoardEvent(data) { phoneInbox.add(event) } }
+        mac.onBoardEvent { event in macInbox.add(event) }
+        phone.onBoardEvent { event in phoneInbox.add(event) }
         let browser = ElementInfo(id: UUID(), name: "Desktop", kind: "browser", detail: nil, worktree: folder.path,
                                   frame: CGRect(x: 0, y: 0, width: 700, height: 500))
         func listed(_ inbox: Inbox) -> [[UUID]] {
@@ -290,8 +290,8 @@ struct OrchestratorTests {
         let phone = try await board(core)
         let mac = try await board(core)
         let macInbox = Inbox(), phoneInbox = Inbox()
-        mac.onService { data in if let event = BoardEvent(data) { macInbox.add(event) } }
-        phone.onService { data in if let event = BoardEvent(data) { phoneInbox.add(event) } }
+        mac.onBoardEvent { event in macInbox.add(event) }
+        phone.onBoardEvent { event in phoneInbox.add(event) }
         let a = agent("Ada", in: folder)
         mac.send(.addCard(a))
         mac.send(.elements([]))
@@ -318,7 +318,7 @@ struct OrchestratorTests {
         let a = agent("Ada", in: folder), b = agent("Bea", in: folder)
         let client = try await board(core)
         let inbox = Inbox()
-        client.onService { data in if let event = BoardEvent(data) { inbox.add(event) } }
+        client.onBoardEvent { event in inbox.add(event) }
         for card in [a, b] {
             client.send(.addCard(card))
             client.send(.open(id: card.id, cols: 80, rows: 24, start: true))
@@ -463,7 +463,7 @@ struct OrchestratorTests {
         let a = agent("Ada", in: folder)
         let client = try await board(core)
         let inbox = Inbox()
-        client.onService { data in if let event = BoardEvent(data) { inbox.add(event) } }
+        client.onBoardEvent { event in inbox.add(event) }
         client.send(.addCard(a))
         try await waitUntil { core.card(named: "Ada") != nil }
         func queue() -> [AttentionRequest] {
@@ -701,7 +701,7 @@ struct OrchestratorTests {
         let postIt = PostItRecord(id: UUID(), worktree: folder.path, name: "Post-it", frame: CGRect(origin: .zero, size: PostItRecord.size))
         let client = try await board(core)
         let inbox = Inbox()
-        client.onService { data in if let event = BoardEvent(data) { inbox.add(event) } }
+        client.onBoardEvent { event in inbox.add(event) }
         for card in [a, b, c] { client.send(.addCard(card)) }
         client.send(.addPostIt(postIt))
         client.send(.connect(Connection(a: a.id, b: postIt.id)))

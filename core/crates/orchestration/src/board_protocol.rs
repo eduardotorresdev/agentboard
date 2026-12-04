@@ -116,6 +116,9 @@ pub enum BoardRequest {
     /// Asks the core to do `intent` (docs/bus.md, "Intents") where the files are: answered to
     /// this board alone with `answer`. Version 11.
     Intent { id: Uuid, intent: String, args: IntentArgs },
+    /// The runners this board shows: from then on `runners` carries stats for these alone, at
+    /// most once a second. Version 12.
+    WatchRunners(Unlabelled<Vec<Uuid>>),
 }
 
 /// Core → board.

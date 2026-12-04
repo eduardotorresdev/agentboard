@@ -79,7 +79,7 @@ private func scratch() throws -> URL {
     await MainActor.run { core.orchestrator.projectsFolder = root.appendingPathComponent("projects") }
     let client = try await board(core)
     let inbox = Inbox()
-    client.onService { data in if let event = BoardEvent(data) { inbox.add(event) } }
+    client.onBoardEvent { event in inbox.add(event) }
     func answer(_ request: UUID) -> (path: String?, error: String?)? {
         inbox.events.lazy.compactMap { event -> (path: String?, error: String?)? in
             if case .created(request, let path, let error) = event { (path, error) } else { nil }
