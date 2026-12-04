@@ -1,0 +1,10 @@
+{
+  "description" : "One terminal frame, one-byte length.",
+  "frames" : [
+    {
+      "flags" : 0,
+      "lane" : 1,
+      "payload_hex" : "6c730d"
+    }
+  ]
+}

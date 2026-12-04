@@ -84,5 +84,4 @@ struct SimulatorTests {
     }
 }
 
-()
 

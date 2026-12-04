@@ -1,0 +1,10 @@
+{
+  "description" : "An unknown lane (0x7f) and an unknown flag bit (0x08) are dropped; the line keeps the terminal frame after them.",
+  "frames" : [
+    {
+      "flags" : 0,
+      "lane" : 1,
+      "payload_hex" : "6b"
+    }
+  ]
+}

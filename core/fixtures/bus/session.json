@@ -1,0 +1,14 @@
+{
+  "channel_key_hex" : "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "description" : "Session key = HKDF-SHA256(channel key, no salt, info \"agentboard bus session\", 32 bytes); proof = base64 HMAC-SHA256(session key, UTF-8 session id). The .bin is the join message on control.",
+  "frames" : [
+    {
+      "flags" : 0,
+      "lane" : 3,
+      "payload_hex" : "7b226a6f696e223a7b2270726f6f66223a2266336f4f664f73575c2f39446368754957307a7a5439325a3434694e6668534c63694d6c43774977744441673d222c2273657373696f6e223a2236463143324239412d304433452d344635412d384237432d394430453146324133423443227d7d"
+    }
+  ],
+  "proof" : "f3oOfOsW\/9DchuIW0zzT92Z44iNfhSLciMlCwIwtDAg=",
+  "session" : "6F1C2B9A-0D3E-4F5A-8B7C-9D0E1F2A3B4C",
+  "session_key_hex" : "bc3152b84b4dd9b5d76c8682715fe4e15efc3bb953665e6b834519fe8433900e"
+}

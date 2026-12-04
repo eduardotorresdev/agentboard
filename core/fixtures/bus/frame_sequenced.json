@@ -1,0 +1,11 @@
+{
+  "description" : "A control event with flag bit 2: u64 BE sequence 42, then JSON.",
+  "frames" : [
+    {
+      "flags" : 4,
+      "lane" : 3,
+      "payload_hex" : "000000000000002a7b226576656e74223a2278227d"
+    }
+  ],
+  "sequence" : 42
+}
