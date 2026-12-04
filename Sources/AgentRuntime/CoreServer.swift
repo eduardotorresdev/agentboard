@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -70,6 +71,11 @@ public final class CoreServer: @unchecked Sendable {
     public var onSessionStatus: ((UUID, SessionStatus) -> Void)?
     /// The protocol versions this core speaks (another build's, in tests).
     public var versions = CoreProtocol.versions
+    /// Sent in protocol 13 welcomes: a background line proves it belongs to a board with a key derived from it.
+    private let lineKey = SymmetricKey(size: .bits256)
+    private func welcomeLineKey(_ agreed: Int) -> String? {
+        agreed >= 13 ? lineKey.withUnsafeBytes { Data($0) }.base64EncodedString() : nil
+    }
     /// The lock file that makes this the only core on the socket, handed to a newer core with
     /// the rest. None, and no handing over.
     public var lock: Int32 = -1
@@ -257,7 +263,7 @@ public final class CoreServer: @unchecked Sendable {
             }
             if agreed >= 12, let resume, let away = clients.values.first(where: { $0 !== client && $0.session == resume.session }) {
                 let welcome = CoreEvent.welcome(version: agreed, oldest: versions.oldest, sessions: sessions.mapValues(\.session.status),
-                                                service: nil, session: resume.session, resumed: true)
+                                                service: nil, session: resume.session, resumed: true, lineKey: welcomeLineKey(agreed))
                 if away.version == agreed, let socket = client.socket, away.resume(on: socket, after: resume.seq, welcome: welcome) {
                     clients[ObjectIdentifier(client)] = nil
                     bind(socket, to: away)
@@ -274,7 +280,7 @@ public final class CoreServer: @unchecked Sendable {
             let state = service.flatMap { service in MainActor.assumeIsolated { service.boardConnected(client) } }
             let session = agreed >= 12 ? UUID() : nil
             client.welcome(CoreEvent.welcome(version: agreed, oldest: versions.oldest, sessions: sessions.mapValues(\.session.status),
-                                             service: state, session: session), session: session)
+                                             service: state, session: session, lineKey: welcomeLineKey(agreed)), session: session)
         case .start(let id, let spec, let cols, let rows):
             let hosted: Hosted
             if let existing = sessions[id] {
@@ -331,6 +337,12 @@ public final class CoreServer: @unchecked Sendable {
             handOff(to: client)
         case .leave:
             client.leave()
+        case .join(let session, let proof):
+            let key = BusSession.key(channelKey: lineKey)
+            guard let id = UUID(uuidString: session), clients.values.contains(where: { $0.session == id }),
+                  BusSession.verify(proof: proof, sessionKey: key, session: session) else { return client.socket?.close() ?? () }
+            // A background line: it runs programs for its board and is answered on itself.
+            client.version = CoreProtocol.version
         case .run(let call, let executable, let arguments, let directory, let input):
             switch answered.begin(call) {
             case .running: return
@@ -619,9 +631,15 @@ public final class CoreBoard: Hashable, @unchecked Sendable {
     func welcome(_ event: CoreEvent, session: UUID?) {
         lock.withLock {
             _socket?.send(event)
+            if let _socket { Self.upgradeAfter(event, on: _socket) }
             _session = session
             if session != nil { journal = Journal() }
         }
+    }
+
+    /// A welcome with `lineKey` is the last old frame: bus frames follow, both ways.
+    private static func upgradeAfter(_ welcome: CoreEvent, on socket: CoreSocket) {
+        if case .welcome(_, _, _, _, _, _, .some) = welcome { socket.upgrade(background: false) }
     }
 
     /// The board is going for good: its connection's end is its end.
@@ -648,6 +666,7 @@ public final class CoreBoard: Hashable, @unchecked Sendable {
             synced = []
             liveness = Liveness(now: MonotonicClock.now())
             socket.send(welcome)
+            Self.upgradeAfter(welcome, on: socket)
             for event in missed { socket.send(.sequenced, Journal.wrap(event.seq, event.kind, event.payload)) }
             old?.close()
             return true

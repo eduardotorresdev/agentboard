@@ -123,6 +123,8 @@ pub struct CoreServer<S: CoreService = ()> {
     answered: Arc<Mutex<Answers<CoreEvent>>>,
     /// How long a board on protocol 12 that went away is kept, events and all, for it to resume.
     pub resume_window: Duration,
+    /// Sent in protocol 13 welcomes: a background line proves it belongs to a board with a key derived from it.
+    line_key: [u8; 32],
 }
 
 pub type RunSandbox = std::sync::Arc<dyn Fn(&str, String, Vec<String>, Option<&str>) -> (String, Vec<String>) + Send + Sync>;
@@ -154,7 +156,14 @@ impl<S: CoreService> CoreServer<S> {
             run_sandbox: None,
             answered: Arc::default(),
             resume_window: Duration::from_secs_f64(Journal::AGE),
+            line_key: random_key(),
         }
+    }
+
+    /// The welcome's `lineKey`, from protocol 13.
+    fn line_key(&self, agreed: i64) -> Option<String> {
+        use base64::Engine;
+        (agreed >= 13).then(|| base64::engine::general_purpose::STANDARD.encode(self.line_key))
     }
 
     pub fn handle(&self) -> CoreHandle<S> {
@@ -410,7 +419,7 @@ impl<S: CoreService> CoreServer<S> {
                 let sessions: Vec<_> = self.sessions.iter().map(|(id, hosted)| (*id, hosted.session.status())).collect();
                 let away = resume.as_ref().filter(|_| agreed >= 12).and_then(|resume| self.clients.iter().find(|(other, board)| **other != key && board.session() == Some(resume.session)).map(|(other, board)| (*other, board.clone())));
                 if let (Some(resume), Some((old_key, away))) = (resume, away) {
-                    let welcome = CoreEvent::Welcome { version: agreed, oldest: Some(self.versions.oldest), sessions: sessions.clone(), service: None, session: Some(resume.session), resumed: Some(true), line_key: None };
+                    let welcome = CoreEvent::Welcome { version: agreed, oldest: Some(self.versions.oldest), sessions: sessions.clone(), service: None, session: Some(resume.session), resumed: Some(true), line_key: self.line_key(agreed) };
                     if let Some(socket) = client.socket().filter(|_| away.version() == Some(agreed)) {
                         if away.resume(socket, resume.seq, &welcome) {
                             // The board's frames come under this connection's key from now on.
@@ -430,7 +439,7 @@ impl<S: CoreService> CoreServer<S> {
                 (self.on_log)(&format!("board {} connected, protocol {agreed}", client.number()));
                 let state = self.with_service(|service, server| service.board_connected(server, client));
                 let session = (agreed >= 12).then(Uuid::new);
-                client.welcome(&CoreEvent::Welcome { version: agreed, oldest: Some(self.versions.oldest), sessions, service: state.map(Data), session, resumed: None, line_key: None }, session);
+                client.welcome(&CoreEvent::Welcome { version: agreed, oldest: Some(self.versions.oldest), sessions, service: state.map(Data), session, resumed: None, line_key: self.line_key(agreed) }, session);
             }
             CoreRequest::Start { id, spec, cols, rows } => {
                 let (cols, rows) = (size(cols), size(rows));
@@ -515,8 +524,15 @@ impl<S: CoreService> CoreServer<S> {
             // shortcut: no handoff to a newer core (CoreHandoff, `adopt`): one asking is turned
             // away. Port it when a running Rust core must be replaced without ending its programs.
             CoreRequest::TakeOver {} => client.close(),
-            // shortcut: the core hands out no lineKey yet, so no join can be proven and it is refused; verify with bus::verify_join_proof once it does.
-            CoreRequest::Join { .. } => client.close(),
+            CoreRequest::Join { session, proof } => {
+                let key = bus::session_key(&self.line_key);
+                let known = Uuid::parse(&session).is_some_and(|id| self.clients.values().any(|board| board.session() == Some(id)));
+                if !known || !bus::verify_join_proof(&key, &session, &proof) {
+                    return client.close();
+                }
+                // A background line: it runs programs for its board and is answered on itself.
+                client.inner.version.store(core_protocol::VERSION, Ordering::Relaxed);
+            }
             CoreRequest::Leave {} => client.leave(),
             CoreRequest::Run { call, executable, arguments, directory, input } => {
                 match self.answered.lock().unwrap().begin(call) {
@@ -881,6 +897,7 @@ impl CoreBoard {
         let mut link = self.inner.link.lock().unwrap();
         if let Some(socket) = &link.socket {
             socket.send_message(event);
+            upgrade_after(socket, event);
         }
         link.session = session;
         link.journal = session.map(|_| Journal::default());
@@ -907,6 +924,7 @@ impl CoreBoard {
         let mut link = self.inner.link.lock().unwrap();
         let Some(missed) = link.journal.as_mut().and_then(|journal| journal.since(seq, core_resume::now())) else { return false };
         socket.send_message(welcome);
+        upgrade_after(&socket, welcome);
         for (seq, kind, payload) in missed {
             socket.send(FrameKind::Sequenced, &core_resume::wrap(seq, kind, &payload));
         }
@@ -1129,4 +1147,17 @@ mod tests {
         assert_eq!(read_to_limit(endless).len(), RUN_OUTPUT_LIMIT);
         assert_eq!(read_to_limit(&b"short"[..]), b"short");
     }
+}
+
+/// A welcome with `lineKey` is the last old frame: bus frames follow, both ways.
+fn upgrade_after(socket: &CoreSocket, welcome: &CoreEvent) {
+    if matches!(welcome, CoreEvent::Welcome { line_key: Some(_), .. }) {
+        socket.upgrade(false);
+    }
+}
+
+fn random_key() -> [u8; 32] {
+    let mut key = [0u8; 32];
+    std::fs::File::open("/dev/urandom").and_then(|mut random| random.read_exact(&mut key)).expect("no /dev/urandom");
+    key
 }

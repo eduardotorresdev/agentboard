@@ -312,7 +312,7 @@ impl CoreSocket {
                     Ok(count) if count > 0 => {
                         // An old frame starts with its length's high byte, 0; a background line with a
                         // `control` frame, its `join`.
-                        if std::mem::take(&mut first) && buffer[0] == Lane::Control as u8 {
+                        if std::mem::take(&mut first) && buffer[0] == Lane::Control as u8 && reader.inner.mode.load(Ordering::SeqCst) == OLD {
                             reader.upgrade(true);
                         }
                         if bus.is_none() {
@@ -553,5 +553,27 @@ mod tests {
         let largest = (MAXIMUM_FRAME as u32).to_be_bytes();
         assert_eq!(FrameParser::default().push(&[&largest[..], &[1]].concat(), &mut |_, _| calls += 1), Ok(()));
         assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn bus_lines_carry_messages_whole_both_ways() {
+        for background in [false, true] {
+            let (left, right) = UnixStream::pair().unwrap();
+            let (left, right) = (CoreSocket::new(left), CoreSocket::new(right));
+            left.upgrade(background);
+            right.upgrade(background);
+            let (sent, got) = std::sync::mpsc::channel();
+            right.start(move |kind, payload| sent.send((kind, payload.to_vec())).unwrap(), || {});
+            left.start(|_, _| {}, || {});
+            // Larger than a stream's first credit and than one frame: it needs chunks, and credit, to arrive.
+            let big: Vec<u8> = (0..700_000u32).map(|n| (n % 251) as u8).collect();
+            left.send(FrameKind::Control, b"{\"leave\":{}}");
+            left.send(FrameKind::Snapshot, &big);
+            left.send(FrameKind::Data, b"tail");
+            let wait = std::time::Duration::from_secs(5);
+            assert_eq!(got.recv_timeout(wait).unwrap(), (FrameKind::Control, b"{\"leave\":{}}".to_vec()), "background {background}");
+            assert_eq!(got.recv_timeout(wait).unwrap(), (FrameKind::Snapshot, big), "background {background}");
+            assert_eq!(got.recv_timeout(wait).unwrap(), (FrameKind::Data, b"tail".to_vec()), "background {background}");
+        }
     }
 }

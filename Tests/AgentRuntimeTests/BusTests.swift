@@ -188,4 +188,33 @@ struct BusTests {
             "frames": [describe(BusFrame(lane: .control, payload: join))],
         ])
     }
+
+    /// Both lines carry messages whole: interactive split across frames on their lanes, background as
+    /// `bulk` streams larger than the first credit (so credit has to come back for them to finish).
+    @Test(arguments: [false, true]) func coreSocketsCarryMessagesOverBusLines(background: Bool) throws {
+        var fds: [Int32] = [0, 0]
+        #expect(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
+        let queue = DispatchQueue(label: "bus-test")
+        let (left, right) = (CoreSocket(fd: fds[0], queue: queue), CoreSocket(fd: fds[1], queue: queue))
+        left.upgrade(background: background)
+        right.upgrade(background: background)
+        let lock = NSLock()
+        var got: [(FrameKind, [UInt8])] = []
+        right.onFrame = { kind, payload in lock.withLock { got.append((kind, Array(payload))) } }
+        left.start()
+        right.start()
+        let big = Array(Self.bytes(700_000))
+        left.send(.control, Array("{}".utf8))
+        left.send(.snapshot, big)
+        left.send(.data, Array("tail".utf8))
+        let deadline = Date().addingTimeInterval(5)
+        while lock.withLock({ got.count }) < 3, Date() < deadline { usleep(10_000) }
+        let received = lock.withLock { got }
+        try #require(received.count == 3)
+        #expect(received[0].0 == .control && received[0].1 == Array("{}".utf8))
+        #expect(received[1].0 == .snapshot && received[1].1 == big)
+        #expect(received[2].0 == .data && received[2].1 == Array("tail".utf8))
+        left.close()
+        right.close()
+    }
 }

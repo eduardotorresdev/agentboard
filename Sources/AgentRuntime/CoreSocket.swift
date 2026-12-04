@@ -18,6 +18,20 @@ final class CoreSocket: @unchecked Sendable {
     /// A peer that stops reading is dropped once this much is waiting for it.
     private static let outboxLimit = 64 * 1024 * 1024
 
+    /// What the line speaks: old frames, or bus frames (docs/bus.md "Framing") from protocol 13.
+    private enum Mode { case old, interactive, background }
+    private var mode = Mode.old
+    /// Writing side of bus mode, under `lock`.
+    private let zstdOut = BusZstd()
+    private var scheduler = BusScheduler()
+    private var nextStream: UInt32 = 0
+    /// Reading side of bus mode, on `queue`.
+    private let zstdIn = BusZstd()
+    private var busInbox = Data()
+    private var partial: [BusLane: Data] = [:]
+    private var assembler = BusStream.Assembler()
+    private var sniffed = false
+
     /// Called on `queue` with each frame.
     var onFrame: ((FrameKind, ArraySlice<UInt8>) -> Void)?
     /// Called on `queue` once, when the connection ends for any reason.
@@ -68,12 +82,71 @@ final class CoreSocket: @unchecked Sendable {
         let flush = lock.withLock { () -> Bool in
             guard !closed else { return false }
             let wasEmpty = outbox.count == outboxStart
+            if mode != .old {
+                busMessage(Data([kind.rawValue]) + Data(prefix) + Data(payload))
+                return wasEmpty
+            }
             outbox.append(contentsOf: [UInt8(length >> 24), UInt8(length >> 16 & 0xFF), UInt8(length >> 8 & 0xFF), UInt8(length & 0xFF), kind.rawValue])
             outbox.append(contentsOf: prefix)
             outbox.append(contentsOf: payload)
             return wasEmpty
         }
         if flush { queue.async { [self] in self.flush() } }
+    }
+
+    /// From now on this side writes and reads bus frames: right after a welcome with `lineKey`, or on a
+    /// background line from its first byte.
+    func upgrade(background: Bool) {
+        lock.withLock { mode = background ? .background : .interactive }
+    }
+
+    /// A bus-level JSON message on `control` (`join`, `credit`), as it is.
+    func sendLineControl(_ json: Data) {
+        withOutbox { appendFrame(BusFrame(lane: .control, flags: .last, payload: json)) }
+    }
+
+    private func withOutbox(_ body: () -> Void) {
+        let flush = lock.withLock { () -> Bool in
+            guard !closed else { return false }
+            let wasEmpty = outbox.count == outboxStart
+            body()
+            return wasEmpty && outbox.count > outboxStart
+        }
+        if flush { queue.async { [self] in self.flush() } }
+    }
+
+    /// Under `lock`. A message is its kind byte, then its payload. Interactive: on its kind's lane in frames
+    /// of at most 64 KiB, the last flagged, in the order sent (no reordering across lanes: a `terminalOffset`
+    /// must stay before its snapshot). Background: a stream on `bulk`, within the credit its receiver grants.
+    private func busMessage(_ message: Data) {
+        if mode == .background {
+            nextStream &+= 1
+            BusStream.chunks(stream: nextStream, lane: .bulk, data: message).forEach { scheduler.enqueue($0) }
+            return pump()
+        }
+        let lane: BusLane = switch FrameKind(rawValue: message[message.startIndex]) {
+        case .data, .snapshot: .terminal
+        case .status: .status
+        default: .control
+        }
+        var offset = message.startIndex
+        repeat {
+            let end = min(offset + BusFrame.maxPayload, message.endIndex)
+            appendFrame(BusFrame(lane: lane, flags: end == message.endIndex ? .last : [], payload: Data(message[offset..<end])))
+            offset = end
+        } while offset < message.endIndex
+    }
+
+    /// Under `lock`: writes out the chunks the credit allows.
+    private func pump() {
+        while let frame = scheduler.next() {
+            if frame.flags.contains(.last), let id = BusStream.id(of: frame) { scheduler.close(stream: id) }
+            appendFrame(frame)
+        }
+    }
+
+    private func appendFrame(_ frame: BusFrame) {
+        outbox.append(contentsOf: zstdOut.compress(frame).encoded())
     }
 
     func close() {
@@ -150,6 +223,12 @@ final class CoreSocket: @unchecked Sendable {
     }
 
     private func parseFrames() {
+        // An old frame starts with its length's high byte, 0; a background line with a `control` frame, its `join`.
+        if !sniffed, inboxStart < inbox.count {
+            sniffed = true
+            if inbox[inboxStart] == BusLane.control.rawValue, lock.withLock({ mode == .old }) { upgrade(background: true) }
+        }
+        if lock.withLock({ mode != .old }) { return parseBus() }
         while inbox.count - inboxStart >= 5 {
             let length = Int(inbox[inboxStart]) << 24 | Int(inbox[inboxStart + 1]) << 16 | Int(inbox[inboxStart + 2]) << 8 | Int(inbox[inboxStart + 3])
             guard length >= 1, length <= CoreProtocol.maximumFrame else { return shutDown() }
@@ -159,6 +238,8 @@ final class CoreSocket: @unchecked Sendable {
             inboxStart += 4 + length
             if let kind { onFrame?(kind, payload) }
             if closed { return }
+            // The welcome that switched the line: what follows it is bus frames.
+            if lock.withLock({ mode != .old }) { return parseBus() }
         }
         if inboxStart == inbox.count {
             inbox.removeAll(keepingCapacity: inbox.count < 1024 * 1024)
@@ -167,6 +248,50 @@ final class CoreSocket: @unchecked Sendable {
             inbox.removeFirst(inboxStart)
             inboxStart = 0
         }
+    }
+
+    private func parseBus() {
+        if inboxStart < inbox.count { busInbox.append(contentsOf: inbox[inboxStart...]) }
+        inbox.removeAll()
+        inboxStart = 0
+        let background = lock.withLock { mode == .background }
+        do {
+            while let raw = try BusFrame.next(in: &busInbox) {
+                let frame = try zstdIn.decompress(raw)
+                if !frame.lane.isInteractive {
+                    guard let id = BusStream.id(of: frame) else { continue }
+                    // shortcut: a stream's size is not capped while it arrives; the peer is the authenticated core or board.
+                    if let (_, message) = assembler.receive(frame) {
+                        deliver(message)
+                    } else if !frame.flags.contains(.last) {
+                        sendLineControl(BusStream.creditMessage(stream: id, bytes: frame.payload.count - BusStream.headerSize))
+                    }
+                } else if background, frame.lane == .control {
+                    // Bus-level JSON: credit for this side's streams, or the `join` that opens the line.
+                    if let object = try? JSONSerialization.jsonObject(with: frame.payload) as? [String: Any],
+                       let credit = object["credit"] as? [String: Any], let stream = credit["stream"] as? Int, let bytes = credit["bytes"] as? Int {
+                        withOutbox {
+                            scheduler.grant(stream: UInt32(truncatingIfNeeded: stream), bytes: bytes)
+                            pump()
+                        }
+                    } else {
+                        onFrame?(.control, Array(frame.payload)[...])
+                    }
+                } else {
+                    partial[frame.lane, default: Data()].append(frame.payload)
+                    guard partial[frame.lane]!.count <= CoreProtocol.maximumFrame else { return shutDown() }
+                    if frame.flags.contains(.last) { deliver(partial.removeValue(forKey: frame.lane)!) }
+                }
+                if closed { return }
+            }
+        } catch {
+            shutDown()
+        }
+    }
+
+    private func deliver(_ message: Data) {
+        guard let first = message.first, let kind = FrameKind(rawValue: first) else { return }
+        onFrame?(kind, Array(message.dropFirst())[...])
     }
 
     private func shutDown() {
