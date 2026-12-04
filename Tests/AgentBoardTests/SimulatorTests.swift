@@ -83,6 +83,3 @@ struct SimulatorTests {
         #expect(try database.simulators().isEmpty)
     }
 }
-
-()
-
