@@ -13,7 +13,8 @@ public enum HostChannel {
     /// What a channel carries: the host's core, a port on the host's loopback, or the host's
     /// list of boards (see "Board identity" in docs/hosts.md).
     public enum Carrying: Sendable {
-        case core, tcp(port: UInt16), boards, vault
+        /// `bus`: boards, vault and ports at once, as lanes (`HostBus`); asked for by `open` itself.
+        case core, tcp(port: UInt16), boards, vault, bus
 
         /// What a trusted board says after the host's verdict.
         var text: String {
@@ -22,6 +23,7 @@ public enum HostChannel {
             case .tcp(let port): "tcp:\(port)"
             case .boards: "boards"
             case .vault: "vault"
+            case .bus: "bus"
             }
         }
     }
@@ -118,6 +120,18 @@ public enum HostChannel {
     /// closed, their tickets wasted. `ticket` gives one ticket, asked once per attempt that needs it.
     static func open(host: HostRecord, hostKey: Data, board: Board, carrying: Carrying, transports: [HostTransport], timeout: Double,
                      took: ((String) -> Void)?, ticket: @escaping @Sendable () -> Data?) -> Opened {
+        // Boards, vault and ports ride lanes of one `bus` channel; a host too old for it, a channel each.
+        switch carrying {
+        case .boards, .vault, .tcp:
+            let key = "\(host.id) \(hostKey.base64EncodedString())"
+            if let opened = HostBus.carry(carrying, key: key, open: {
+                Self.open(host: host, hostKey: hostKey, board: board, carrying: .bus, transports: transports, timeout: timeout, took: nil, ticket: ticket)
+            }) {
+                return opened
+            }
+        case .core, .bus:
+            break
+        }
         guard let identity = try? Curve25519.Signing.PublicKey(rawRepresentation: hostKey) else { return .failed }
         let kind = Data(carrying.text.utf8)
         var ready: [HostTransport] = []

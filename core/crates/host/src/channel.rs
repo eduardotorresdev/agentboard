@@ -139,6 +139,8 @@ pub enum Carrying {
     Boards,
     /// The vault's key, kept by the host itself.
     Vault,
+    /// Boards, vault and loopback ports at once, as lanes of the bus (`lanes`).
+    Bus,
 }
 
 impl Carrying {
@@ -151,6 +153,9 @@ impl Carrying {
         }
         if text == b"vault" {
             return Some(Carrying::Vault);
+        }
+        if text == b"bus" {
+            return Some(Carrying::Bus);
         }
         // Plain decimal only: `parse` alone would take "+80".
         let digits = text.strip_prefix(b"tcp:").filter(|digits| !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) && digits[0] != b'0')?;
@@ -212,22 +217,29 @@ pub fn serve(mut wire: Wire, identity: &SigningKey, tickets: Option<(&Tickets, &
         let trusted = || boards::load(boards).is_ok_and(|list| list.trusted.iter().any(|board| board.key == caller));
         return manage(wire, from_board, to_board, &|request| trusted().then(|| crate::vault::answer(boards, request)));
     }
+    if carrying == Carrying::Bus {
+        wire.incoming.patience(None);
+        return crate::lanes::serve(wire, from_board, to_board, boards, &caller);
+    }
     let target = match carrying {
-        Carrying::Boards | Carrying::Vault => unreachable!("handled above"),
+        Carrying::Boards | Carrying::Vault | Carrying::Bus => unreachable!("handled above"),
         Carrying::Core => UnixStream::connect(core).map(OwnedFd::from).map_err(|error| format!("no core to connect to: {error}"))?,
         // Loopback only: a board reaches what runs on this host, never what this host can reach.
-        Carrying::Tcp(port) => {
-            // Either loopback: a dev server may listen on `::1` alone.
-            let stream = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), PATIENCE)
-                .or_else(|_| TcpStream::connect_timeout(&SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)), PATIENCE))
-                .map_err(|error| format!("port {port}: {error}"))?;
-            let _ = stream.set_nodelay(true);
-            OwnedFd::from(stream)
-        }
+        Carrying::Tcp(port) => OwnedFd::from(loopback(port)?),
     };
     wire.incoming.patience(None);
     bridge(wire, File::from(target), from_board, to_board);
     Ok(())
+}
+
+/// A port on this host's loopback, never what this host can reach elsewhere.
+pub fn loopback(port: u16) -> Result<TcpStream, String> {
+    // Either loopback: a dev server may listen on `::1` alone.
+    let stream = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), PATIENCE)
+        .or_else(|_| TcpStream::connect_timeout(&SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)), PATIENCE))
+        .map_err(|error| format!("port {port}: {error}"))?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
 }
 
 /// A channel carrying `boards` or `vault`: one JSON line per request and per reply, answered
@@ -501,6 +513,7 @@ pub mod tests {
         assert_eq!(Carrying::parse(b"tcp:65535"), Some(Carrying::Tcp(65535)));
         assert_eq!(Carrying::parse(b"boards"), Some(Carrying::Boards));
         assert_eq!(Carrying::parse(b"vault"), Some(Carrying::Vault));
+        assert_eq!(Carrying::parse(b"bus"), Some(Carrying::Bus));
         for refused in ["", "Core", "core ", "tcp:", "tcp:0", "tcp:65536", "tcp:+80", "tcp:080", "tcp: 80", "tcp:80\n", "tcp:example.com:80", "tcp:10.0.0.1:80", "udp:80", "unix:/x", "board", "boards\n"] {
             assert_eq!(Carrying::parse(refused.as_bytes()), None, "{refused:?}");
         }
