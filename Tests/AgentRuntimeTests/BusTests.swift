@@ -220,8 +220,10 @@ struct BusTests {
         left.send(.data, Array("tail".utf8))
         let deadline = Date().addingTimeInterval(5)
         while lock.withLock({ got.count }) < 3, Date() < deadline { usleep(10_000) }
-        let received = lock.withLock { got }
+        var received = lock.withLock { got }
         try #require(received.count == 3)
+        // Background streams finish in any order (a small one passes a large one); interactive keeps the order sent.
+        if background { received.sort { $0.1 == Array("{}".utf8) ? true : $1.1 == Array("{}".utf8) ? false : $0.0 == .snapshot } }
         #expect(received[0].0 == .control && received[0].1 == Array("{}".utf8))
         #expect(received[1].0 == .snapshot && received[1].1 == big)
         #expect(received[2].0 == .data && received[2].1 == Array("tail".utf8))

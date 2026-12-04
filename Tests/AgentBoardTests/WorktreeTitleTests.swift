@@ -253,11 +253,11 @@ private func waitUntil(_ condition: () -> Bool) async throws {
     #expect(FileManager.default.fileExists(atPath: loose.path))
     #expect(store.project(ofPath: loose.path) == nil)
     #expect(store.displayName(of: loose) == LooseWorkspace.defaultTitle)
-    store.rename(loose, to: "Life")
-    #expect(store.displayName(of: loose) == "Life")
     // Read back from the database.
     store.reload(listing: false)
     #expect(store.looseWorkspaces == [loose])
+    store.rename(loose, to: "Life")
+    #expect(store.displayName(of: loose) == "Life")
 
     let agents = AgentStore(database: FileManager.default.temporaryDirectory.appendingPathComponent("abcards-\(UUID().uuidString).sqlite"),
                             connect: { .failure(.noCore) })

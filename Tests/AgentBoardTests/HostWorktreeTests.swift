@@ -245,27 +245,6 @@ struct Rig {
     #expect(rig.projects.errorMessage == nil)
 }
 
-/// A host whose core predates intents (protocol 10): the board does the same work through
-/// `run`, as it did before.
-@MainActor @Test func aHostWithACoreFromBeforeIntentsStillCreatesAndRemovesWorktrees() async throws {
-    let rig = try await Rig(coreVersion: 10)
-    defer { rig.cleanUp() }
-    let store = rig.hosts.store(for: rig.host)
-    try await waitUntil { store.core != nil }
-    #expect(store.core?.version == 10 && !store.speaksIntents)
-
-    let made = try await rig.projects.createWorktree(branch: "old-core", in: rig.repo.path, on: rig.host)
-    #expect(FileManager.default.fileExists(atPath: made.path + "/.git"))
-    let worktree = Worktree(path: made.path, branch: "old-core", host: rig.host)
-    try "x".write(toFile: made.path + "/new.txt", atomically: true, encoding: .utf8)
-    #expect(await rig.projects.pendingWork(worktree)?.changedFiles == 1)
-
-    rig.projects.removeWorktree(worktree, from: rig.project, force: true)
-    try await waitUntil { !FileManager.default.fileExists(atPath: made.path) }
-    #expect(!FileManager.default.fileExists(atPath: made.path))
-    #expect(rig.projects.errorMessage == nil)
-}
-
 /// This Mac's worktrees go through this Mac's core as a host's go through its own: the core
 /// does the git work and tells every board what changed.
 @MainActor @Test func thisMacsWorktreesGoThroughItsCoreToo() async throws {

@@ -48,7 +48,9 @@ final class ProjectTools {
     private func setTitle(_ arguments: [String: Any], caller: UUID) -> ToolResult {
         guard let record = agents.record(caller) else { return .error("Your card isn't on the board.") }
         let title = arguments["title"] as? String ?? ""
-        if LooseWorkspace.contains(record.worktree) { return .text("You are in a loose workspace, not a worktree: only the user titles it.") }
+        let isLoose = LooseWorkspace.contains(record.worktree)
+            || (try? projects.database?.looseWorkspaces(in: record.organizationID))?.contains(record.worktree) == true
+        if isLoose { return .text("You are in a loose workspace, not a worktree: only the user titles it.") }
         switch projects.setAgentTitle(title, path: record.worktree, in: record.organizationID, on: agents.host?.id) {
         case .applied: return .text("The worktree is titled “\(WorktreeTitle.clean(title) ?? title)”.")
         case .unknownWorktree: return .error("Your card's folder isn't a worktree of a project in your organization.")
