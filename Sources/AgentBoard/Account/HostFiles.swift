@@ -110,8 +110,9 @@ struct HostFiles: Sendable {
     /// rides one `run`; it shows at `path` only once whole.
     /// `progress` hears the share written so far after each piece.
     func write(_ data: Data, to path: String, piece: Int, progress: (Double) -> Void = { _ in }) async -> Bool {
-        // shortcut: an intent carries the whole file inline until `bulk` streams it (docs/bus.md, step 3); pieces past the read limit.
-        guard data.count > piece, intent == nil || data.count > Intents.readLimit else { return await write(data, to: path) }
+        // Pieces whatever the core speaks: `fs.write` carries a file whole, with no progress, until
+        // `bulk` streams it (docs/bus.md, step 3).
+        guard data.count > piece else { return await write(data, to: path) }
         let partial = path + ".part"
         var offset = 0
         while offset < data.count {

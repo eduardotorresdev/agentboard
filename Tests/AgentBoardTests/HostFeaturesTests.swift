@@ -715,4 +715,13 @@ func aRealPageReachesWhatOnlyTheHostServes() throws {
     #expect(AgentStore.digest(of: data) == AgentStore.digest(of: Data(data)) && AgentStore.digest(of: data).count == 16)
     #expect(try Data(contentsOf: URL(fileURLWithPath: path)) == data)
     #expect(!FileManager.default.fileExists(atPath: path + ".part"))
+
+    // A core that speaks intents gets pieces too, so the upload's progress moves.
+    var speaking = machine(home: home)
+    speaking.intent = { intent, args in Result { try Intents.perform(intent, args, home: home.path, dataFolder: home) }.mapError(Intents.wire) }
+    shares = []
+    let other = home.appendingPathComponent("attachments/other.bin").path
+    #expect(await speaking.write(data, to: other, piece: 300) { shares.append($0) })
+    #expect(shares == [0.3, 0.6, 0.9, 1])
+    #expect(try Data(contentsOf: URL(fileURLWithPath: other)) == data)
 }
