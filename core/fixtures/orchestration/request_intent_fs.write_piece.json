@@ -1,0 +1,12 @@
+{
+  "intent" : {
+    "args" : {
+      "data" : "bG8=",
+      "offset" : 2,
+      "path" : "\/Users\/me\/shop\/a.bin",
+      "size" : 4
+    },
+    "id" : "00000008-ABCD-4EF0-8A1B-000000000008",
+    "intent" : "fs.write"
+  }
+}

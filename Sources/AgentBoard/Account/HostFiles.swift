@@ -110,11 +110,24 @@ struct HostFiles: Sendable {
     /// rides one `run`; it shows at `path` only once whole.
     /// `progress` hears the share written so far after each piece.
     func write(_ data: Data, to path: String, piece: Int, progress: (Double) -> Void = { _ in }) async -> Bool {
-        // Pieces whatever the core speaks: `fs.write` carries a file whole, with no progress, until
-        // `bulk` streams it (docs/bus.md, step 3).
         guard data.count > piece else { return await write(data, to: path) }
-        let partial = path + ".part"
         var offset = 0
+        while offset < data.count {
+            let end = min(offset + piece, data.count)
+            let args = IntentArgs(path: path, data: data.subdata(in: offset..<end), offset: offset, size: data.count)
+            guard let asked = await intent?("fs.write", args) else { break }
+            guard case .success(let wrote) = asked else { return false }
+            // A core from before pieces wrote this one whole at `path`: take it away, then the programs below.
+            guard wrote.size == end else {
+                _ = await run("rm", ["-f", "--", path], nil)
+                offset = 0
+                break
+            }
+            offset = end
+            progress(Double(offset) / Double(data.count))
+        }
+        if offset == data.count { return true }
+        let partial = path + ".part"
         while offset < data.count {
             let end = min(offset + piece, data.count)
             let script = offset == 0 ? "mkdir -p \"$(dirname \"$1\")\" && cat > \"$1\"" : "cat >> \"$1\""

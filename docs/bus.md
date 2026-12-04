@@ -151,13 +151,14 @@ answer   {"id":"<uuid>","ok":{…}}  |  {"id":"<uuid>","error":{"code":"…","me
 | `worktree.create` | `project`, `branch`, `base?` | `path`, `branch`, `warning?` | `Git.createWorktree(on:)` (10–15 round trips) |
 | `worktree.remove` | `worktree`, `force` | — | `Git.removeWorktree` via `run` |
 | `worktree.pendingWork` | `worktree` | changed files, unpushed commits | `Git.pendingWork` via `run` |
-| `git.status` | `worktree` | branch, ahead, behind, changed | — |
+| `git.status` | `worktree`, `files?` | branch, ahead, behind, changed; with `files`, each changed file's state (`M`, `A`, `D`, `U`) | the file tree's `git status` via `run` |
 | `git.pull` | `worktree` | result | `Git.pull` via `run` |
 | `git.commitAndPush` | `worktree`, `message` | result | `Git.commitAndPush` via `run` |
 | `fs.list` | `path`, `depth` | entries (name, kind, size) | `HostFiles.list`, one `ls` per folder |
 | `fs.stat` | `paths` | kind and size per path | `test -f`, `test -d` per path |
 | `fs.read` | `path`, `range?` | `bulk` stream | `head -c` in JSON |
-| `fs.write` | `path`, `bulk` stream | — | `cat >` in pieces |
+| `fs.index` | `path` | `paths`: every file git knows or would add | the file tree's `git ls-files` via `run` |
+| `fs.write` | `path`, `bulk` stream; or `offset`, `size` per piece | `size` written so far (pieces); the file shows once whole | `cat >` in pieces |
 | `media.get` | `hash` | `bulk` stream | `fetchMedia` |
 | `attachment.put` | `name`, `bulk` stream | path on the core's machine | `attachmentPaths` upload |
 | `run` | `executable`, `arguments`, … | status, output (`bulk` when large) | stays, for the rare case no intent covers |

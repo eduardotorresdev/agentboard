@@ -1,6 +1,7 @@
 {
   "intent" : {
     "args" : {
+      "files" : true,
       "worktree" : "\/Users\/me\/shop"
     },
     "id" : "00000008-ABCD-4EF0-8A1B-000000000008",

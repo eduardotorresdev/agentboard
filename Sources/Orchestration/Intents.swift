@@ -43,7 +43,10 @@ package enum Intents {
             let pending = Git.pendingWork(at: try required(args.worktree, "worktree"))
             return IntentResult(changedFiles: pending.changedFiles, unpushedCommits: pending.unpushedCommits)
         case "git.status":
-            return status(of: try required(args.worktree, "worktree"))
+            let worktree = try required(args.worktree, "worktree")
+            var result = status(of: worktree)
+            if args.files == true { result.files = fileStates(in: worktree) }
+            return result
         case "git.pull":
             let worktree = try required(args.worktree, "worktree")
             return IntentResult(result: try Git.run(["-C", worktree, "pull", "--ff-only"]).trimmingCharacters(in: .whitespacesAndNewlines))
@@ -64,10 +67,15 @@ package enum Intents {
             try handle.seek(toOffset: UInt64(max(args.range?.offset ?? 0, 0)))
             let data = try handle.read(upToCount: min(args.range?.length ?? readLimit, readLimit)) ?? Data()
             return IntentResult(data: data)
+        case "fs.index":
+            let path = try required(args.path, "path")
+            let listed = try Git.run(["-C", path, "ls-files", "-co", "--exclude-standard"], cancellable: false)
+            return IntentResult(paths: listed.split(separator: "\n").map(String.init))
         case "fs.write":
             let path = try required(args.path, "path")
             let url = URL(fileURLWithPath: path)
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if let offset = args.offset { return try writePiece(args.data ?? Data(), at: offset, of: args.size, to: url) }
             try (args.data ?? Data()).write(to: url, options: .atomic)
             return IntentResult()
         case "media.get":
@@ -178,6 +186,37 @@ package enum Intents {
         let changed = (try? Git.run(["-C", worktree, "status", "--porcelain"], cancellable: false))?.split(separator: "\n").count
         return IntentResult(branch: branch?.isEmpty == false ? branch : nil, ahead: counts?.first ?? 0,
                             behind: counts?.dropFirst().first ?? 0, changed: changed ?? 0)
+    }
+
+    /// `git.status`'s `files`: each changed file by its state (see `IntentResult.files`).
+    package static func fileStates(in worktree: String) -> [String: String] {
+        let output = (try? Git.run(["-C", worktree, "status", "--porcelain", "-uall"], cancellable: false)) ?? ""
+        var states: [String: String] = [:]
+        for line in output.split(separator: "\n") where line.count > 3 {
+            let code = line.prefix(2)
+            var path = String(line.dropFirst(3))
+            if let arrow = path.range(of: " -> ") { path = String(path[arrow.upperBound...]) }
+            if path.hasPrefix("\""), path.hasSuffix("\""), path.count > 1 { path = String(path.dropFirst().dropLast()) }
+            states[path] = code == "??" ? "U" : code.contains("D") ? "D" : code.contains("A") ? "A" : "M"
+        }
+        return states
+    }
+
+    /// `fs.write` in pieces: into `.<name>.part` beside `url`, in order (a piece at 0 starts it
+    /// over), renamed to `url` once `size` bytes are in.
+    private static func writePiece(_ data: Data, at offset: Int, of size: Int?, to url: URL) throws -> IntentResult {
+        let part = url.deletingLastPathComponent().appendingPathComponent("." + url.lastPathComponent + ".part")
+        if offset == 0 { try Data().write(to: part) }
+        guard let handle = try? FileHandle(forWritingTo: part) else { throw failed("Couldn't write \(url.path).") }
+        defer { try? handle.close() }
+        let end = try handle.seekToEnd()
+        guard end == UInt64(max(offset, 0)) else { throw invalid("A piece out of order: \(end) bytes in, this one at \(offset).") }
+        try handle.write(contentsOf: data)
+        let written = offset + data.count
+        if let size, written >= size {
+            guard rename(part.path, url.path) == 0 else { throw failed("Couldn't write \(url.path).") }
+        }
+        return IntentResult(size: written)
     }
 
     private static func entry(_ name: NSString, at path: String, named shown: String? = nil) -> IntentEntry {

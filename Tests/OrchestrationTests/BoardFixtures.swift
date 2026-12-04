@@ -18,13 +18,14 @@ struct BoardFixtures {
         ("worktree.create", IntentArgs(project: "/Users/me/shop", origin: "git@github.com:me/shop.git", branch: "fix-login", base: "main")),
         ("worktree.remove", IntentArgs(project: "/Users/me/shop", worktree: "/Users/me/shop-fix", force: true)),
         ("worktree.pendingWork", IntentArgs(worktree: "/Users/me/shop-fix")),
-        ("git.status", IntentArgs(worktree: "/Users/me/shop")),
+        ("git.status", IntentArgs(worktree: "/Users/me/shop", files: true)),
         ("git.pull", IntentArgs(worktree: "/Users/me/shop")),
         ("git.commitAndPush", IntentArgs(worktree: "/Users/me/shop", message: "Fix the login")),
         ("fs.list", IntentArgs(path: "/Users/me/shop", depth: 1)),
         ("fs.stat", IntentArgs(paths: ["/Users/me/shop/a.txt", "/Users/me/shop/gone"])),
         ("fs.read", IntentArgs(path: "/Users/me/shop/a.txt", range: IntentRange(offset: 4, length: 8))),
         ("fs.write", IntentArgs(path: "/Users/me/shop/a.txt", data: Data("hi".utf8))),
+        ("fs.index", IntentArgs(path: "/Users/me/shop")),
         ("media.get", IntentArgs(hash: "a.png")),
     ]
 
@@ -172,6 +173,8 @@ struct BoardFixtures {
             ("setSketch", .setSketch(Self.sketch)),
             ("removeSketches", .removeSketches([ids[6], ids[5]])),
             ("watchRunners", .watchRunners([ids[1], ids[3]])),
+            ("intent_fs.write_piece", .intent(id: ids[7], intent: "fs.write",
+                                              args: IntentArgs(path: "/Users/me/shop/a.bin", data: Data("lo".utf8), offset: 2, size: 4))),
         ] + Self.intents.map { ("intent_" + $0.intent, BoardRequest.intent(id: ids[7], intent: $0.intent, args: $0.args)) }
         for (name, request) in requests { try write(request, "request_" + name) }
         let message = Message(id: ids[8], from: ids[0], to: ids[2], text: "Run the tests", date: Self.date)
@@ -205,7 +208,10 @@ struct BoardFixtures {
             ("sketchesRemoved", .sketchesRemoved([ids[6]])),
             ("progress", .progress(id: ids[7], progress: IntentProgress(step: "cloning", share: 0.5))),
             ("answer_check", .answer(id: ids[7], ok: IntentResult(path: "/Users/me/shop-fix", branch: "fix/login", folder: "/Users/me/shop-fix/login", start: "remote", problem: "open", result: "origin"), error: nil)),
-            ("answer_status", .answer(id: ids[7], ok: IntentResult(branch: "main", ahead: 2, behind: 1, changed: 3), error: nil)),
+            ("answer_status", .answer(id: ids[7], ok: IntentResult(branch: "main", ahead: 2, behind: 1, changed: 3,
+                                                                  files: ["src/a.swift": "M", "new.txt": "U"]), error: nil)),
+            ("answer_index", .answer(id: ids[7], ok: IntentResult(paths: ["README.md", "src/a.swift"]), error: nil)),
+            ("answer_piece", .answer(id: ids[7], ok: IntentResult(size: 4), error: nil)),
             ("answer_pendingWork", .answer(id: ids[7], ok: IntentResult(changedFiles: 4, unpushedCommits: 1), error: nil)),
             ("answer_list", .answer(id: ids[7], ok: IntentResult(entries: [IntentEntry(name: "src", kind: "folder"), IntentEntry(name: "a.txt", kind: "file", size: 12)]), error: nil)),
             ("answer_media", .answer(id: ids[7], ok: IntentResult(data: Data([0, 1, 250]), localPath: "/data/images/a.png"), error: nil)),

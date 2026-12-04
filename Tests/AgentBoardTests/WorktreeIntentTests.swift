@@ -94,6 +94,39 @@ private func git(_ arguments: [String], in folder: String) throws {
     #expect(unnamed.folder?.hasSuffix("/worktree") == true)
 }
 
+/// `git.status` with `files` and `fs.index`, as the Rust core's `says_each_changed_file_state`
+/// and `indexes_the_files_git_knows_or_would_add` check them.
+@Test func intentsSayEachFileStateAndIndexTheWorktree() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("abindex-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root.appendingPathComponent("src"), withIntermediateDirectories: true)
+    try git(["init", "-q", "-b", "main"], in: root.path)
+    try Data("skip\n".utf8).write(to: root.appendingPathComponent(".gitignore"))
+    try Data("x".utf8).write(to: root.appendingPathComponent("skip"))
+    try Data("x".utf8).write(to: root.appendingPathComponent("src/new.txt"))
+    func perform(_ intent: String, _ args: IntentArgs) throws -> IntentResult {
+        try Intents.perform(intent, args, home: root.path, dataFolder: root)
+    }
+    #expect(try perform("git.status", IntentArgs(worktree: root.path, files: true)).files == [".gitignore": "U", "src/new.txt": "U"])
+    #expect(try perform("git.status", IntentArgs(worktree: root.path)).files == nil)
+    #expect(try perform("fs.index", IntentArgs(path: root.path)).paths == [".gitignore", "src/new.txt"])
+}
+
+/// `fs.write` in pieces, as the Rust core's `writes_a_file_in_pieces_shown_once_whole` checks it.
+@Test func intentsWriteAFileInPiecesShownOnceWhole() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("abpiece-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let file = root.appendingPathComponent("deep/a.txt").path
+    func piece(_ offset: Int, _ text: String) throws -> IntentResult {
+        try Intents.perform("fs.write", IntentArgs(path: file, data: Data(text.utf8), offset: offset, size: 11), home: root.path, dataFolder: root)
+    }
+    #expect(try piece(0, "hello ").size == 6)
+    #expect(!FileManager.default.fileExists(atPath: file))
+    #expect(throws: IntentError.self) { try piece(3, "x") }
+    #expect(try piece(6, "world").size == 11)
+    #expect(try Data(contentsOf: URL(fileURLWithPath: file)) == Data("hello world".utf8))
+}
+
 /// An intent the core never answers: the store gives up after its patience, or at once when
 /// the core goes away, never leaving the caller waiting.
 @MainActor @Test func aPendingIntentEndsWhenTheCoreStopsOrPatienceRunsOut() async throws {
