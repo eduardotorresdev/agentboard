@@ -26,22 +26,27 @@ jobs:
           retention-days: 30
   # Hosts run on Linux: the core (zstd's C code included) must test and build statically there too.
   linux:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-latest }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
         with: { workspaces: core }
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - run: rustup target add x86_64-unknown-linux-musl
+      - run: rustup target add ${{ matrix.arch }}-unknown-linux-musl
       - run: cargo test --workspace
         working-directory: core
-      - run: cargo build --release -p agentboard --target x86_64-unknown-linux-musl
+      - run: cargo build --release -p agentboard --target ${{ matrix.arch }}-unknown-linux-musl
         working-directory: core
       - id: tree
         run: echo "hash=$(git rev-parse HEAD:core)" >> "$GITHUB_OUTPUT"
       # The host program for Linux machines; scripts/release attaches it to the GitHub release.
       - uses: actions/upload-artifact@v4
         with:
-          name: core-linux-${{ steps.tree.outputs.hash }}
-          path: core/target/x86_64-unknown-linux-musl/release/agentboard
+          name: core-linux-${{ matrix.arch }}-${{ steps.tree.outputs.hash }}
+          path: core/target/${{ matrix.arch }}-unknown-linux-musl/release/agentboard
           retention-days: 30
