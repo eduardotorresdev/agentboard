@@ -154,13 +154,18 @@ struct HostTransportTests {
         let slow = FakeHost(verdict: "trusted", delay: 1.5), fast = FakeHost(verdict: "trusted", delay: 0.1)
         let took = Box<String?>(nil)
         let started = Date()
-        let opened = open([Fake(id: "slow", host: slow), Fake(id: "fast", host: fast)], key: FakeHost.identity, took: took)
+        let raced = UUID(), slowWay = Fake(id: "slow", host: slow)
+        let opened = open([slowWay, Fake(id: "fast", host: fast)], key: FakeHost.identity, host: raced, took: took)
         let fd = try #require(opened.channel)
         defer { close(fd) }
         #expect(took.value == "fast", "the first to answer, not the first in the order")
         #expect(Date().timeIntervalSince(started) < 1.2, "no wait for the slower one")
         // The loser's stream is closed while its host still thinks it over.
         try waitUntil { slow.hungUp }
+        // Losing a race isn't failing: the slow transport is still tried next time.
+        Thread.sleep(forTimeInterval: 0.3)
+        if let again = open([slowWay], key: FakeHost.identity, host: raced).channel { close(again) }
+        #expect(slowWay.dials.count == 2, "a loser closed by the winner isn't marked unreachable")
 
         // "pending" is an answer too: it wins over one that never comes.
         let waiting = FakeHost(verdict: "pending 3"), mute = FakeHost(verdict: nil)

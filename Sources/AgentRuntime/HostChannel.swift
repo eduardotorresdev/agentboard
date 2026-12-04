@@ -157,7 +157,8 @@ public enum HostChannel {
                 // The host gives a Tailscale source 10 seconds to say all of this.
                 let opened = admit(line, hostKey: hostKey, identity: identity, board: board, ticket: pass, kind: kind, timeout: min(timeout, 10))
                 if opened.channel == nil { line.dispose() }
-                if opened == .failed { unreachable.note(host.id, transport.id) }
+                // A loser the winner closed failed through no fault of its transport.
+                if opened == .failed, !race.isWon { unreachable.note(host.id, transport.id) }
                 race.finish(index, opened)
             }
         }
@@ -195,6 +196,9 @@ public enum HostChannel {
         private var won: (opened: Opened, index: Int?) = (.failed, nil)
 
         init(count: Int) { left = count }
+
+        /// Whether some attempt has won (it set this before closing the others' lines).
+        var isWon: Bool { lock.withLock { won.index != nil } }
 
         /// Whether attempt `index` should go on with `line`: not once another one won.
         func start(_ index: Int, _ line: Line) -> Bool {
