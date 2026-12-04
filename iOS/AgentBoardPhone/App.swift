@@ -276,6 +276,7 @@ struct BrowseView: View {
     @State private var naming: (id: UUID?, name: String)?
     @State private var organizationError: String?
     @State private var workspaceError: String?
+    @State private var query = ""
     @Environment(\.scenePhase) private var scenePhase
 
     init(account: Account) {
@@ -314,7 +315,9 @@ struct BrowseView: View {
                 if let error = hosts.error {
                     Text(error).font(Theme.Font.caption).foregroundStyle(Theme.danger).padding(.horizontal, 16).frame(maxWidth: .infinity, alignment: .leading)
                 }
-                if groups.isEmpty {
+                if !query.trimmingCharacters(in: .whitespaces).isEmpty, let current {
+                    SearchResults(results: SearchIndex.results(SearchEntry.all(in: current, hosts: hosts), query: query))
+                } else if groups.isEmpty {
                     ScrollView {
                         Group {
                             if hosts.loaded {
@@ -341,6 +344,7 @@ struct BrowseView: View {
             .background(Theme.canvas)
             // No large title: the selected organization chip already says where you are.
             .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Agents, cards, worktrees")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     NavigationLink(value: Route.hosts) { Image(systemName: "desktopcomputer") }.accessibilityLabel("Compute")
