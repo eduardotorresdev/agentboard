@@ -75,7 +75,7 @@ struct HostStanding {
         waiting = host.online && !changed ? hosts.waiting[host.id] : nil
         isUsable = host.online && !changed && waiting == nil
         detail = changed ? L("Identity changed") : waiting != nil ? L("Waiting for approval")
-            : host.online ? pathNote(hosts[host.id]?.hostPath) ?? L("Online") : Self.lastSeen(host)
+            : host.online ? L("Online") : Self.lastSeen(host)
     }
 
     /// "Last seen 3 hours ago", or that it never came online.
@@ -326,8 +326,6 @@ struct HostDialog: View {
     /// What was clicked once and is done on the next click.
     @State private var confirming: String?
     @State private var copiedKey = false
-    @State private var isTryingDirect = false
-    @State private var stillRelayed = false
 
     var body: some View {
         if let id = editing.id {
@@ -373,20 +371,6 @@ struct HostDialog: View {
                 }
                 if standing.isUsable {
                     if let listed = hosts.boards[host.id] { computers(listed, on: host) }
-                    if hosts[host.id]?.hostPath == RelayTransport.id {
-                        let when = L("Direct when this Mac and the host share a network, or the host's port 47470 is reachable.")
-                        option(isTryingDirect ? L("Trying the direct connection…") : L("Try the direct connection now"),
-                               stillRelayed ? L("The host didn't answer directly; still relayed.") + " " + when : when) {
-                            guard !isTryingDirect else { return }
-                            isTryingDirect = true
-                            stillRelayed = false
-                            Task {
-                                let moved = await hosts.retryDirect(only: host.id)
-                                isTryingDirect = false
-                                stillRelayed = !moved
-                            }
-                        }
-                    }
                     option(L("MCP servers"), L("What agents on this host are given, and what only it does differently.")) {
                         withAnimation(.snappy(duration: 0.25)) { hosts.editingHost?.servers = true }
                     }

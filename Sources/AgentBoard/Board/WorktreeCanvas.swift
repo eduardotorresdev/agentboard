@@ -443,7 +443,6 @@ private struct HostUsage: View {
                 .foregroundStyle(Theme.ink)
                 .lineLimit(1)
                 .padding(.horizontal, 8)
-                .help(pathNote(path) ?? "")
             item(L("CPU"), "cpu", stats.cpu.formatted(.percent.precision(.fractionLength(0))), isHigh: stats.cpu > 0.9,
                  help: L("Of every processor on \(name) together."))
             item(L("Memory"), "memorychip", Self.used(stats.memoryUsed, of: stats.memoryTotal), isHigh: stats.memoryUsed > stats.memoryTotal / 10 * 9,

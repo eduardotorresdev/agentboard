@@ -1,11 +1,11 @@
-//! What carries a channel's messages: a WebSocket on the account server (the relay), or a TCP
-//! connection a board made straight to this host, each message behind its length.
+//! What carries a channel's messages: a TCP connection a board made to this host, each message
+//! behind its length; and the WebSocket of the host's line to the account server.
 
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use tungstenite::client::IntoClientRequest;
@@ -15,8 +15,7 @@ use tungstenite::{Connector, HandshakeError, Message, WebSocket};
 
 use crate::channel::{CHUNK, TAG};
 
-/// How long a connection or a write may take before the peer counts as gone, and a relayed
-/// channel's setup.
+/// How long a connection or a write may take before the peer counts as gone.
 pub const PATIENCE: Duration = Duration::from_secs(15);
 
 pub trait Incoming: Send {
@@ -248,55 +247,4 @@ pub fn wait(tcp: &TcpStream, limit: Option<Duration>) {
     let limit = limit.map_or(-1, |limit| limit.as_millis().min(60_000) as i32 + 1);
     // SAFETY: poll reads and writes the one entry given.
     unsafe { libc::poll(&mut entry, 1, limit) };
-}
-
-impl Link {
-    /// The channel a board opened through the relay, to be set up by `deadline`.
-    pub fn into_wire(self, deadline: Instant) -> io::Result<Wire> {
-        let ws = Arc::new(Mutex::new(self.ws));
-        let incoming = Relayed { ws: ws.clone(), tcp: self.tcp.try_clone()?, deadline: Some(deadline) };
-        Ok(Wire { incoming: Box::new(incoming), outgoing: Box::new(Relaying(ws)), tcp: self.tcp })
-    }
-}
-
-struct Relayed {
-    ws: Arc<Mutex<Socket>>,
-    tcp: TcpStream,
-    deadline: Option<Instant>,
-}
-
-impl Incoming for Relayed {
-    fn next(&mut self) -> Option<Vec<u8>> {
-        loop {
-            // Held for the read alone, which never waits.
-            let message = ready(&mut self.ws.lock().unwrap());
-            match message {
-                Ok(Some(Message::Binary(message))) => return Some(message),
-                Ok(Some(Message::Ping(_) | Message::Pong(_))) => continue,
-                Ok(None) => {}
-                _ => return None,
-            }
-            let left = self.deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
-            if left.is_some_and(|left| left.is_zero()) {
-                return None;
-            }
-            wait(&self.tcp, left);
-        }
-    }
-
-    fn patience(&mut self, deadline: Option<Instant>) {
-        self.deadline = deadline;
-    }
-}
-
-struct Relaying(Arc<Mutex<Socket>>);
-
-impl Outgoing for Relaying {
-    fn send(&mut self, message: Vec<u8>) -> bool {
-        self.0.lock().unwrap().send(Message::Binary(message)).is_ok()
-    }
-
-    fn finish(&mut self) {
-        let _ = self.0.lock().unwrap().close(None);
-    }
 }

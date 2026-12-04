@@ -6,10 +6,9 @@ channel travel over a **transport**, chosen behind one interface. Today there is
 transport: **Tailscale**. Others (Iroh, a direct LAN path, a relay) plug in behind the same
 interface later, without the rest of the app changing.
 
-Status: design. Today's code reaches a host directly over its registered addresses, or through
-the account server's relay (`HostChannel.open`, "The direct path" in docs/hosts.md). This
-document replaces both with the transport interface below and Tailscale as its only
-implementation.
+Status: done through step 4 of "Rollout": boards reach hosts only over Tailscale; the direct
+path over registered `addresses` and the account server's relay are gone. The tables below
+still say what each file did before.
 
 ## Decisions
 
@@ -48,8 +47,6 @@ public protocol HostTransport: Sendable {
     /// Display name, defined once by the transport (e.g. `TailscaleTransport.title`); every
     /// user-facing sentence about the transport is built from it.
     var title: String { get }
-    /// Whether the host's handshake needs a ticket on this transport (the relay's doesn't).
-    var needsTicket: Bool { get }
     /// Whether this board can use it now, and if not, why (shown in the host's row).
     func availability() -> TransportAvailability
     /// A connected byte stream to `host`, from what the host registered for this transport
@@ -204,7 +201,7 @@ pub trait Transport: Send + Sync {
    path), and keeps answering on the relay. The order is a hidden user default (`transports`, default `tailscale`) on the
    board and `AGENTBOARD_TRANSPORTS` on the host, so a build can be pointed back while this
    settles.
-4. **Clean up**, once no supported build reads `addresses` or uses the relay: the host accepts
+4. **Clean up** (done), once no supported build reads `addresses` or uses the relay: the host accepts
    only Tailscale sources and stops `spare` and `/accept`; the app loses `retryDirect`, the
    `direct` transport and the relay client; the server stops adding the address it sees the
    host come from, then drops `addresses` and the relay endpoints.

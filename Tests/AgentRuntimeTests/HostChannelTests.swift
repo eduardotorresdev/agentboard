@@ -4,13 +4,14 @@ import Testing
 @testable import AgentRuntime
 
 /// A board's channel to a host, end to end: the real account server run locally (`server/`),
-/// the Rust host's relay (`core/crates/host`), and this build's `HostChannel`. Needs node, the
-/// server's packages (`npm install` in `server/`) and the relay built
+/// the Rust host's line and door (`core/crates/host`), and this build's `HostChannel`, over
+/// Tailscale: the host admits only Tailscale sources, so this Mac must be on a tailnet. Needs
+/// node, the server's packages (`npm install` in `server/`) and the example built
 /// (`cargo build -p host --example relay` in `core/`):
 /// `AGENTBOARD_HOST_E2E=1 swift test --filter HostChannelTests`.
 struct HostChannelTests {
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTBOARD_HOST_E2E"] == "1"))
-    func aBoardReachesAHostsCoreAndPortsThroughTheAccountServer() throws {
+    func aBoardReachesAHostsCoreAndPorts() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let server = root.appendingPathComponent("server")
         let wrangler = server.appendingPathComponent("node_modules/.bin/wrangler").path
@@ -78,58 +79,14 @@ struct HostChannelTests {
         let hostKey = identity.publicKey.rawRepresentation
         var opened: Int32?
         var said = HostChannel.Opened.failed
-        // Until the relay registered the host and its line is up.
+        // Until the host registered where it may be reached and its line is up.
         try #require(eventually(30) {
-            said = HostChannel.open(server: address, token: token, host: host, hostKey: hostKey, board: board)
+            said = HostChannel.open(server: address, token: token, host: record(of: host, at: address, token: token), hostKey: hostKey, board: board)
             opened = said.channel
             return opened != nil
         }, "the host comes online and trusts the board: \(said)")
         let core = try #require(opened)
         defer { close(core) }
-
-        // The direct path: the addresses the host registered, here its loopback's (the machine's
-        // own addresses reach it too, but a test shouldn't lean on the network it runs in).
-        var hosts = URLRequest(url: address.appendingPathComponent("v1/hosts"))
-        hosts.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        let listed = try JSONSerialization.jsonObject(with: fetch(hosts)) as? [[String: Any]]
-        let registered = try #require(listed?.first?["addresses"] as? [String])
-        let hostPort = try #require(registered.first.flatMap { $0.split(separator: ":").last }.flatMap { UInt16($0) }, "the host registers where it listens: \(registered)")
-        #expect(registered.allSatisfy { $0.hasSuffix(":\(hostPort)") })
-        let paths = Paths()
-        func open(_ carrying: HostChannel.Carrying, at addresses: [String], key: Data? = nil) -> Int32? {
-            HostChannel.open(server: address, token: token, host: host, hostKey: key ?? hostKey, board: board, carrying: carrying, addresses: addresses) { paths.taken.append($0) }.channel
-        }
-        let direct = try #require(open(.core, at: ["127.0.0.1:\(hostPort)"]))
-        defer { close(direct) }
-        #expect(paths.taken == ["direct"])
-        try #require(echoes(Array("straight to the host".utf8), on: direct))
-        let started = Date()
-        for _ in 0..<200 { try #require(echoes([107], on: direct)) }
-        print("1-byte echo on the direct path, mean of 200: \(Int(Date().timeIntervalSince(started) / 200 * 1_000_000)) µs")
-        // What the host registered works as it is, when the machine has an address at all.
-        if !registered.isEmpty, let own = open(.core, at: registered) {
-            #expect(paths.taken == ["direct", "direct"])
-            #expect(echoes(Array("by its own address".utf8), on: own))
-            close(own)
-        }
-        paths.taken = []
-        // An address nothing answers at, beside the one that does: the first to answer wins.
-        let chosen = try #require(open(.tcp(port: 1), at: ["127.0.0.1:1", "[::1]:1", "not an address", "127.0.0.1:\(hostPort)"]))
-        close(chosen)
-        #expect(paths.taken == ["direct"])
-        // Nothing answering: the relay, silently.
-        let relayed = try #require(open(.core, at: ["127.0.0.1:1"]))
-        defer { close(relayed) }
-        #expect(paths.taken == ["direct", "relay"])
-        try #require(echoes(Array("through the relay".utf8), on: relayed))
-        // Something else answering there (the echo, which is no host): the relay as well.
-        let mistaken = try #require(open(.core, at: ["127.0.0.1:\(tcpPort)"]))
-        defer { close(mistaken) }
-        #expect(paths.taken == ["direct", "relay", "relay"])
-        try #require(echoes(Array("through the relay again".utf8), on: mistaken))
-        // Not the host the key says, whichever way.
-        #expect(open(.core, at: ["127.0.0.1:\(hostPort)"], key: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation) == nil)
-        #expect(paths.taken.count == 3)
 
         try #require(echoes(Array("hello".utf8), on: core))
         // Larger than five chunks, in one write.
@@ -137,15 +94,7 @@ struct HostChannelTests {
         try #require(echoes(large, on: core))
         try #require(echoes(Array("again".utf8), on: core))
 
-        // The tries above that found nothing at the address keep the host off the direct path for a while.
-        HostChannel.unreachable.forget(host)
-        let tcpDirect = try #require(open(.tcp(port: tcpPort), at: ["127.0.0.1:\(hostPort)"]))
-        defer { close(tcpDirect) }
-        #expect(paths.taken.last == "direct")
-        try #require(echoes(large, on: tcpDirect))
-        try #require(echoes(large, on: direct))
-
-        let tcp = try #require(HostChannel.open(server: address, token: token, host: host, hostKey: hostKey, board: board, carrying: .tcp(port: tcpPort)).channel)
+        let tcp = try #require(HostChannel.open(server: address, token: token, host: record(of: host, at: address, token: token), hostKey: hostKey, board: board, carrying: .tcp(port: tcpPort)).channel)
         defer { close(tcp) }
         try #require(echoes(Array("GET / HTTP/1.1\r\n\r\n".utf8), on: tcp))
         try #require(echoes(large, on: tcp))
@@ -154,7 +103,7 @@ struct HostChannelTests {
 
         // A port nothing listens on: the channel opens (the host proved itself) and then ends.
         let closedPort = try freePort()
-        let refused = try #require(HostChannel.open(server: address, token: token, host: host, hostKey: hostKey, board: board, carrying: .tcp(port: closedPort)).channel)
+        let refused = try #require(HostChannel.open(server: address, token: token, host: record(of: host, at: address, token: token), hostKey: hostKey, board: board, carrying: .tcp(port: closedPort)).channel)
         defer { close(refused) }
         var byte: UInt8 = 0
         setTimeout(refused, seconds: 20)
@@ -162,14 +111,14 @@ struct HostChannelTests {
 
         // Another key than the one the host registered: not this host.
         let other = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
-        #expect(HostChannel.open(server: address, token: token, host: host, hostKey: other, board: board) == .failed)
-        #expect(HostChannel.open(server: address, token: token, host: host, hostKey: other, board: board, carrying: .tcp(port: tcpPort)) == .failed)
+        #expect(HostChannel.open(server: address, token: token, host: record(of: host, at: address, token: token), hostKey: other, board: board) == .failed)
+        #expect(HostChannel.open(server: address, token: token, host: record(of: host, at: address, token: token), hostKey: other, board: board, carrying: .tcp(port: tcpPort)) == .failed)
 
         // A board the host doesn't know waits, and is told how many it trusts; the trusted one sees it asking and lets it in.
         let stranger = HostChannel.Board(key: Curve25519.Signing.PrivateKey(), name: "stranger")
-        #expect(HostChannel.open(server: address, token: token, host: host, hostKey: hostKey, board: stranger) == .pending(trusted: 1))
+        #expect(HostChannel.open(server: address, token: token, host: record(of: host, at: address, token: token), hostKey: hostKey, board: stranger) == .pending(trusted: 1))
         func ask(_ request: String) throws -> [String: Any] {
-            let boards = try #require(HostChannel.open(server: address, token: token, host: host, hostKey: hostKey, board: board, carrying: .boards).channel)
+            let boards = try #require(HostChannel.open(server: address, token: token, host: record(of: host, at: address, token: token), hostKey: hostKey, board: board, carrying: .boards).channel)
             defer { close(boards) }
             setTimeout(boards, seconds: 20)
             #expect(write(boards, request + "\n", request.utf8.count + 1) == request.utf8.count + 1)
@@ -184,16 +133,16 @@ struct HostChannelTests {
         let strangerKey = stranger.key.publicKey.rawRepresentation.base64EncodedString()
         #expect(((try ask(#"{"list":{}}"#)["pending"] as? [[String: Any]]) ?? []).contains { $0["key"] as? String == strangerKey && $0["name"] as? String == "stranger" })
         #expect(try ask(#"{"trust":{"key":"\#(strangerKey)"}}"#)["ok"] as? Bool == true)
-        let admitted = try #require(HostChannel.open(server: address, token: token, host: host, hostKey: hostKey, board: stranger).channel)
+        let admitted = try #require(HostChannel.open(server: address, token: token, host: record(of: host, at: address, token: token), hostKey: hostKey, board: stranger).channel)
         close(admitted)
         #expect(try ask(#"{"forget":{"key":"\#(strangerKey)"}}"#)["ok"] as? Bool == true)
-        #expect(HostChannel.open(server: address, token: token, host: host, hostKey: hostKey, board: stranger) == .pending(trusted: 1))
+        #expect(HostChannel.open(server: address, token: token, host: record(of: host, at: address, token: token), hostKey: hostKey, board: stranger) == .pending(trusted: 1))
     }
 
     /// This Mac as a host, as a phone reaches it: the account server run locally, `agentboard
     /// relay` (`cargo build -p agentboard` in `core/`) and this build's Swift core
     /// (`swift build --product AgentBoardCore`), on a data folder of their own. A new board
-    /// waits; once trusted, its channel says hello to the Swift core and is welcomed.
+    /// waits; once trusted, its channel says hello to the Swift core and is welcomed. On a tailnet, as above.
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTBOARD_HOST_E2E"] == "1"))
     func aBoardReachesThisMacsCoreOnceApproved() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
@@ -253,22 +202,28 @@ struct HostChannelTests {
         let phone = HostChannel.Board(key: Curve25519.Signing.PrivateKey(), name: "e2e phone")
         var said = HostChannel.Opened.failed
         try #require(eventually(30) {
-            said = HostChannel.open(server: address, token: token, host: host, hostKey: hostKey, board: phone)
+            said = HostChannel.open(server: address, token: token, host: record(of: host, at: address, token: token), hostKey: hostKey, board: phone)
             return said != .failed
         }, "the Mac comes online")
         #expect(said == .pending(trusted: 0))
-        #expect(HostChannel.open(server: address, token: token, host: host, hostKey: hostKey, board: phone, carrying: .tcp(port: port)) == .pending(trusted: 0))
+        #expect(HostChannel.open(server: address, token: token, host: record(of: host, at: address, token: token), hostKey: hostKey, board: phone, carrying: .tcp(port: port)) == .pending(trusted: 0))
 
         // Approved as the app does it: `agentboard trust` on the host's folder.
         try run(agentboard, ["trust", phone.key.publicKey.rawRepresentation.base64EncodedString()], environment: ["AGENTBOARD_HOME": hostFolder.path])
-        let channel = try #require(HostChannel.open(server: address, token: token, host: host, hostKey: hostKey, board: phone).channel)
+        let channel = try #require(HostChannel.open(server: address, token: token, host: record(of: host, at: address, token: token), hostKey: hostKey, board: phone).channel)
         let client = try CoreClient.open(on: channel).get()
         #expect(client.version == CoreProtocol.version)
         client.disconnect()
     }
 
-    private final class Paths: @unchecked Sendable {
-        var taken: [String] = []
+    private struct Listed: Decodable { var paths: [String: HostPath]? }
+
+    /// `host` as the server lists it: where it registered it may be reached, empty until it did.
+    private func record(of host: UUID, at server: URL, token: String) -> HostRecord {
+        var hosts = URLRequest(url: server.appendingPathComponent("v1/hosts"))
+        hosts.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        let listed = (try? fetch(hosts)).flatMap { try? JSONDecoder().decode([Listed].self, from: $0) }
+        return HostRecord(id: host, paths: listed?.first?.paths ?? [:])
     }
 
     private func fetch(_ request: URLRequest) throws -> Data {

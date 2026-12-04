@@ -4,12 +4,10 @@ const MAX_HOSTS = 50;
 const BOARD_SESSION_SECONDS = 90 * 24 * 3600;
 const LOGINS_PER_MINUTE = 60; // per IP, both login calls together
 const UUID = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
-const HOST_PATH = new RegExp(`^/v1/hosts/(${UUID})(?:/(listen|connect|ticket|accept/${UUID}|spare/${UUID}))?$`);
-// "address:port", the address an IPv4 one or a bracketed IPv6 one.
-const ADDRESS = /^(?:\d{1,3}(?:\.\d{1,3}){3}|\[[0-9a-fA-F:]{2,39}\]):\d{1,5}$/;
+const HOST_PATH = new RegExp(`^/v1/hosts/(${UUID})(?:/(listen|ticket))?$`);
 const SHORT = /^[\x20-\x7e]{1,64}$/;
 const PUBLIC_KEY = /^[A-Za-z0-9+/]{43}=$/; // base64 of exactly 32 bytes
-const HOST_COLUMNS = "id, name, platform, version, public_key, online, last_seen, addresses, paths";
+const HOST_COLUMNS = "id, name, platform, version, public_key, online, last_seen, paths";
 const CHUNK_ID = /^[0-9a-f]{64}$/;
 const VAULT_CHUNK_PATH = /^\/v1\/vault\/chunks\/([^/]+)$/;
 const MAX_CHUNK = 1_100_000;
@@ -111,7 +109,7 @@ async function route(request: Request, env: Env): Promise<Response> {
 
   // A host's session is that host and nothing else: read on one machine, it reaches no other.
   // And only a host's session speaks as the host: a board's can't take its line or its key.
-  const asHost = (!action && request.method === "PUT") || action === "listen" || action?.startsWith("accept/") || action?.startsWith("spare/");
+  const asHost = (!action && request.method === "PUT") || action === "listen";
   if (hostSession ? hostSession !== id || !(asHost || (!action && request.method === "DELETE")) : asHost) {
     return fail(403, "wrong_session");
   }
@@ -367,7 +365,7 @@ function unbase64(text: string): Uint8Array | null {
 
 const REGIONS: Record<string, DurableObjectLocationHint> = { SA: "sam", NA: "enam", EU: "weur", AS: "apac", OC: "oc", AF: "afr" };
 
-/** A host's relay, made near whoever first asks for it (the host, listening). */
+/** A host's line, made near whoever first asks for it (the host, listening). */
 function relay(env: Env, id: string, request: Request) {
   const hint = REGIONS[String(request.cf?.continent)];
   return env.RELAY.get(env.RELAY.idFromName(`v2:${id}`), hint ? { locationHint: hint } : {});
@@ -444,25 +442,12 @@ async function putHost(request: Request, env: Env, account: Account, id: string)
   if (typeof platform !== "string" || !SHORT.test(platform)) return fail(400, "invalid_platform");
   if (typeof version !== "string" || !SHORT.test(version)) return fail(400, "invalid_version");
   if (typeof public_key !== "string" || !PUBLIC_KEY.test(public_key)) return fail(400, "invalid_public_key");
-  const addresses = body?.addresses ?? [];
-  if (!Array.isArray(addresses) || addresses.length > 8 || !addresses.every((a) => typeof a === "string" && ADDRESS.test(a))) {
-    return fail(400, "invalid_addresses");
-  }
   // Opaque to the server: an object of objects, by transport id; each transport checks its own entry.
   const paths = body?.paths ?? {};
   const isObject = (value: unknown) => typeof value === "object" && value !== null && !Array.isArray(value);
   const storedPaths = JSON.stringify(paths);
   if (!isObject(paths) || !Object.values(paths).every(isObject) || new TextEncoder().encode(storedPaths).length > 4096) {
     return fail(400, "invalid_paths");
-  }
-
-  // Where the host's connection comes from, at its port: a host with a public address of its
-  // own (or a forwarded port) is then reached directly from anywhere.
-  const seen = request.headers.get("CF-Connecting-IP");
-  const port = /:(\d{1,5})$/.exec(addresses[0] ?? "")?.[1];
-  if (seen && port && addresses.length < 8) {
-    const address = `${seen.includes(":") ? `[${seen}]` : seen}:${port}`;
-    if (ADDRESS.test(address) && !addresses.includes(address)) addresses.push(address);
   }
 
   const existing = await env.DB.prepare("SELECT account_id FROM hosts WHERE id = ?").bind(id).first<{ account_id: number }>();
@@ -473,12 +458,12 @@ async function putHost(request: Request, env: Env, account: Account, id: string)
   }
   // The WHERE keeps a host registered by someone else in between from being taken over.
   const host = await env.DB.prepare(
-    `INSERT INTO hosts (id, account_id, name, platform, version, public_key, addresses, paths) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET name = excluded.name, platform = excluded.platform, version = excluded.version, public_key = excluded.public_key, addresses = excluded.addresses, paths = excluded.paths
+    `INSERT INTO hosts (id, account_id, name, platform, version, public_key, paths) VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET name = excluded.name, platform = excluded.platform, version = excluded.version, public_key = excluded.public_key, paths = excluded.paths
      WHERE hosts.account_id = excluded.account_id
      RETURNING ${HOST_COLUMNS}`,
   )
-    .bind(id, account.id, name, platform, version, public_key, JSON.stringify(addresses), storedPaths)
+    .bind(id, account.id, name, platform, version, public_key, storedPaths)
     .first();
   return host ? json(hostJSON(host)) : fail(404, "not_found");
 }
@@ -489,7 +474,6 @@ const STALE_SECONDS = 150;
 const hostJSON = (row: Record<string, unknown>) => ({
   ...row,
   online: row.online === 1 && Date.now() / 1000 - (row.last_seen as number) < STALE_SECONDS,
-  addresses: JSON.parse(row.addresses as string),
   paths: JSON.parse(row.paths as string),
 });
 

@@ -1,9 +1,9 @@
-//! "The direct path" in docs/hosts.md: boards that can reach this host connect to it straight,
+//! "The direct path" in docs/hosts.md: boards on this host's tailnet connect to it straight,
 //! each with a ticket the account server gave it and told this host on its line.
 
 use std::collections::VecDeque;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener};
+use std::net::{IpAddr, TcpListener};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,9 +20,6 @@ const MOST_TICKETS: usize = 64;
 const MOST_CONNECTIONS: usize = 64;
 /// Connections not yet known to be a trusted board's: no ticket, or no proof the host takes.
 const MOST_STRANGERS: usize = 32;
-pub const MOST_ADDRESSES: usize = 8;
-/// Tailscale's relays may be across a continent: its boards get longer for the handshake.
-const TAILSCALE_PATIENCE: Duration = Duration::from_secs(10);
 
 /// The tickets heard and not yet used, oldest first.
 pub struct Tickets {
@@ -121,6 +118,8 @@ pub struct Door {
     pub tickets: Arc<Tickets>,
     /// For the handshake, the ticket and what the channel carries.
     pub patience: Duration,
+    /// Which sources may connect at all; anything else is closed unread.
+    pub admits: fn(IpAddr) -> bool,
 }
 
 /// Serves the boards that connect to `listener`, each on a thread, forever.
@@ -141,74 +140,18 @@ pub fn serve(listener: TcpListener, door: Arc<Door>) {
         std::thread::spawn(move || {
             let admitted = std::cell::Cell::new(false);
             // Nothing is logged: anything can connect here, and until it is trusted it is nobody.
-            let tailscale = stream.peer_addr().is_ok_and(|peer| crate::transport::is_tailscale(peer.ip()));
-            let patience = if tailscale { TAILSCALE_PATIENCE.max(door.patience) } else { door.patience };
-            if let Ok(wire) = Wire::direct(stream, Instant::now() + patience) {
+            let admissible = stream.peer_addr().is_ok_and(|peer| (door.admits)(peer.ip()));
+            if let Some(wire) = admissible.then(|| Wire::direct(stream, Instant::now() + door.patience).ok()).flatten() {
                 let admit = || {
                     admitted.set(true);
                     strangers.fetch_sub(1, Ordering::SeqCst);
                     boards.fetch_add(1, Ordering::SeqCst);
                 };
-                let _ = crate::channel::serve(wire, &door.identity, Some((&door.tickets, &admit)), &door.core, &door.boards);
+                let _ = crate::channel::serve(wire, &door.identity, &door.tickets, &admit, &door.core, &door.boards);
             }
             if admitted.get() { &boards } else { &strangers }.fetch_sub(1, Ordering::SeqCst);
         });
     }
-}
-
-/// Whether a board could reach this host at `address` of the interface `name`.
-fn reachable(name: &str, address: IpAddr) -> bool {
-    // Containers' and virtual machines' bridges: addresses only this machine sees.
-    if ["docker", "br-", "veth", "virbr"].iter().any(|prefix| name.starts_with(prefix)) {
-        return false;
-    }
-    match address {
-        IpAddr::V4(address) => !(address.is_loopback() || address.is_link_local() || address.is_unspecified()),
-        // Global unicast (2000::/3): link-local ones need a scope a board doesn't have.
-        IpAddr::V6(address) => address.segments()[0] & 0xe000 == 0x2000,
-    }
-}
-
-fn interfaces() -> Vec<(String, IpAddr)> {
-    let mut found = Vec::new();
-    // SAFETY: getifaddrs gives a list valid until freeifaddrs; every pointer is checked before
-    // it is read, and an address is read as the structure its family says it is.
-    unsafe {
-        let mut list = std::ptr::null_mut();
-        if libc::getifaddrs(&mut list) != 0 {
-            return found;
-        }
-        let mut entry = list;
-        while !entry.is_null() {
-            let interface = &*entry;
-            entry = interface.ifa_next;
-            if interface.ifa_addr.is_null() || interface.ifa_flags & libc::IFF_UP as libc::c_uint == 0 {
-                continue;
-            }
-            let address = match (*interface.ifa_addr).sa_family as libc::c_int {
-                libc::AF_INET => IpAddr::V4(Ipv4Addr::from(u32::from_be((*interface.ifa_addr.cast::<libc::sockaddr_in>()).sin_addr.s_addr))),
-                libc::AF_INET6 => IpAddr::V6(Ipv6Addr::from((*interface.ifa_addr.cast::<libc::sockaddr_in6>()).sin6_addr.s6_addr)),
-                _ => continue,
-            };
-            found.push((std::ffi::CStr::from_ptr(interface.ifa_name).to_string_lossy().into_owned(), address));
-        }
-        libc::freeifaddrs(list);
-    }
-    found
-}
-
-fn registered(interfaces: Vec<(String, IpAddr)>, port: u16) -> Vec<String> {
-    let mut addresses: Vec<IpAddr> = interfaces.into_iter().filter(|(name, address)| reachable(name, *address)).map(|(_, address)| address).collect();
-    // IPv4 first: the LAN's, which is the one that most often answers.
-    addresses.sort_by_key(|address| address.is_ipv6());
-    addresses.dedup();
-    addresses.truncate(MOST_ADDRESSES);
-    addresses.iter().map(|address| std::net::SocketAddr::new(*address, port).to_string()).collect()
-}
-
-/// Where boards may reach this host, as it registers them: `address:port`.
-pub fn addresses(port: u16) -> Vec<String> {
-    registered(interfaces(), port)
 }
 
 #[cfg(test)]
@@ -238,6 +181,10 @@ mod tests {
     }
 
     fn host(ticket_life: Duration, patience: Duration) -> Host {
+        host_admitting(ticket_life, patience, |_| true)
+    }
+
+    fn host_admitting(ticket_life: Duration, patience: Duration, admits: fn(IpAddr) -> bool) -> Host {
         let folder = temporary("direct");
         let board = SigningKey::from_bytes(&[5; 32]);
         boards::open_window(&folder, u64::MAX).unwrap();
@@ -247,7 +194,7 @@ mod tests {
         let tickets = Arc::new(Tickets::new(ticket_life));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let door = Arc::new(Door { identity: identity.clone(), core, boards: folder.clone(), tickets: tickets.clone(), patience });
+        let door = Arc::new(Door { identity: identity.clone(), core, boards: folder.clone(), tickets: tickets.clone(), patience, admits });
         std::thread::spawn(move || serve(listener, door));
         Host { address, identity, tickets, folder, board, port: echo_port(), core_closed, core_taken }
     }
@@ -488,6 +435,66 @@ mod tests {
         round_trip(&mut stream, &mut board, b"after a pause");
     }
 
+    /// One request on a `boards` or `vault` channel, sent in two messages: a line is a line
+    /// however it is cut.
+    fn ask(stream: &mut TcpStream, board: &mut Board, request: &str) -> serde_json::Value {
+        let (start, end) = request.split_at(request.len() / 2);
+        send(stream, &board.seal(start.as_bytes()));
+        send(stream, &board.seal(format!("{end}\n").as_bytes()));
+        let reply = board.open(&receive(stream).expect("an answer")).unwrap();
+        assert_eq!(reply.last(), Some(&b'\n'));
+        serde_json::from_slice(&reply).unwrap()
+    }
+
+    #[test]
+    fn a_trusted_board_keeps_the_list_over_a_channel() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let host = usual();
+        let waiting = SigningKey::from_bytes(&[6; 32]);
+        let (mut stream, mut board) = host.present(&host.ticket(), Board::of(waiting.clone()));
+        assert_eq!(board.open(&receive(&mut stream).expect("a verdict")).unwrap(), b"pending 1");
+        let (mine, other) = (STANDARD.encode(host.board.verifying_key().as_bytes()), STANDARD.encode(waiting.verifying_key().as_bytes()));
+
+        let (mut stream, mut board) = host.channel(&host.ticket(), "boards");
+        let listed = ask(&mut stream, &mut board, r#"{"list":{}}"#);
+        assert_eq!((listed["trusted"][0]["key"].as_str(), listed["pending"][0]["key"].as_str()), (Some(&mine[..]), Some(&other[..])));
+        assert_eq!(listed["pending"][0]["name"], "Test Mac");
+        assert_eq!(ask(&mut stream, &mut board, &format!(r#"{{"trust":{{"key":"{mine}"}}}}"#)), serde_json::json!({ "error": "not_pending" }));
+        assert_eq!(ask(&mut stream, &mut board, &format!(r#"{{"trust":{{"key":"{other}"}}}}"#)), serde_json::json!({ "ok": true }));
+        // The one just trusted gets a channel now.
+        let (mut second, mut second_board) = host.present(&host.ticket(), Board::of(waiting.clone()));
+        assert_eq!(second_board.open(&receive(&mut second).expect("a verdict")).unwrap(), b"trusted");
+        send(&mut second, &second_board.seal(b"core"));
+        round_trip(&mut second, &mut second_board, b"second");
+
+        // A board may forget itself, the last one too: its next request ends the channel,
+        // and from then on everybody waits.
+        assert_eq!(ask(&mut stream, &mut board, &format!(r#"{{"forget":{{"key":"{other}"}}}}"#)), serde_json::json!({ "ok": true }));
+        assert_eq!(ask(&mut stream, &mut board, &format!(r#"{{"forget":{{"key":"{mine}"}}}}"#)), serde_json::json!({ "ok": true }));
+        send(&mut stream, &board.seal(b"{\"list\":{}}\n"));
+        assert_closed(&mut stream);
+        let (mut stream, mut board) = host.present(&host.ticket(), Board::of(host.board.clone()));
+        assert_eq!(board.open(&receive(&mut stream).expect("a verdict")).unwrap(), b"pending 0");
+    }
+
+    #[test]
+    fn a_trusted_board_gets_and_sets_the_vault_key_over_a_channel() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let host = usual();
+        let (mut stream, mut board) = host.channel(&host.ticket(), "vault");
+        let (key, other) = (STANDARD.encode([1u8; 32]), STANDARD.encode([2u8; 32]));
+        assert_eq!(ask(&mut stream, &mut board, r#"{"get":{}}"#), serde_json::json!({ "error": "no_key" }));
+        assert_eq!(ask(&mut stream, &mut board, &format!(r#"{{"set":{{"key":"{key}"}}}}"#)), serde_json::json!({ "ok": true }));
+        assert_eq!(ask(&mut stream, &mut board, &format!(r#"{{"set":{{"key":"{other}"}}}}"#)), serde_json::json!({ "error": "different_key" }));
+        assert_eq!(ask(&mut stream, &mut board, r#"{"get":{}}"#), serde_json::json!({ "key": key }));
+
+        // Forgotten, a board's next request ends the channel, with no key.
+        let mine = STANDARD.encode(host.board.verifying_key().as_bytes());
+        assert_eq!(boards::answer(&host.folder, &mine, format!(r#"{{"forget":{{"key":"{mine}"}}}}"#).as_bytes(), boards::now()), Some("{\"ok\":true}\n".into()));
+        send(&mut stream, &board.seal(b"{\"get\":{}}\n"));
+        assert_closed(&mut stream);
+    }
+
     #[test]
     fn tickets_are_few_and_single_use() {
         let mut tickets = Tickets::new(Duration::from_secs(30));
@@ -502,30 +509,15 @@ mod tests {
     }
 
     #[test]
-    fn registers_only_addresses_a_board_could_reach() {
-        let interface = |name: &str, address: &str| (name.to_string(), address.parse::<IpAddr>().unwrap());
-        let found = vec![
-            interface("lo", "127.0.0.1"),
-            interface("lo", "::1"),
-            interface("eth0", "2804:14c:1::5"),
-            interface("eth0", "fe80::1"),
-            interface("eth0", "fd00::1"),
-            interface("eth0", "192.168.1.20"),
-            interface("eth0", "169.254.3.4"),
-            interface("docker0", "172.17.0.1"),
-            interface("br-1a2b3c", "172.18.0.1"),
-            interface("veth9f", "10.9.0.1"),
-            interface("virbr0", "192.168.122.1"),
-            interface("wlan0", "10.0.0.7"),
-            interface("wlan0", "10.0.0.7"),
-        ];
-        assert_eq!(registered(found, 47470), ["192.168.1.20:47470", "10.0.0.7:47470", "[2804:14c:1::5]:47470"]);
-        let many = (1..=20).map(|at| interface("eth0", &format!("10.0.0.{at}"))).collect();
-        assert_eq!(registered(many, 1).len(), MOST_ADDRESSES);
-        // What this machine has passes the server's check ("address:port").
-        for address in addresses(47470) {
-            assert!(address.parse::<std::net::SocketAddr>().is_ok_and(|parsed| parsed.port() == 47470), "{address}");
-        }
+    fn only_admitted_sources_get_as_far_as_the_handshake() {
+        let host = host_admitting(Duration::from_secs(30), Duration::from_secs(5), crate::transport::is_tailscale);
+        let mut stream = TcpStream::connect(host.address).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        // Loopback is no Tailscale source: closed before any answer to the board's key.
+        let key = Board::of(host.board.clone()).key();
+        let _ = stream.write_all(&[&(key.len() as u32).to_be_bytes()[..], &key[..]].concat());
+        assert_closed(&mut stream);
+        assert_eq!(host.core_taken.load(Ordering::SeqCst), 0);
     }
 
     #[test]

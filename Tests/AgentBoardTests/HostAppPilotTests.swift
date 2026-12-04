@@ -62,7 +62,7 @@ import Testing
         print("boards: found \(found.trusted.map(\.fingerprint)) trusted, \(found.pending.map(\.fingerprint)) pending")
         func opensCore(_ computer: HostStores) async -> Bool {
             guard let target = computer.account.channel(to: host) else { return false }
-            let opening = Task.detached { HostChannel.open(server: target.server, token: target.token, host: host, hostKey: target.key, board: target.board).channel }
+            let opening = Task.detached { HostChannel.open(server: target.server, token: target.token, host: target.host, hostKey: target.key, board: target.board).channel }
             let channel = await opening.value
             if let channel { close(channel) }
             return channel != nil
@@ -180,11 +180,11 @@ import Testing
         print("pilot: the host trusts \(listed.trusted.map(\.fingerprint)) and has \(listed.pending.count) pending")
         print("pilot: connected in \(Int(Date().timeIntervalSince(opening) * 1000)) ms")
         let files = try #require(store.files)
-        // What of that is the channel itself, and what trying the host's own addresses first costs.
+        // What of that is the channel itself.
         if let target = account.channel(to: host.id) {
-            func opening(_ addresses: [String]) async -> Int {
+            func opening() async -> Int {
                 let asked = Date()
-                let channel = await Task.detached { HostChannel.open(server: target.server, token: target.token, host: host.id, hostKey: target.key, board: target.board, addresses: addresses).channel }.value
+                let channel = await Task.detached { HostChannel.open(server: target.server, token: target.token, host: target.host, hostKey: target.key, board: target.board).channel }.value
                 if let channel { close(channel) }
                 return Int(Date().timeIntervalSince(asked) * 1000)
             }
@@ -192,7 +192,7 @@ import Testing
             store.reconnect()
             try await waitUntil(30) { store.core != nil && store.core !== first && store.isLoaded }
             print("pilot: connected again, the server already spoken to, in \(Int(Date().timeIntervalSince(again) * 1000)) ms")
-            print("pilot: a channel alone opens in \(await opening([])) ms through the relay, and in \(await opening(target.host.addresses)) ms with the host's \(target.host.addresses.count) addresses tried first")
+            print("pilot: a channel alone opens in \(await opening()) ms")
         }
 
         // Whatever happens below, nothing of this stays on the host.
@@ -343,27 +343,6 @@ import Testing
         // In the host's language: whatever it is, it is git's and not "couldn't reach".
         #expect(projects.errorMessage?.isEmpty == false && projects.errorMessage?.contains(host.name) == false)
         projects.errorMessage = nil
-
-        // With a way straight to the host (`AGENTBOARD_PILOT_ADDRESS`, e.g. a tunnel to its port),
-        // the live store moves from the relay onto it, and what it mirrors carries on.
-        if let address = Self.environment["AGENTBOARD_PILOT_ADDRESS"] {
-            func roundTrip() async -> Int {
-                let asked = Date()
-                _ = await store.run("true", [])
-                return Int(Date().timeIntervalSince(asked) * 1000)
-            }
-            let before = store.hostPath, relayed = await roundTrip(), old = store.core
-            account.directAddresses = { _ in [address] }
-            await hosts.retryDirect()
-            try await waitUntil(20) { store.core != nil && store.core !== old && store.isLoaded }
-            try await waitUntil(5) { store.hostPath == DirectTransport.id }
-            let direct = await roundTrip()
-            print("pilot: the store was on \(before.map { "\($0)" } ?? "?") (\(relayed) ms a round trip) and is now on \(store.hostPath.map { "\($0)" } ?? "?") (\(direct) ms)")
-            #expect({ store.hostPath == DirectTransport.id }(), "the store moved to the direct path")
-            #expect(store.notice == nil && store.agents(in: worktree.path).contains { $0.id == runner.id }, "its cards are still there")
-            try await waitUntil(20) { store.sessions[runner.id]?.state == .running }
-            #expect(store.sessions[runner.id]?.state == .running, "the runner is still mirrored, running")
-        }
 
         // A project of the same name from another origin gets a clone of its own on the host.
         let twin = folder.appendingPathComponent("twin/\(name)")

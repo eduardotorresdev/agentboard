@@ -6,11 +6,9 @@ use std::process::Command;
 
 use serde_json::{json, Map, Value};
 
-use crate::direct;
-
 /// A way boards reach this host: what it registers so they can find it.
-/// shortcut: no `incoming()` yet: every transport so far shares the direct listener (wildcard
-/// bind) and `direct::serve`; it comes with the first transport that accepts on its own.
+/// shortcut: no `incoming()` yet: the one transport so far is served by the direct listener
+/// (wildcard bind, Tailscale sources only) and `direct::serve`; it comes with a second one.
 pub trait Transport: Send + Sync {
     /// The same name the board side uses.
     fn id(&self) -> &'static str;
@@ -60,43 +58,10 @@ pub fn is_tailscale(address: IpAddr) -> bool {
     }
 }
 
-/// The transports this host advertises, in `AGENTBOARD_TRANSPORTS` order (default
-/// "tailscale,direct,relay"). `direct` and `relay` are always served for older boards; only
-/// their place in the order matters, for which addresses come first.
-pub fn order() -> Vec<String> {
-    parse_order(std::env::var("AGENTBOARD_TRANSPORTS").ok().as_deref())
-}
-
-fn parse_order(setting: Option<&str>) -> Vec<String> {
-    setting.unwrap_or("tailscale,direct,relay").split(',').map(|id| id.trim().to_string()).filter(|id| !id.is_empty()).collect()
-}
-
-/// What this host registers: `addresses` for older boards (Tailscale's first, when it comes
-/// before `direct`) and `paths` for new ones.
-pub fn places(port: u16) -> (Vec<String>, Value) {
+/// What this host registers as `paths`: each transport that is up, by its id.
+pub fn paths(port: u16) -> Value {
     let transports: Vec<Box<dyn Transport>> = vec![Box::new(Tailscale { port })];
-    combined(&order(), &transports, direct::addresses(port))
-}
-
-fn combined(order: &[String], transports: &[Box<dyn Transport>], direct: Vec<String>) -> (Vec<String>, Value) {
-    let mut paths = Map::new();
-    let mut addresses: Vec<String> = Vec::new();
-    for id in order {
-        if id == "direct" {
-            addresses.extend(direct.iter().cloned());
-        } else if let Some(transport) = transports.iter().find(|transport| transport.id() == id) {
-            if let Some(entry) = transport.advertise() {
-                addresses.extend(entry["addresses"].as_array().into_iter().flatten().filter_map(|address| address.as_str().map(String::from)));
-                paths.insert(id.clone(), entry);
-            }
-        }
-    }
-    // `direct` left out of the order still lists its addresses, last: older boards need them.
-    addresses.extend(direct);
-    let mut seen = std::collections::HashSet::new();
-    addresses.retain(|address| seen.insert(address.clone()));
-    addresses.truncate(direct::MOST_ADDRESSES);
-    (addresses, Value::Object(paths))
+    Value::Object(transports.iter().filter_map(|transport| Some((transport.id().to_string(), transport.advertise()?))).collect::<Map<_, _>>())
 }
 
 /// One line for `agentboard status`.
@@ -114,16 +79,6 @@ pub fn status_line(port: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct Fixed(&'static str, Option<Value>);
-    impl Transport for Fixed {
-        fn id(&self) -> &'static str {
-            self.0
-        }
-        fn advertise(&self) -> Option<Value> {
-            self.1.clone()
-        }
-    }
 
     #[test]
     fn tailscale_sources_are_its_two_ranges_only() {
@@ -155,33 +110,5 @@ mod tests {
         assert_eq!(advertised(&json!({}), 47470), None);
         assert_eq!(advertised(&json!({ "Self": { "TailscaleIPs": ["192.168.1.2"] } }), 47470), None, "not a Tailscale address");
         assert_eq!(advertised(&json!({ "Self": { "TailscaleIPs": ["100.64.0.9"] } }), 1), Some(json!({ "addresses": ["100.64.0.9:1"], "dns_name": null })));
-    }
-
-    #[test]
-    fn order_comes_from_the_setting() {
-        assert_eq!(parse_order(None), ["tailscale", "direct", "relay"]);
-        assert_eq!(parse_order(Some(" direct , relay,")), ["direct", "relay"]);
-    }
-
-    #[test]
-    fn tailscale_addresses_come_first_within_the_limit_and_in_paths() {
-        let tailscale: Vec<Box<dyn Transport>> = vec![Box::new(Fixed("tailscale", Some(json!({ "addresses": ["100.64.0.9:47470"], "dns_name": "h.ts.net" }))))];
-        let lan: Vec<String> = (1..=9).map(|n| format!("192.168.1.{n}:47470")).collect();
-        let order = |text: &str| parse_order(Some(text));
-
-        let (addresses, paths) = combined(&order("tailscale,direct,relay"), &tailscale, lan.clone());
-        assert_eq!(addresses.len(), 8);
-        assert_eq!(addresses[0], "100.64.0.9:47470");
-        assert_eq!(addresses[1..], lan[..7]);
-        assert_eq!(paths, json!({ "tailscale": { "addresses": ["100.64.0.9:47470"], "dns_name": "h.ts.net" } }));
-
-        // Pointed back: direct first, Tailscale still listed after it.
-        let (addresses, _) = combined(&order("direct,tailscale"), &tailscale, lan[..2].to_vec());
-        assert_eq!(addresses, ["192.168.1.1:47470", "192.168.1.2:47470", "100.64.0.9:47470"]);
-        // Tailscale left out: no paths, the direct addresses still listed.
-        assert_eq!(combined(&order("relay"), &tailscale, lan[..1].to_vec()), (vec!["192.168.1.1:47470".to_string()], json!({})));
-        // Tailscale down: nothing advertised for it.
-        let down: Vec<Box<dyn Transport>> = vec![Box::new(Fixed("tailscale", None))];
-        assert_eq!(combined(&order("tailscale,direct"), &down, lan[..1].to_vec()), (vec!["192.168.1.1:47470".to_string()], json!({})));
     }
 }

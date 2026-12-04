@@ -10,7 +10,7 @@ struct HostTransportTests {
     /// A host's end of one stream: the handshake, then its verdict after `delay`.
     final class FakeHost: @unchecked Sendable {
         let identity: Curve25519.Signing.PrivateKey
-        let verdict: String?, delay: Double, expectsTicket: Bool
+        let verdict: String?, delay: Double
         private let lock = NSLock()
         private var _tickets: [Data] = [], _hungUp = false
         var tickets: [Data] { lock.withLock { _tickets } }
@@ -18,8 +18,8 @@ struct HostTransportTests {
         var hungUp: Bool { lock.withLock { _hungUp } }
 
         /// `verdict` nil: the host never answers the proof.
-        init(verdict: String?, delay: Double = 0, expectsTicket: Bool = true, identity: Curve25519.Signing.PrivateKey = FakeHost.identity) {
-            (self.verdict, self.delay, self.expectsTicket, self.identity) = (verdict, delay, expectsTicket, identity)
+        init(verdict: String?, delay: Double = 0, identity: Curve25519.Signing.PrivateKey = FakeHost.identity) {
+            (self.verdict, self.delay, self.identity) = (verdict, delay, identity)
         }
 
         /// The host's identity: every fake is the same host reached different ways.
@@ -48,13 +48,13 @@ struct HostTransportTests {
             let keys = secret.hkdfDerivedSymmetricKey(using: SHA256.self, salt: salt, sharedInfo: info, outputByteCount: 64).withUnsafeBytes { Data($0) }
             let (opening, sealing) = (SymmetricKey(data: keys.prefix(32)), SymmetricKey(data: keys.suffix(32)))
             var heard: [Data] = []
-            for number in 0..<(expectsTicket ? 3 : 2) {
+            for number in 0..<3 {
                 guard let message = Self.frame(from: fd), message.count >= 16,
                       let box = try? ChaChaPoly.SealedBox(nonce: HostChannel.nonce(UInt64(number)), ciphertext: message.dropLast(16), tag: message.suffix(16)),
                       let plain = try? ChaChaPoly.open(box, using: opening) else { return }
                 heard.append(plain)
             }
-            if expectsTicket { lock.withLock { _tickets.append(heard[0]) } }
+            lock.withLock { _tickets.append(heard[0]) }
             Thread.sleep(forTimeInterval: delay)
             guard let verdict else { return markHungUp(after: fd) }
             let sealed = try! ChaChaPoly.seal(Data(verdict.utf8), using: sealing, nonce: HostChannel.nonce(0))
@@ -102,7 +102,6 @@ struct HostTransportTests {
     struct Fake: HostTransport {
         let id: String
         var title: String { "Fake \(id)" }
-        var needsTicket = true
         var host: FakeHost?
         var available: @Sendable () -> TransportAvailability = { .ready }
         let dials = Count()
@@ -130,24 +129,16 @@ struct HostTransportTests {
         init(_ value: Value) { self.value = value }
     }
 
-    @Test func theOrderComesFromTheSettingAndSkipsWhatItDoesNotKnow() {
-        let server = URL(string: "https://example.invalid")!
-        #expect(HostChannel.transports(server: server, token: "t", order: "relay, tailscale,carrier-pigeon,direct").map(\.id) == ["relay", "tailscale", "direct"])
-        #expect(HostChannel.transports(server: server, token: "t", order: "tailscale").map(\.id) == ["tailscale"])
-        #expect(HostChannel.transports(server: server, token: "t", order: "").isEmpty)
-    }
-
-    @Test func eachAttemptThatNeedsATicketGetsItsOwn() throws {
+    @Test func eachAttemptGetsATicketOfItsOwn() throws {
         // Every host thinks it over for a second, so each has read its ticket before one wins and the others are closed.
-        let first = FakeHost(verdict: "trusted", delay: 1), second = FakeHost(verdict: "trusted", delay: 1), keyless = FakeHost(verdict: "trusted", delay: 1, expectsTicket: false)
+        let first = FakeHost(verdict: "trusted", delay: 1), second = FakeHost(verdict: "trusted", delay: 1)
         let tickets = Count()
-        let opened = open([Fake(id: "a", host: first), Fake(id: "b", host: second), Fake(id: "c", needsTicket: false, host: keyless)], key: FakeHost.identity, tickets: tickets)
+        let opened = open([Fake(id: "a", host: first), Fake(id: "b", host: second)], key: FakeHost.identity, tickets: tickets)
         if let fd = opened.channel { close(fd) }
         #expect(opened.channel != nil)
-        #expect(tickets.count == 2, "a ticket for each attempt that needs one, none for the one that doesn't")
+        #expect(tickets.count == 2, "a ticket for each attempt")
         try waitUntil { first.tickets.count == 1 && second.tickets.count == 1 }
         #expect(first.tickets[0] != second.tickets[0], "no ticket is shared between attempts")
-        #expect(keyless.tickets.isEmpty)
     }
 
     @Test func theFirstHandshakeWinsAndTheOthersAreClosed() throws {
@@ -233,7 +224,7 @@ struct HostTransportTests {
         let port = UInt16(bigEndian: address.sin6_port)
         let transport = TailscaleTransport(interfaces: { [] })
         func dial(_ path: HostPath?) -> HostChannel.Line? {
-            let line = transport.dial(HostRecord(id: UUID(), addresses: ["127.0.0.1:\(port)"], paths: path.map { ["tailscale": $0] } ?? [:]), timeout: 5)
+            let line = transport.dial(HostRecord(id: UUID(), paths: path.map { ["tailscale": $0] } ?? [:]), timeout: 5)
             line?.close()
             line?.dispose()
             return line

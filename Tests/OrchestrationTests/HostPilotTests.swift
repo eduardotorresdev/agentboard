@@ -5,8 +5,8 @@ import Foundation
 import Testing
 @testable import Orchestration
 
-/// A real host, reached as the board reaches it: through the account server's relay, sealed end
-/// to end (docs/hosts.md). Needs a signed-in account whose first online host runs `agentboard`:
+/// A real host, reached as the board reaches it: over Tailscale, sealed end to end
+/// (docs/hosts.md, docs/transports.md). Needs a signed-in account whose first online host runs `agentboard`:
 /// `AGENTBOARD_PILOT=<account.json> scripts/test-safe --filter HostPilotTests`, the file holding what
 /// `/v1/login/poll` answered (`token`, `account`). Leaves nothing on the host.
 @MainActor struct HostPilotTests {
@@ -16,7 +16,7 @@ import Testing
         var name: String
         var public_key: String
         var online: Bool
-        var addresses: [String]?
+        var paths: [String: HostPath]?
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTBOARD_PILOT"] != nil))
@@ -35,11 +35,7 @@ import Testing
         // `board.key` beside the account file, the private key in base64.
         let kept = try String(contentsOf: URL(fileURLWithPath: environment["AGENTBOARD_PILOT"]!).deletingLastPathComponent().appendingPathComponent("board.key"), encoding: .utf8)
         let pilot = HostChannel.Board(key: try Curve25519.Signing.PrivateKey(rawRepresentation: try #require(Data(base64Encoded: kept))), name: "pilot")
-        // `AGENTBOARD_PILOT_RELAY=1` keeps to the relay, to compare.
-        // `AGENTBOARD_PILOT_ADDRESS` reaches the host's port some other way (a tunnel), for a
-        // test process macOS keeps off the local network.
-        let addresses = environment["AGENTBOARD_PILOT_ADDRESS"].map { [$0] }
-            ?? (environment["AGENTBOARD_PILOT_RELAY"] == nil ? host.addresses ?? [] : [])
+        let record = HostRecord(id: id, paths: host.paths ?? [:])
 
         func waitUntil(_ seconds: Double = 30, _ condition: () async -> Bool) async throws {
             let deadline = Date().addingTimeInterval(seconds)
@@ -48,7 +44,7 @@ import Testing
 
         let opening = Date()
         let link = CoreLink {
-            let opened = HostChannel.open(server: server, token: token, host: id, hostKey: key, board: pilot, addresses: addresses,
+            let opened = HostChannel.open(server: server, token: token, host: record, hostKey: key, board: pilot,
                                           took: { print("pilot: took the \($0) path") })
             if case .pending = opened { print("pilot: the host doesn't trust \(HostChannel.fingerprint(of: pilot.key.publicKey.rawRepresentation)) yet") }
             guard let fd = opened.channel else { return .failure(.noCore) }
@@ -64,8 +60,8 @@ import Testing
         #expect(String(decoding: system.output, as: UTF8.self) == "Linux\n")
         let git = try #require(await board.run("git", ["--version"]))
         #expect(git.status == 0 && String(decoding: git.output, as: UTF8.self).hasPrefix("git version"))
-        let echoed = try #require(await board.run("cat", [], input: Data("through the relay".utf8)))
-        #expect(String(decoding: echoed.output, as: UTF8.self) == "through the relay")
+        let echoed = try #require(await board.run("cat", [], input: Data("through the channel".utf8)))
+        #expect(String(decoding: echoed.output, as: UTF8.self) == "through the channel")
         let home = String(decoding: try #require(await board.run("sh", ["-c", "printf %s \"$HOME\""])).output, as: UTF8.self)
         #expect(home.hasPrefix("/"))
 
@@ -108,7 +104,7 @@ import Testing
         }
 
         // A second board attaches and sees the same screen.
-        let again = try #require(HostChannel.open(server: server, token: token, host: id, hostKey: key, board: pilot, addresses: addresses).channel)
+        let again = try #require(HostChannel.open(server: server, token: token, host: record, hostKey: key, board: pilot).channel)
         let other = try CoreClient.open(on: again).get()
         let mirror = AgentSession(cols: 80, rows: 24)
         mirror.host(on: other, id: runner.id)
@@ -119,13 +115,12 @@ import Testing
 
         link.send(.removeCard(runner.id))
 
-        // Six channels at once, as a page's connections: the host keeps two spares, the rest
-        // are announced to it.
+        // Six channels at once, as a page's connections.
         let burst = Date()
         let opened = await withTaskGroup(of: Double?.self) { group -> [Double] in
             for _ in 0..<6 {
                 group.addTask {
-                    guard let fd = HostChannel.open(server: server, token: token, host: id, hostKey: key, board: pilot, addresses: addresses).channel else { return nil }
+                    guard let fd = HostChannel.open(server: server, token: token, host: record, hostKey: key, board: pilot).channel else { return nil }
                     close(fd)
                     return Date().timeIntervalSince(burst) * 1000
                 }

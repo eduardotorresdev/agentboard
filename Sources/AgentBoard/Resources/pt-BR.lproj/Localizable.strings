@@ -438,8 +438,6 @@
 "This host's identity changed. If you reinstalled it, trust the new identity in its dialog, under Compute; otherwise something else is answering in its place." = "A identidade deste host mudou. Se você o reinstalou, confie na nova identidade no diálogo dele, em Compute; senão, outra coisa está respondendo no lugar dele.";
 "%@ can't sign in to this repository's server. Set up git credentials on that host (an SSH key or a credential helper), then try again." = "%@ não consegue se autenticar no servidor deste repositório. Configure as credenciais do git nesse host (uma chave SSH ou um credential helper) e tente de novo.";
 "%@ took too long to answer and was given up on." = "%@ demorou demais para responder e a espera foi encerrada.";
-"Direct" = "Direto";
-"Relayed, slower" = "Via relay, lento";
 "Sync skills to %@?" = "Sincronizar skills com %@?";
 "After this, the host is kept in sync each time it connects. Without it, agents there work with what the host has." = "Depois disso, o host é sincronizado sempre que conecta. Sem isso, os agentes de lá trabalham com o que o host tem.";
 "Not Now" = "Agora não";
@@ -461,10 +459,6 @@
 "Sign out everywhere? Click again" = "Sair em todos? Clique de novo";
 "Signs out every computer showing this account. Hosts keep running." = "Sai de todos os computadores que mostram esta conta. Os hosts continuam rodando.";
 "Servers copied: %@." = "Servidores copiados: %@.";
-"Direct when this Mac and the host share a network, or the host's port 47470 is reachable." = "Direto quando este Mac e o host estão na mesma rede, ou quando a porta 47470 do host é alcançável.";
-"Try the direct connection now" = "Tentar a conexão direta agora";
-"Trying the direct connection…" = "Tentando a conexão direta…";
-"The host didn't answer directly; still relayed." = "O host não respondeu direto; continua via relay.";
 "%@: the versions it has on this Mac can't be installed on %@ (%@)." = "%1$@: as versões que ele tem neste Mac não podem ser instaladas em %2$@ (%3$@).";
 "%@ is waiting to approve this Mac. Its dialog, under Compute, says how." = "%@ está esperando para aprovar este Mac. O diálogo dele, em Compute, diz como.";
 "Fingerprint %@" = "Impressão digital %@";
