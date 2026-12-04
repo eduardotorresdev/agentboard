@@ -282,7 +282,8 @@ struct Rig {
     let project: Project
 
     /// `coreVersion`: the protocol the host's core speaks; 10 is one from before intents.
-    init(coreVersion: Int = CoreProtocol.version) async throws {
+    /// `localCore`: this Mac's store connects to that same core too (`CoreMode.thisMac`).
+    init(coreVersion: Int = CoreProtocol.version, localCore: Bool = false) async throws {
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("agentboard-rig-\(UUID().uuidString.prefix(8))")
         let origin = folder.appendingPathComponent("origin.git"), home = folder.appendingPathComponent("home")
         self.home = home
@@ -301,8 +302,10 @@ struct Rig {
         let file = folder.appendingPathComponent("account.json")
         try Data(#"{"token":"secret","account":{"login":"octo"}}"#.utf8).write(to: file)
         let account = AccountStore(server: stub.server, session: stub.session, file: file)
-        let local = AgentStore(database: folder.appendingPathComponent("cards.sqlite"), connect: { .failure(.noCore) })
         let socket = socket
+        let local = AgentStore(database: folder.appendingPathComponent("cards.sqlite"), connect: {
+            localCore ? CoreClient.open(socketPath: socket, timeout: 10) : .failure(.noCore)
+        })
         hosts = HostStores(local: local, account: account) { _ in
             { (try? UnixSocket.connect(to: socket)).map { CoreClient.open(on: $0) } ?? .failure(.noCore) }
         }
@@ -507,6 +510,27 @@ struct Rig {
     await draft.submit()
     #expect(created.map { FileManager.default.fileExists(atPath: $0.path + "/.git") } == true)
     #expect(draft.step == "fetching", "the clone is there already")
+}
+
+/// An agent's worktree is made on the host it asks for and removed from there, on this Mac as on a host.
+@MainActor @Test(arguments: CoreMode.allCases) func worktreesAreCreatedAndRemovedOnEitherCore(_ mode: CoreMode) async throws {
+    let rig = try await Rig(mode)
+    defer { rig.cleanUp() }
+    try await waitUntil { rig.store(mode).isLoaded }
+    let caller = AgentRecord(id: UUID(), worktree: rig.repo.path, providerID: "claude", name: "Agent", frame: .zero,
+                             organization: rig.projects.organizationID)
+    rig.hosts.local.insert(caller)
+    let tools = ProjectTools(projects: rig.projects, agents: rig.hosts.local, hosts: rig.hosts)
+
+    let result = await tools.call("worktree_create", arguments: ["branch": "topic", "host": mode == .host ? "builder" : "this mac"], caller: caller.id)
+    #expect(!result.isError, "\(result)")
+    let text = result.content.map { if case .text(let text) = $0 { text } else { "" } }.joined()
+    let path = try #require(text.components(separatedBy: "worktree at ").last?.components(separatedBy: " on ").first)
+    #expect(FileManager.default.fileExists(atPath: path + "/.git"))
+    #expect(Git.worktrees(at: rig.repo.path)?.count == (mode == .thisMac ? 2 : 1), "made only where it was asked for")
+
+    try await rig.projects.remove(Worktree(path: path, branch: "topic", host: rig.host(mode)), from: rig.project, force: true)
+    #expect(!FileManager.default.fileExists(atPath: path))
 }
 
 // MARK: The tools
