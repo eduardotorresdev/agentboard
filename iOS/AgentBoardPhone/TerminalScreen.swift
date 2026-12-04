@@ -1,4 +1,6 @@
 import AgentRuntime
+import CryptoKit
+import PhotosUI
 import SwiftUI
 import TerminalCore
 import UIKit
@@ -37,6 +39,8 @@ struct TerminalPage: View {
     let card: Card
     @Environment(\.dismiss) private var dismiss
     @State private var control = false
+    @State private var photo: PhotosPickerItem?
+    @State private var attaching = false
     /// Where the caret sits in the composer, for the `@` list.
     @State private var selection: TextSelection?
     @State private var typing = false
@@ -151,6 +155,71 @@ struct TerminalPage: View {
         return ComposerDraft.matches(query.word, in: link.mentionables(for: card.id))
     }
 
+    /// The agents of other worktrees on this host, with where each is, for `@@`.
+    // shortcut: this host's agents only; the Mac's list spans every host of the organization.
+    private var remoteAgents: [(mention: BoardMention, place: String)] {
+        link.cards.filter { $0.runner == nil && $0.worktree != card.worktree }
+            .map { (BoardMention(name: $0.name, type: "agent", id: $0.id), ($0.worktree as NSString).lastPathComponent) }
+    }
+
+    /// The `@@` list: agents elsewhere the query before the caret names.
+    private var remoteMatches: [(mention: BoardMention, place: String)] {
+        guard let query = draft.remoteQuery(before: cursor) else { return [] }
+        return ComposerDraft.remoteMatches(query.word, in: remoteAgents)
+    }
+
+    /// Sends the draft: to the agents of other worktrees it mentions, when it does (as the Mac's
+    /// `@@`), otherwise to this agent.
+    // shortcut: the Mac also connects the two agents and tells this one; the phone only sends.
+    private func send() {
+        let targets = draft.remoteTargets { id in link.cards.contains { $0.id == id && $0.worktree != card.worktree } }
+        if targets.isEmpty {
+            link.prompt(card.id)
+        } else {
+            let text = draft.serialized.trimmingCharacters(in: .whitespacesAndNewlines)
+            for target in targets { link.send(BoardSay.prompt(target, text)) }
+            let names = targets.compactMap { id in link.cards.first { $0.id == id }?.name }
+            link.drafts[card.id] = nil
+            link.composerNotices[card.id] = "Sent to \(names.joined(separator: ", "))."
+        }
+        selection = nil
+    }
+
+    /// Copies the picture to the host's `attachments` folder, named by its content as the Mac
+    /// does, and puts its path in the draft.
+    private func attach(_ item: PhotosPickerItem) async {
+        attaching = true
+        defer { attaching = false; photo = nil }
+        guard let data = try? await item.loadTransferable(type: Data.self), data.count <= 16 * 1024 * 1024 else {
+            link.composerNotices[card.id] = "Couldn't attach the picture."
+            return
+        }
+        let digest = SHA256.hash(data: data).prefix(8).map { String(format: "%02x", $0) }.joined()
+        let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
+        guard let ran = await link.run("agentboard", ["data-folder"]), ran.status == 0 else {
+            link.composerNotices[card.id] = "Couldn't attach the picture."
+            return
+        }
+        let folder = String(decoding: ran.output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        let path = (folder as NSString).appendingPathComponent("attachments/\(digest)-picture.\(ext)")
+        do {
+            _ = try await link.ask("fs.write", ["path": path, "data": data.base64EncodedString()])
+        } catch {
+            link.composerNotices[card.id] = "Couldn't attach the picture: \(error.localizedDescription)"
+            return
+        }
+        var changed = draft
+        changed.text += (changed.text.isEmpty || changed.text.hasSuffix(" ") ? "" : " ") + path + " "
+        link.drafts[card.id] = changed
+    }
+
+    private func pickRemote(_ mention: BoardMention) {
+        var changed = draft
+        guard let caret = changed.pickRemote(mention, before: cursor) else { return }
+        link.drafts[card.id] = changed
+        selection = TextSelection(insertionPoint: caret)
+    }
+
     private func pick(_ mention: BoardMention) {
         var changed = draft
         guard let caret = changed.pick(mention, before: cursor) else { return }
@@ -163,10 +232,11 @@ struct TerminalPage: View {
         Binding(get: { draft.text }, set: { typed in
             let before = draft.text
             link.composerNotices[card.id] = nil
-            if let top = matches.first, typed.count == before.count + 1,
+            if typed.count == before.count + 1,
                case let changes = typed.difference(from: before), changes.count == 1,
                case .insert(_, "\n", _)? = changes.first {
-                return pick(top)
+                if let top = matches.first { return pick(top) }
+                if let top = remoteMatches.first { return pickRemote(top.mention) }
             }
             var changed = draft
             changed.text = typed
@@ -178,6 +248,11 @@ struct TerminalPage: View {
         let matches = matches
         return VStack(alignment: .leading, spacing: 6) {
             if !matches.isEmpty { MentionList(matches: matches, pick: pick).transition(.opacity) }
+            let remote = remoteMatches
+            if !remote.isEmpty {
+                MentionList(matches: remote.map(\.mention), places: Dictionary(remote.map { ($0.mention.id, $0.place) }, uniquingKeysWith: { a, _ in a }),
+                            pick: pickRemote).transition(.opacity)
+            }
             if let notice = link.composerNotices[card.id] {
                 Text(notice).font(Theme.Font.caption).foregroundStyle(Theme.ink).padding(.horizontal, 8)
             }
@@ -189,14 +264,18 @@ struct TerminalPage: View {
                 .accessibilityHint("Messages wait while you have text typed in the terminal. Delivers them now; your typed text is submitted with the first one.")
             }
             HStack(spacing: 8) {
-                TextField("Write to the agent; @ mentions a card", text: text, selection: $selection, axis: .vertical)
+                PhotosPicker(selection: $photo, matching: .images) {
+                    Image(systemName: attaching ? "ellipsis" : "paperclip").font(Theme.Font.label).foregroundStyle(Theme.ink)
+                        .frame(width: 36, height: 36)
+                }
+                .disabled(attaching)
+                .accessibilityLabel("Attach a picture")
+                .onChange(of: photo) { _, item in if let item { Task { await attach(item) } } }
+                TextField("Write to the agent; @ mentions a card, @@ another worktree's agent", text: text, selection: $selection, axis: .vertical)
                     .font(Theme.Font.body).foregroundStyle(Theme.ink)
                     .lineLimit(1...4)
                     .padding(.horizontal, 14).padding(.vertical, 10)
-                Button {
-                    link.prompt(card.id)
-                    selection = nil
-                } label: { Image(systemName: "arrow.up") }
+                Button { send() } label: { Image(systemName: "arrow.up") }
                     .buttonStyle(SolidButton())
                     .disabled(draft.isEmpty)
                     .opacity(draft.isEmpty ? 0.5 : 1)

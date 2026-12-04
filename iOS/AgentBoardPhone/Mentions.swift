@@ -119,6 +119,8 @@ struct ComposerDraft: Equatable {
 /// selected.
 struct MentionList: View {
     let matches: [BoardMention]
+    /// Where each agent of another worktree is (`@@`), said in place of its type.
+    var places: [UUID: String] = [:]
     let pick: (BoardMention) -> Void
 
     var body: some View {
@@ -130,7 +132,7 @@ struct MentionList: View {
                             Image(systemName: mention.symbol).font(Theme.Font.label).foregroundStyle(Theme.inkMuted).frame(width: 20)
                             Text(mention.shownName).font(Theme.Font.body).foregroundStyle(Theme.ink).lineLimit(1)
                             Spacer(minLength: 8)
-                            Text(mention.typeLabel).font(Theme.Font.caption).foregroundStyle(Theme.inkMuted).lineLimit(1)
+                            Text(places[mention.id] ?? mention.typeLabel).font(Theme.Font.caption).foregroundStyle(Theme.inkMuted).lineLimit(1)
                         }
                         .padding(.horizontal, 12)
                         .frame(minHeight: 44)
@@ -148,5 +150,40 @@ struct MentionList: View {
         // Rows of 44 with 4 between, in 6 of padding; four at most before it scrolls.
         .frame(height: CGFloat(min(matches.count, 4)) * 48 + 8)
         .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+    }
+}
+
+/// `@@`: agents of other worktrees, as the Mac composer's `RemoteAgent`. Mentioning one sends the
+/// draft to it instead of to this agent.
+extension ComposerDraft {
+    /// The `@@query` being typed before `cursor`: where `@@` sits and the query (spaces too, up to
+    /// the line's end), lowercased.
+    func remoteQuery(before cursor: String.Index) -> (at: String.Index, word: String)? {
+        let before = text[..<min(cursor, text.endIndex)]
+        guard let at = before.range(of: "@@", options: .backwards),
+              at.lowerBound == before.startIndex || before[before.index(before: at.lowerBound)].isWhitespace,
+              !before[at.upperBound...].contains(where: \.isNewline) else { return nil }
+        return (at.lowerBound, before[at.upperBound...].lowercased())
+    }
+
+    /// Replaces the `@@query` before `cursor` with the agent's mention and a space; the cursor after it.
+    mutating func pickRemote(_ mention: BoardMention, before cursor: String.Index) -> String.Index? {
+        guard let (at, _) = remoteQuery(before: cursor) else { return nil }
+        let inserted = mention.shown + " "
+        let offset = text.distance(from: text.startIndex, to: at) + inserted.count
+        text.replaceSubrange(at..<min(cursor, text.endIndex), with: inserted)
+        mentions.append(mention)
+        return text.index(text.startIndex, offsetBy: offset)
+    }
+
+    /// The agents still mentioned in the text that `isElsewhere` says live in another worktree.
+    func remoteTargets(_ isElsewhere: (UUID) -> Bool) -> [UUID] {
+        var seen = Set<UUID>()
+        return mentions.filter { $0.type == "agent" && text.contains($0.shown) && isElsewhere($0.id) && seen.insert($0.id).inserted }.map(\.id)
+    }
+
+    /// Agents of other worktrees whose name or place has `word` in it.
+    static func remoteMatches(_ word: String, in agents: [(mention: BoardMention, place: String)]) -> [(mention: BoardMention, place: String)] {
+        agents.filter { word.isEmpty || $0.mention.name.lowercased().contains(word) || $0.place.lowercased().contains(word) }
     }
 }
