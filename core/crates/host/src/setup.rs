@@ -47,6 +47,8 @@ struct Machine {
     chromium: bool,
     micromamba: bool,
     profile_has_path: bool,
+    /// Signed in to a tailnet and running.
+    tailscale_up: bool,
     /// The private toolchain's folder.
     tools: String,
 }
@@ -88,6 +90,8 @@ fn plan(machine: &Machine) -> Vec<Step> {
         step("system packages", rooted(packages.is_empty(), &|sudo| format!("{sudo}apt-get update && {sudo}env DEBIAN_FRONTEND=noninteractive apt-get install -y {packages}")));
         step("Docker", rooted(has("docker"), &|sudo| format!("curl -fsSL https://get.docker.com | {sudo}sh")));
         step("docker group", rooted(machine.docker_group || user == "root", &|sudo| format!("{sudo}usermod -aG docker {user}")));
+        // How boards reach this host (docs/transports.md); `tailscale up` prints the URL to sign in.
+        step("Tailscale", rooted(machine.tailscale_up, &|sudo| format!("(command -v tailscale >/dev/null || curl -fsSL https://tailscale.com/install.sh | {sudo}sh) && {sudo}tailscale up")));
         // Each worktree's programs run in a bubblewrap sandbox, which needs user namespaces.
         step("worktree sandbox", rooted(machine.sandbox, &|sudo| format!("[ -d /etc/apparmor.d ] || exit 0; printf '%s\\n' 'abi <abi/4.0>,' 'include <tunables/global>' 'profile bwrap /usr/bin/bwrap flags=(unconfined) {{' '  userns,' '  include if exists <local/bwrap>' '}}' | {sudo}tee /etc/apparmor.d/bwrap >/dev/null && {sudo}apparmor_parser -r /etc/apparmor.d/bwrap")));
         // Ubuntu's OOM daemon ends a user's services at 50% memory pressure for 20 seconds, which
@@ -180,6 +184,7 @@ fn inspect(home: &str, path: &str, sudo_user: Option<String>) -> Machine {
         chromium: std::fs::read_dir(format!("{home}/.cache/ms-playwright")).is_ok_and(|entries| entries.flatten().any(|entry| entry.file_name().to_string_lossy().starts_with("chromium"))),
         micromamba: on_path("micromamba", &format!("{tools}/bin")),
         profile_has_path: std::fs::read_to_string(format!("{home}/.profile")).is_ok_and(|profile| profile.contains(".local/bin")),
+        tailscale_up: output("tailscale", &["status", "--json"]).and_then(|status| serde_json::from_str::<serde_json::Value>(&status).ok()).is_some_and(|status| status["BackendState"] == "Running"),
         tools,
     }
 }
@@ -268,10 +273,11 @@ mod tests {
     #[test]
     fn without_root_a_fresh_machine_gets_a_private_toolchain() {
         let steps = plan(&fresh());
-        assert_eq!(names(&steps), ["system packages", "Docker", "docker group", "worktree sandbox", "memory pressure", "micromamba", "git, curl, nodejs, gh", "browser libraries", "claude", "codex", "copilot", "agy", "uv", "Chromium", "~/.local/bin on PATH"]);
+        assert_eq!(names(&steps), ["system packages", "Docker", "docker group", "Tailscale", "worktree sandbox", "memory pressure", "micromamba", "git, curl, nodejs, gh", "browser libraries", "claude", "codex", "copilot", "agy", "uv", "Chromium", "~/.local/bin on PATH"]);
         assert_eq!(*action(&steps, "system packages"), Action::NeedsRoot("sudo apt-get update && sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y git curl ca-certificates build-essential unzip bubblewrap ffmpeg gh".into()));
         assert_eq!(*action(&steps, "Docker"), Action::NeedsRoot("curl -fsSL https://get.docker.com | sudo sh".into()));
         assert_eq!(*action(&steps, "docker group"), Action::NeedsRoot("sudo usermod -aG docker dev".into()));
+        assert_eq!(*action(&steps, "Tailscale"), Action::NeedsRoot("(command -v tailscale >/dev/null || curl -fsSL https://tailscale.com/install.sh | sudo sh) && sudo tailscale up".into()));
         let Action::NeedsRoot(patience) = action(&steps, "memory pressure") else { panic!() };
         assert!(patience.contains("printf '[Service]\\nManagedOOMMemoryPressureLimit=90%%\\n' | sudo tee /etc/systemd/system/user@.service.d/90-agentboard.conf"), "{patience}");
         assert_eq!(
@@ -303,7 +309,7 @@ mod tests {
     #[test]
     fn with_sudo_the_system_installs_what_it_can_and_node_stays_private() {
         let steps = plan(&Machine { root: true, ..fresh() });
-        assert_eq!(names(&steps), ["system packages", "Docker", "docker group", "worktree sandbox", "memory pressure", "micromamba", "nodejs", "browser libraries", "claude", "codex", "copilot", "agy", "uv", "Chromium", "~/.local/bin on PATH"]);
+        assert_eq!(names(&steps), ["system packages", "Docker", "docker group", "Tailscale", "worktree sandbox", "memory pressure", "micromamba", "nodejs", "browser libraries", "claude", "codex", "copilot", "agy", "uv", "Chromium", "~/.local/bin on PATH"]);
         assert_eq!(*action(&steps, "system packages"), Action::Run("sudo -n apt-get update && sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y git curl ca-certificates build-essential unzip bubblewrap ffmpeg gh".into()));
         assert_eq!(*action(&steps, "Docker"), Action::Run("curl -fsSL https://get.docker.com | sudo -n sh".into()));
         assert_eq!(*action(&steps, "docker group"), Action::Run("sudo -n usermod -aG docker dev".into()));
@@ -315,7 +321,7 @@ mod tests {
     fn through_sudo_only_the_systems_part_runs_for_the_user_who_asked() {
         let asked = Machine { root: true, superuser: true, user: "root".into(), sudo_user: Some("dev".into()), programs: vec!["node"], ..fresh() };
         let steps = plan(&asked);
-        assert_eq!(names(&steps), ["system packages", "Docker", "docker group", "worktree sandbox", "memory pressure", "browser libraries"]);
+        assert_eq!(names(&steps), ["system packages", "Docker", "docker group", "Tailscale", "worktree sandbox", "memory pressure", "browser libraries"]);
         assert_eq!(*action(&steps, "system packages"), Action::Run("apt-get update && env DEBIAN_FRONTEND=noninteractive apt-get install -y git curl ca-certificates build-essential unzip bubblewrap ffmpeg gh".into()));
         assert_eq!(*action(&steps, "docker group"), Action::Run("usermod -aG docker dev".into()));
         assert_eq!(*action(&steps, "browser libraries"), Action::Run("npx -y playwright install-deps chromium".into()));
@@ -324,7 +330,7 @@ mod tests {
 
         // Logged in as root itself: everything, and root needs no docker group.
         let root = plan(&Machine { root: true, superuser: true, user: "root".into(), ..fresh() });
-        assert_eq!(names(&root).len(), 15);
+        assert_eq!(names(&root).len(), 16);
         assert_eq!(*action(&root, "docker group"), Action::Ok);
     }
 
@@ -339,12 +345,13 @@ mod tests {
             browser_libraries: true,
             chromium: true,
             profile_has_path: true,
+            tailscale_up: true,
             ..fresh()
         };
         for root in [false, true] {
             let steps = plan(&Machine { root, ..done.clone() });
             assert!(steps.iter().all(|step| step.action == Action::Ok), "{steps:?}");
-            assert_eq!(names(&steps), ["system packages", "Docker", "docker group", "worktree sandbox", "memory pressure", "git, Node and gh", "browser libraries", "claude", "codex", "copilot", "agy", "uv", "Chromium", "~/.local/bin on PATH"]);
+            assert_eq!(names(&steps), ["system packages", "Docker", "docker group", "Tailscale", "worktree sandbox", "memory pressure", "git, Node and gh", "browser libraries", "claude", "codex", "copilot", "agy", "uv", "Chromium", "~/.local/bin on PATH"]);
         }
     }
 

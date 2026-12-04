@@ -10,6 +10,7 @@ mod direct;
 mod relay;
 mod service;
 mod setup;
+mod transport;
 mod vault;
 mod wire;
 #[cfg(test)]

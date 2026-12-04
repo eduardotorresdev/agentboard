@@ -3,11 +3,6 @@
 //! core's socket or to a port on this machine's loopback.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::fs::File;
-use std::io::{Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream};
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,11 +13,10 @@ use tungstenite::Message;
 use zeroize::Zeroizing;
 
 use crate::account::Api;
-use crate::boards::{self, Verdict};
-use crate::channel::{self, Accepted, Carrying, Sealed, CHUNK, TAG};
+use crate::channel;
 use crate::config::{self, Config};
 use crate::direct::{self, Door, Tickets};
-use crate::wire::{connect, ready, wait, Refused, Wire, PATIENCE};
+use crate::wire::{connect, ready, wait, Refused, PATIENCE};
 
 pub struct Timing {
     /// The server reads a host silent for 150 seconds as offline.
@@ -68,7 +62,8 @@ struct Line<'a> {
     /// Told whether the line is up.
     up: &'a (dyn Fn(bool) + Sync),
     /// Where boards may reach this host directly, asked again with every `alive`.
-    addresses: &'a (dyn Fn() -> Vec<String> + Sync),
+    /// What it registers: `addresses` for older boards and `paths` for new ones.
+    addresses: &'a (dyn Fn() -> (Vec<String>, serde_json::Value) + Sync),
     /// Where the tickets the server announces go.
     tickets: &'a Tickets,
     /// Whether the account on disk is no longer `config`: a new login.
@@ -135,7 +130,7 @@ fn spare(server: &str, token: &str, host: &str, identity: &SigningKey, core: &Pa
         wire.incoming = Box::new(Primed { first: Some(first), rest: wire.incoming });
         let (identity, core, boards) = (identity.clone(), core.to_path_buf(), boards.to_path_buf());
         std::thread::spawn(move || {
-            if let Err(error) = serve(wire, &identity, None, &core, &boards) {
+            if let Err(error) = channel::serve(wire, &identity, None, &core, &boards) {
                 log(&format!("channel closed: {error}"));
             }
         });
@@ -163,7 +158,7 @@ fn listen(line: &Line) -> Ended {
     // On every start, so the account shows this build's version and the current name.
     let api = Api::new(line.server);
     let mut addresses = (line.addresses)();
-    if let Err(failed) = api.register(line.config, line.token, &addresses) {
+    if let Err(failed) = api.register(line.config, line.token, &addresses.0, &addresses.1) {
         return status(failed.status).unwrap_or(Ended::Retry(failed.to_string()));
     }
     let identity = match line.config.identity() {
@@ -201,7 +196,7 @@ fn listen(line: &Line) -> Ended {
                             let served = connect(&server, &format!("/v1/hosts/{host}/accept/{channel}"), &token)
                                 .map_err(|refused| format!("could not accept ({refused:?})"))
                                 .and_then(|link| link.into_wire(Instant::now() + PATIENCE).map_err(|error| error.to_string()))
-                                .and_then(|wire| serve(wire, &identity, None, &core, &boards));
+                                .and_then(|wire| channel::serve(wire, &identity, None, &core, &boards));
                             if let Err(error) = served {
                                 log(&format!("channel closed: {error}"));
                             }
@@ -243,7 +238,7 @@ fn listen(line: &Line) -> Ended {
             // The machine changed networks: boards must hear where it is now.
             let current = (line.addresses)();
             if current != addresses {
-                match api.register(line.config, line.token, &current) {
+                match api.register(line.config, line.token, &current.0, &current.1) {
                     Ok(()) => addresses = current,
                     // Anything else is tried again with the next `alive`.
                     Err(failed) => {
@@ -256,145 +251,6 @@ fn listen(line: &Line) -> Ended {
         }
         wait(&link.tcp, Some(ping_at.min(alive_at).saturating_duration_since(now)));
     }
-}
-
-/// One board's channel, from the handshake to either side leaving. With `tickets`, the board
-/// came straight to this host and must show one before anything else is done for it. Nothing
-/// is carried for a board that isn't on the list in `boards` ("Board identity").
-pub fn serve(mut wire: Wire, identity: &SigningKey, tickets: Option<(&Tickets, &dyn Fn())>, core: &Path, boards: &Path) -> Result<(), String> {
-    let next = |wire: &mut Wire| wire.incoming.next().ok_or("the board left before the channel was set up");
-    let Accepted { answer, ephemerals, mut from_board, mut to_board } = channel::accept(identity, &next(&mut wire)?)?;
-    if !wire.outgoing.send(answer.to_vec()) {
-        return Err("the board left before the channel was set up".into());
-    }
-    if let Some((tickets, _)) = tickets {
-        let mut ticket = Zeroizing::new(next(&mut wire)?);
-        from_board.open(&mut ticket)?;
-        if !tickets.take(&ticket) {
-            return Err("not a ticket this host was told of".into());
-        }
-    }
-    let mut proof = next(&mut wire)?;
-    from_board.open(&mut proof)?;
-    // No verdict, no record and no log for what proves nothing: anybody the server lets
-    // through can send it, as often as they like.
-    let Some((board, name)) = channel::proven(&proof, &ephemerals, &identity.verifying_key()) else { return Ok(()) };
-    let verdict = boards::admit(boards, &board, name, boards::now())?;
-    // The host's first sealed message.
-    let mut text = match verdict {
-        Verdict::Trusted => "trusted".to_string(),
-        Verdict::Pending(trusted) => format!("pending {trusted}"),
-    }
-    .into_bytes();
-    to_board.seal(&mut text)?;
-    if !wire.outgoing.send(text) || verdict != Verdict::Trusted {
-        // A board says what it wants without waiting for the verdict: read that before closing,
-        // or closing with it unread could reset the connection under the verdict.
-        wire.incoming.patience(Some(Instant::now() + Duration::from_secs(2)));
-        let _ = wire.incoming.next();
-        wire.outgoing.finish();
-        return Ok(());
-    }
-    if let Some((_, admitted)) = tickets {
-        admitted();
-    }
-    let mut kind = next(&mut wire)?;
-    from_board.open(&mut kind)?;
-    let carrying = Carrying::parse(&kind).ok_or("the board asked for something this host doesn't carry")?;
-    let caller = STANDARD.encode(board);
-    if carrying == Carrying::Boards {
-        wire.incoming.patience(None);
-        return manage(wire, from_board, to_board, &|request| boards::answer(boards, &caller, request, boards::now()));
-    }
-    if carrying == Carrying::Vault {
-        wire.incoming.patience(None);
-        // Asked again each time: a board forgotten meanwhile gets no key.
-        let trusted = || boards::load(boards).is_ok_and(|list| list.trusted.iter().any(|board| board.key == caller));
-        return manage(wire, from_board, to_board, &|request| trusted().then(|| crate::vault::answer(boards, request)));
-    }
-    let target = match carrying {
-        Carrying::Boards | Carrying::Vault => unreachable!("handled above"),
-        Carrying::Core => UnixStream::connect(core).map(OwnedFd::from).map_err(|error| format!("no core to connect to: {error}"))?,
-        // Loopback only: a board reaches what runs on this host, never what this host can reach.
-        Carrying::Tcp(port) => {
-            // Either loopback: a dev server may listen on `::1` alone.
-            let stream = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), PATIENCE)
-                .or_else(|_| TcpStream::connect_timeout(&SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)), PATIENCE))
-                .map_err(|error| format!("port {port}: {error}"))?;
-            let _ = stream.set_nodelay(true);
-            OwnedFd::from(stream)
-        }
-    };
-    wire.incoming.patience(None);
-    bridge(wire, File::from(target), from_board, to_board);
-    Ok(())
-}
-
-/// A channel carrying `boards` or `vault`: one JSON line per request and per reply, answered
-/// here by `answer` (None ends the channel). The core never learns who a board is.
-fn manage(mut wire: Wire, mut from_board: Sealed, mut to_board: Sealed, answer: &dyn Fn(&[u8]) -> Option<String>) -> Result<(), String> {
-    let mut unread = Vec::new();
-    while let Some(mut message) = wire.incoming.next() {
-        from_board.open(&mut message)?;
-        unread.extend(message);
-        while let Some(end) = unread.iter().position(|byte| *byte == b'\n') {
-            let request: Vec<u8> = unread.drain(..=end).collect();
-            // None: the board was forgotten since, by itself or at the host's terminal.
-            let Some(reply) = answer(&request[..end]) else {
-                wire.outgoing.finish();
-                return Ok(());
-            };
-            for chunk in reply.as_bytes().chunks(CHUNK) {
-                let mut message = chunk.to_vec();
-                to_board.seal(&mut message)?;
-                if !wire.outgoing.send(message) {
-                    return Ok(());
-                }
-            }
-        }
-        if unread.len() > CHUNK {
-            return Err("a request with no end".into());
-        }
-    }
-    Ok(())
-}
-
-/// Pipes `target` to the board and back until either side ends, which ends the other: the
-/// core learns the board left by its connection closing.
-fn bridge(wire: Wire, target: File, mut from_board: Sealed, mut to_board: Sealed) {
-    let Wire { mut incoming, mut outgoing, tcp } = wire;
-    let (tcp, target) = (&tcp, &target);
-    std::thread::scope(|scope| {
-        scope.spawn(move || {
-            let mut chunk = vec![0u8; CHUNK];
-            loop {
-                let count = match (&*target).read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(count) => count,
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                };
-                // The transport takes its message whole, so each one is allocated: once.
-                let mut message = Vec::with_capacity(count + TAG);
-                message.extend_from_slice(&chunk[..count]);
-                if to_board.seal(&mut message).is_err() || !outgoing.send(message) {
-                    break;
-                }
-            }
-            outgoing.finish();
-            // Wakes the other direction, waiting on this stream.
-            let _ = tcp.shutdown(Shutdown::Both);
-        });
-        while let Some(mut message) = incoming.next() {
-            if from_board.open(&mut message).is_err() || (&*target).write_all(&message).is_err() {
-                break;
-            }
-        }
-        // Ends the other direction's read, and its write if it is in one.
-        // SAFETY: shutdown only takes a descriptor, open for as long as `target` lives.
-        unsafe { libc::shutdown(target.as_raw_fd(), libc::SHUT_RDWR) };
-        let _ = tcp.shutdown(Shutdown::Both);
-    });
 }
 
 pub fn status_file(folder: &Path) -> PathBuf {
@@ -426,7 +282,7 @@ pub fn serve_relay(core_socket: &Path) -> ! {
                     Some(token) => {
                         // A file made by this very load is not a change.
                         let before = before.or_else(written);
-                        let addresses = || port.map(direct::addresses).unwrap_or_default();
+                        let addresses = || port.map(crate::transport::places).unwrap_or_default();
                         let line = Line { server: &config::server(), config: &config, token: &token, core: core_socket, boards: &folder, timing: &Timing::default(), up: &up, addresses: &addresses, tickets: &tickets, changed: &|| written() != before };
                         match run(&line) {
                             Stop::SignedOut => log("the account server no longer takes this host's token: run `agentboard login`"),
@@ -462,6 +318,11 @@ fn open_door(identity: SigningKey, core: &Path, boards: &Path, tickets: Arc<Tick
 mod tests {
     use super::*;
     use crate::channel::tests::Board;
+    use crate::boards::{self, Verdict};
+    use crate::channel::{CHUNK, TAG};
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::os::unix::net::UnixStream;
     use crate::test_support::{echo, echo_core, echo_port, median, read_request, temporary};
     use std::io;
     use std::net::TcpListener;
@@ -617,7 +478,7 @@ mod tests {
         let (server, seen, held, places, renewed, list) = (stub.url.clone(), up.clone(), tickets.clone(), addresses.clone(), changed.clone(), folder.clone());
         std::thread::spawn(move || {
             let timing = Timing { alive: Duration::from_millis(100), ping: Duration::from_millis(40), backoff: Duration::from_millis(10), backoff_cap: Duration::from_millis(40), stable: Duration::ZERO };
-            let line = Line { server: &server, config: &config, token, core: &core, boards: &list, timing: &timing, up: &move |up| seen.lock().unwrap().push(up), addresses: &move || places.lock().unwrap().clone(), tickets: &held, changed: &move || renewed.load(Ordering::SeqCst) };
+            let line = Line { server: &server, config: &config, token, core: &core, boards: &list, timing: &timing, up: &move |up| seen.lock().unwrap().push(up), addresses: &move || (places.lock().unwrap().clone(), serde_json::json!({})), tickets: &held, changed: &move || renewed.load(Ordering::SeqCst) };
             let _ = stop.send(run(&line));
         });
         Host { stub, id, identity, folder, board, port, core_closed, up, stopped, tickets, addresses, changed }

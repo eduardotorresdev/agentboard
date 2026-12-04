@@ -103,6 +103,7 @@ pub fn status() -> Result<(), String> {
     println!("Service: {}", if running { "running" } else { "not running" });
     let up = std::fs::read_to_string(crate::relay::status_file(&folder)).is_ok_and(|status| relay_is_up(&status));
     println!("Relay:   {}", if up { "connected to the account" } else { "not connected" });
+    println!("Tailscale: {}", crate::transport::status_line(crate::direct::PORT));
     Ok(())
 }
 

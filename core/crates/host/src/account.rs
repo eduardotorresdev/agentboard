@@ -65,13 +65,15 @@ impl Api {
 
     /// Registers this host, or refreshes its name, platform and version, and where boards may
     /// reach it directly (none while its daemon isn't running).
-    pub fn register(&self, config: &Config, token: &str, addresses: &[String]) -> Result<(), Failed> {
+    /// `paths`: what each transport needs to reach it, by transport id (docs/transports.md).
+    pub fn register(&self, config: &Config, token: &str, addresses: &[String], paths: &Value) -> Result<(), Failed> {
         let body = json!({
             "name": config.name,
             "platform": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
             "version": env!("CARGO_PKG_VERSION"),
             "public_key": config.public_key().map_err(|code| Failed { status: 0, code })?,
             "addresses": addresses,
+            "paths": paths,
         });
         self.call("PUT", &format!("/v1/hosts/{}", config.id), Some(token), Some(body)).map(|_| ())
     }
@@ -125,7 +127,7 @@ pub fn login() -> Result<(), String> {
     config.save(&folder)?;
     println!("Signed in as {}.", config.login.as_deref().unwrap_or(""));
     // A running daemon sees the new login in host.json and registers again, with its addresses.
-    api.register(&config, config.token.as_deref().unwrap_or(""), &[]).map_err(|failed| format!("Could not register this host: {failed}"))?;
+    api.register(&config, config.token.as_deref().unwrap_or(""), &[], &json!({})).map_err(|failed| format!("Could not register this host: {failed}"))?;
     println!("This host is registered as \"{}\".", config.name);
     Ok(())
 }

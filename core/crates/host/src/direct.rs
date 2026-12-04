@@ -20,7 +20,9 @@ const MOST_TICKETS: usize = 64;
 const MOST_CONNECTIONS: usize = 64;
 /// Connections not yet known to be a trusted board's: no ticket, or no proof the host takes.
 const MOST_STRANGERS: usize = 32;
-const MOST_ADDRESSES: usize = 8;
+pub const MOST_ADDRESSES: usize = 8;
+/// Tailscale's relays may be across a continent: its boards get longer for the handshake.
+const TAILSCALE_PATIENCE: Duration = Duration::from_secs(10);
 
 /// The tickets heard and not yet used, oldest first.
 pub struct Tickets {
@@ -139,13 +141,15 @@ pub fn serve(listener: TcpListener, door: Arc<Door>) {
         std::thread::spawn(move || {
             let admitted = std::cell::Cell::new(false);
             // Nothing is logged: anything can connect here, and until it is trusted it is nobody.
-            if let Ok(wire) = Wire::direct(stream, Instant::now() + door.patience) {
+            let tailscale = stream.peer_addr().is_ok_and(|peer| crate::transport::is_tailscale(peer.ip()));
+            let patience = if tailscale { TAILSCALE_PATIENCE.max(door.patience) } else { door.patience };
+            if let Ok(wire) = Wire::direct(stream, Instant::now() + patience) {
                 let admit = || {
                     admitted.set(true);
                     strangers.fetch_sub(1, Ordering::SeqCst);
                     boards.fetch_add(1, Ordering::SeqCst);
                 };
-                let _ = crate::relay::serve(wire, &door.identity, Some((&door.tickets, &admit)), &door.core, &door.boards);
+                let _ = crate::channel::serve(wire, &door.identity, Some((&door.tickets, &admit)), &door.core, &door.boards);
             }
             if admitted.get() { &boards } else { &strangers }.fetch_sub(1, Ordering::SeqCst);
         });
