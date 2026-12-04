@@ -186,8 +186,8 @@ The core watches what boards care about and tells them; nothing polls.
 
 - **Named by content.** A picture, a video or an attachment is stored as its SHA-256; a board
   that has the hash never fetches it again, and an attachment pasted twice goes once.
-- **Pushed with a preview.** When a picture is added, the core sends `image` on `control` with
-  a preview inline (about 384 px, WebP or JPEG, a few tens of KB), then the full file on
+- **Pushed with a preview.** When a picture or video is added, the core sends `image` on `control` with
+  a preview inline (about 384 px, WebP or JPEG, a few tens of KB; a video's first frame) and its BlurHash, then the full file on
   `bulk` to every board that has the worktree open. The card shows the preview at once and
   swaps in the full picture, in place, when its last chunk arrives.
 - **Streamed to disk.** Chunks are written to a `.part` file as they come and renamed when

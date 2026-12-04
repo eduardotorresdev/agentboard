@@ -728,10 +728,13 @@ impl BoardView<'_> {
         if files.is_empty() {
             return;
         }
-        let (board, data_folder) = (board.clone(), self.data_folder.clone());
+        let (board, data_folder, tools) = (board.clone(), self.data_folder.clone(), self.video_tools());
         std::thread::spawn(move || {
             for file in files {
-                let (preview, blur_hash) = ImageFiles::preview(&file, &data_folder).map_or((None, None), |(jpeg, blur)| (Some(Data(jpeg)), blur));
+                // A video's preview is its first frame (with ffmpeg; none without it).
+                let is_video = ImageFiles::VIDEO_EXTENSIONS.iter().any(|extension| file.to_lowercase().ends_with(&format!(".{extension}")));
+                let preview = if is_video { tools.as_ref().and_then(|tools| ImageFiles::video_preview(&file, &data_folder, tools)) } else { ImageFiles::preview(&file, &data_folder) };
+                let (preview, blur_hash) = preview.map_or((None, None), |(jpeg, blur)| (Some(Data(jpeg)), blur));
                 board.send(&BoardEvent::Image { file: file.clone(), preview, blur_hash }.encoded());
                 let url = ImageFiles::url(&file, &data_folder);
                 let small = url.metadata().is_ok_and(|metadata| metadata.len() <= Self::PUSHED_MEDIA_LIMIT);

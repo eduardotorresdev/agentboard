@@ -160,7 +160,7 @@ public enum BoardEvent: Codable, Sendable {
     /// A worktree's branch, ahead/behind or changed count moved.
     case git(worktree: String, status: IntentResult)
     /// A picture on its way to a board that said `wantMedia`: its preview (a JPEG at most
-    /// `ImageFiles.previewSide` px) and its BlurHash (4×3), nil for a video. `mediaFile`
+    /// `ImageFiles.previewSide` px; a video's first frame) and its BlurHash (4×3). `mediaFile`
     /// follows. Version 13.
     case image(file: String, preview: Data?, blurHash: String?)
     /// The whole file named by its content; nil when it is too large to push or gone.
