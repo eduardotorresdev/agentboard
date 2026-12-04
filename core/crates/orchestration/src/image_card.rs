@@ -169,17 +169,40 @@ impl ImageFiles {
         Self::store(&std::fs::read(&file.path).map_err(|_| Failure::Missing)?, data_folder)
     }
 
-    /// Stores `data` (a pasted picture) under a new name, as it is.
+    /// Stores `data` (a pasted picture), as it is, named by its SHA-256: the same picture is one
+    /// file, written once, and a board that has the name has the picture.
     pub fn store(data: &[u8], data_folder: &Path) -> Result<Stored, Failure> {
+        use sha2::{Digest, Sha256};
         if data.len() as u64 > Self::MAXIMUM_BYTES {
             return Err(Failure::TooLarge);
         }
         let (pixel_size, kind) = Self::header(data).ok_or(Failure::NotAnImage)?;
-        let file = format!("{}.{}", Uuid::new(), file_extension(kind));
+        let hash: String = Sha256::digest(data).iter().map(|byte| format!("{byte:02x}")).collect();
+        let file = format!("{hash}.{}", file_extension(kind));
         let stored = |error: std::io::Error| Failure::Other(error.to_string());
         std::fs::create_dir_all(Self::folder(data_folder)).map_err(stored)?;
-        std::fs::write(Self::url(&file, data_folder), data).map_err(stored)?;
+        let url = Self::url(&file, data_folder);
+        if !url.exists() {
+            let part = url.with_extension("part");
+            std::fs::write(&part, data).map_err(stored)?;
+            std::fs::rename(&part, &url).map_err(stored)?;
+        }
         Ok(Stored { file, pixel_size, duration: None })
+    }
+
+    /// The longer side of a pushed preview.
+    pub const PREVIEW_SIDE: u32 = 384;
+
+    /// A JPEG of the picture at most `PREVIEW_SIDE` on its longer side, and its BlurHash (4×3),
+    /// for a board the file is on its way to. None when it can't be decoded.
+    pub fn preview(file: &str, data_folder: &Path) -> Option<(Vec<u8>, Option<String>)> {
+        let data = std::fs::read(Self::url(file, data_folder)).ok()?;
+        let small = image::load_from_memory(&data).ok()?.thumbnail(Self::PREVIEW_SIDE, Self::PREVIEW_SIDE).to_rgb8();
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 70).encode_image(&small).ok()?;
+        let tiny = image::DynamicImage::ImageRgb8(small).thumbnail(32, 32).to_rgba8();
+        let blur = blurhash::encode(4, 3, tiny.width(), tiny.height(), tiny.as_raw()).ok();
+        Some((jpeg, blur))
     }
 
     /// The first frame's size and the format, read from the header without decoding the bitmap.

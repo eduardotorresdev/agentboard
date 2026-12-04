@@ -160,7 +160,7 @@ fn requests_encode_as_swift_does() {
         "createProject", "createProject_clone", "createWorktree", "addFileTree", "updateFileTree", "removeFileTree", "setImageGroup", "setImageGroup_new", "removeImageGroup",
         "setSketch", "removeSketches", "intent_worktree.list", "intent_worktree.check", "intent_worktree.create", "intent_worktree.remove",
         "intent_worktree.pendingWork", "intent_git.status", "intent_git.pull", "intent_git.commitAndPush", "intent_fs.list", "intent_fs.stat", "intent_fs.read",
-        "intent_fs.write", "intent_media.get", "watchRunners",
+        "intent_fs.write", "intent_media.get", "watchRunners", "wantMedia",
     ];
     let requests: Vec<BoardRequest> = names.iter().map(|name| round_trip(&format!("request_{name}"))).collect();
     let at = |name: &str| names.iter().position(|each| *each == name).unwrap();
@@ -218,7 +218,7 @@ fn events_encode_as_swift_does() {
     let names = [
         "cardAdded", "cardUpdated", "cardRemoved", "connections", "message", "runners", "runners_none", "toolCall", "postItAdded", "postItUpdated", "postItRemoved", "imageAdded", "imageUpdated",
         "imageRemoved", "attention", "held", "promptReturned", "elements", "decisions", "created", "created_refused", "fileTreeAdded", "fileTreeUpdated", "fileTreeRemoved", "imageGroups",
-        "sketch", "sketchesRemoved", "progress", "answer_check", "answer_status", "answer_pendingWork", "answer_list", "answer_media", "answer_error", "worktrees", "git",
+        "sketch", "sketchesRemoved", "progress", "answer_check", "answer_status", "answer_pendingWork", "answer_list", "answer_media", "answer_error", "worktrees", "git", "image", "mediaFile", "mediaFile_too_large",
     ];
     let events: Vec<BoardEvent> = names.iter().map(|name| round_trip(&format!("event_{name}"))).collect();
     let at = |name: &str| &events[names.iter().position(|each| *each == name).unwrap()];

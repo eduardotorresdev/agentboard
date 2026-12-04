@@ -337,6 +337,8 @@ final class AgentStore {
         agents = state.cards
         postIts = state.postIts ?? []
         images = state.images ?? []
+        // This Mac's copy of another host's pictures: what it lacks comes now, and the rest as added.
+        wantMedia(images, subscribing: true)
         imageGroups = state.imageGroups ?? []
         sketches = state.sketches ?? []
         fileTrees = state.fileTrees
@@ -431,6 +433,12 @@ final class AgentStore {
         case .git(let worktree, let status):
             onGitStatus?(worktree, status)
             return
+        case .image(let file, let preview, let blurHash):
+            heardPreview(file, preview, blurHash: blurHash)
+            return
+        case .mediaFile(let file, let data):
+            heardMedia(file, data)
+            return
         case .cardAdded(let record):
             guard self.record(record.id) == nil else { return }
             agents.append(record)
@@ -461,9 +469,12 @@ final class AgentStore {
         case .imageAdded(let record):
             guard image(record.id) == nil else { return }
             images.append(record)
+            // A core of protocol 13 pushes it on its own.
+            if !corePushesMedia { wantMedia([record]) }
         case .imageUpdated(let record):
             guard let index = images.firstIndex(where: { $0.id == record.id }) else { return }
             images[index] = record
+            if !corePushesMedia { wantMedia([record]) }
         case .imageGroups(let groups):
             imageGroups = groups
         case .sketch(let item):

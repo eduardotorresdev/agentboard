@@ -58,7 +58,8 @@ impl Versions {
 /// 12: list events as deltas after the first full one (`orchestration::BoardDeltas`), `runners` stats at most once a second and only
 /// for the runners a board watches (`watchRunners`), terminal output in frames of a few milliseconds;
 ///     liveness and resuming (docs/bus.md step 4): `status` pings, `sequenced` events, `hello`'s `resume`, `terminalResume`.
-pub const VERSION: i64 = 12;
+/// 13: content-addressed media pushed to boards that ask (`wantMedia`, `image` with preview and BlurHash, `mediaFile`); `worktrees` and `git` watched.
+pub const VERSION: i64 = 13;
 pub const OLDEST: i64 = 2;
 pub const VERSIONS: Versions = Versions { version: VERSION, oldest: OLDEST };
 

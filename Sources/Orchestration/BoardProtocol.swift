@@ -93,6 +93,10 @@ public enum BoardRequest: Codable, Sendable {
     /// The runners this board shows: from then on `runners` carries stats for these alone, at
     /// most once a second. Version 12.
     case watchRunners([UUID])
+    /// From a board that keeps its own copy of the pictures (another machine's): the files it
+    /// lacks come as `image` then `mediaFile`, and from then on so does every picture added.
+    /// Version 13.
+    case wantMedia([String])
 }
 
 /// Core → board.
@@ -155,6 +159,12 @@ public enum BoardEvent: Codable, Sendable {
     case worktrees(project: String, worktrees: [IntentWorktree])
     /// A worktree's branch, ahead/behind or changed count moved.
     case git(worktree: String, status: IntentResult)
+    /// A picture on its way to a board that said `wantMedia`: its preview (a JPEG at most
+    /// `ImageFiles.previewSide` px) and its BlurHash (4×3), nil for a video. `mediaFile`
+    /// follows. Version 13.
+    case image(file: String, preview: Data?, blurHash: String?)
+    /// The whole file named by its content; nil when it is too large to push or gone.
+    case mediaFile(file: String, data: Data?)
 }
 
 /// What a board gets with its welcome.

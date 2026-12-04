@@ -694,6 +694,14 @@ impl BoardView<'_> {
         if self.boards.iter().all(|board| Some(board) == except) {
             return;
         }
+        if let BoardEvent::ImageAdded(record) | BoardEvent::ImageUpdated(record) = event {
+            let wanting: Vec<CoreBoard> = self.boards.iter()
+                .filter(|board| Some(*board) != except && self.feeds.lock().unwrap().get(&board.number()).is_some_and(|feed| feed.wants_media))
+                .cloned().collect();
+            for board in &wanting {
+                self.push_media(vec![record.value.file.clone()], board);
+            }
+        }
         let data = event.encoded();
         for board in self.boards.iter().filter(|board| Some(*board) != except) {
             if board.version().unwrap_or(0) < crate::board_deltas::VERSION {
@@ -703,6 +711,40 @@ impl BoardView<'_> {
             } else if let Some(changed) = self.feeds.lock().unwrap().entry(board.number()).or_default().deltas.outgoing(&data) {
                 board.send(&changed);
             }
+        }
+    }
+
+    /// The most a pushed file may hold, as a host transfer may.
+    const PUSHED_MEDIA_LIMIT: u64 = 64 * 1024 * 1024;
+
+    /// Sends `board` the pictures it hasn't had yet, on a thread: each one's preview and
+    /// BlurHash (`image`), then the whole file (`mediaFile`, none when gone or too large).
+    pub(crate) fn push_media(&self, files: Vec<String>, board: &CoreBoard) {
+        let files: Vec<String> = {
+            let mut feeds = self.feeds.lock().unwrap();
+            let feed = feeds.entry(board.number()).or_default();
+            files.into_iter().filter(|file| ImageFiles::is_plain_name(file) && feed.media_sent.insert(file.clone())).collect()
+        };
+        if files.is_empty() {
+            return;
+        }
+        let (board, data_folder) = (board.clone(), self.data_folder.clone());
+        std::thread::spawn(move || {
+            for file in files {
+                let (preview, blur_hash) = ImageFiles::preview(&file, &data_folder).map_or((None, None), |(jpeg, blur)| (Some(Data(jpeg)), blur));
+                board.send(&BoardEvent::Image { file: file.clone(), preview, blur_hash }.encoded());
+                let url = ImageFiles::url(&file, &data_folder);
+                let small = url.metadata().is_ok_and(|metadata| metadata.len() <= Self::PUSHED_MEDIA_LIMIT);
+                let data = if small { std::fs::read(&url).ok().map(Data) } else { None };
+                board.send(&BoardEvent::MediaFile { file, data }.encoded());
+            }
+        });
+    }
+
+    /// Deletes a picture file no image uses any more: one file can back several cards.
+    pub(crate) fn remove_image_file(&self, file: &str) {
+        if !self.images.iter().any(|image| image.file == file) {
+            ImageFiles::remove(file, &self.data_folder);
         }
     }
 
@@ -1347,6 +1389,18 @@ impl Turn<'_> {
                 self.feeds.lock().unwrap().entry(board.number()).or_default().watched = ids.value.into_iter().collect();
                 self.send_runners(board);
             }
+            BoardRequest::WantMedia(files) => {
+                {
+                    let mut feeds = self.feeds.lock().unwrap();
+                    let feed = feeds.entry(board.number()).or_default();
+                    feed.wants_media = true;
+                    // Asked again (a board that lost a file): sent again.
+                    for file in &files.value {
+                        feed.media_sent.remove(file);
+                    }
+                }
+                self.push_media(files.value, board);
+            }
         }
     }
 
@@ -1361,7 +1415,7 @@ impl Turn<'_> {
             runtime::core_resume::Seen::Answered(answer) => return board.send(&answer),
             runtime::core_resume::Seen::New => {}
         }
-        let (board, boards, data_folder) = (board.clone(), self.boards.clone(), self.data_folder.clone());
+        let (board, boards, data_folder, handle) = (board.clone(), self.boards.clone(), self.data_folder.clone(), self.handle.clone());
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
         std::thread::spawn(move || {
             // To the asking board only: the others don't wait on it.
@@ -1369,6 +1423,10 @@ impl Turn<'_> {
                 board.send(&BoardEvent::Progress { id, progress }.encoded());
             });
             let changed = done.is_ok();
+            // A listed project is watched from then on: its core pushes `worktrees` and `git`.
+            if let (Ok(result), "worktree.list") = (&done, intent.as_str()) {
+                crate::worktree_watch::watch(&args, result.worktrees.as_deref().unwrap_or_default(), &handle, &home, &data_folder);
+            }
             let (ok, error) = match done {
                 Ok(result) => (Some(result), None),
                 Err(error) => (None, Some(error)),
@@ -1390,6 +1448,7 @@ impl Turn<'_> {
                 _ => None,
             };
             if let Some(event) = pushed {
+                crate::worktree_watch::heard(&event, &args);
                 let encoded = event.encoded();
                 for board in &boards {
                     board.send(&encoded);
@@ -1525,7 +1584,7 @@ impl Turn<'_> {
         }
         let image = image.clone();
         if image.file != before.file {
-            ImageFiles::remove(&before.file, &self.data_folder);
+            self.remove_image_file(&before.file);
         }
         self.save(|database| database.save_image(&image));
         let reshaped = image.pixel_size != before.pixel_size && self.image_group_of(id).is_some();
@@ -1551,7 +1610,7 @@ impl Turn<'_> {
         self.disconnect_element(id);
         self.images.retain(|image| image.id != id);
         self.save(|database| database.delete_image(id));
-        ImageFiles::remove(&file, &self.data_folder);
+        self.remove_image_file(&file);
         self.broadcast(&BoardEvent::ImageRemoved(only(id)), sender);
         self.image_left_board(id);
     }

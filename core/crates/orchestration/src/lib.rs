@@ -47,6 +47,7 @@ mod sketch;
 mod transcript_context;
 mod video_files;
 mod worktree_tools;
+mod worktree_watch;
 
 pub use attention::{AgentQuestion, AttentionRequest, QuestionOption, Reason};
 pub use board_protocol::{

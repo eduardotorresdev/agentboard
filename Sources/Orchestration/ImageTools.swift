@@ -182,7 +182,7 @@ final class ImageTools: ToolProvider {
             }
             // Removed while the file was copied: the copy goes too.
             guard store.image(record.id) != nil else {
-                ImageFiles.remove(stored.file, in: store.dataFolder)
+                store.removeImageFile(stored.file)
                 return .error("That \(word) is gone.")
             }
             store.updateImage(record.id) {
@@ -221,7 +221,7 @@ final class ImageTools: ToolProvider {
         case .failure(let refusal): return .error(refusal.text)
         }
         guard let agent = store.record(caller) else {
-            ImageFiles.remove(stored.file, in: store.dataFolder)
+            store.removeImageFile(stored.file)
             return .error("Only agents on the board can add \(medium.word)s.")
         }
         let siblings = store.images.filter { $0.worktree == agent.worktree && $0.organizationID == agent.organizationID }

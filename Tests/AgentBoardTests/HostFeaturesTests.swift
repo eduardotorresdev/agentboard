@@ -195,38 +195,30 @@ private let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfF
     try await waitUntil { rig.orchestrator.images.contains { $0.id == record.id } }
     #expect(rig.orchestrator.images.contains { $0.id == record.id }, "the host's core found the file and kept the card")
 
-    // Made on the host (an agent's screenshot): fetched when its card first shows, once.
-    let made = try ImageFiles.store(png, in: hostData)
-    let theirs = ImageRecord(id: UUID(), worktree: "/w", name: "Chart", frame: .zero, file: made.file, pixelSize: made.pixelSize)
+    // Made on the host (an agent's screenshot): its core pushes it once asked, preview first.
+    let made = "chart.png"
+    try png.write(to: ImageFiles.url(of: made, in: hostData))
+    let theirs = ImageRecord(id: UUID(), worktree: "/w", name: "Chart", frame: .zero, file: made, pixelSize: CGSize(width: 1, height: 1))
     store.images.append(theirs)
-    var arrived: [String] = []
-    store.onMediaChange = { arrived.append($0) }
-    store.fetchMedia(theirs)
-    #expect(store.mediaNotes[made.file]?.contains("builder") == true, "the card says where its picture is coming from")
-    store.fetchMedia(theirs)
-    try await waitUntil { !arrived.isEmpty }
-    #expect(arrived == [made.file])
-    #expect(store.mediaNotes[made.file] == nil)
-    #expect(try Data(contentsOf: ImageFiles.url(of: made.file, in: store.dataFolder)) == png)
-
-    // One over the limit isn't brought, and its card says so.
-    let large = try ImageFiles.store(png, in: hostData)
-    store.fetchMedia(ImageRecord(id: UUID(), worktree: "/w", name: "Big", frame: .zero, file: large.file, pixelSize: large.pixelSize), limit: 10)
-    try await waitUntil { arrived.count == 2 }
-    #expect(store.mediaNotes[large.file] == AgentBoard.L("Larger than \(0) MB: too large to bring from \("builder")."))
-    #expect(!FileManager.default.fileExists(atPath: ImageFiles.url(of: large.file, in: store.dataFolder).path))
+    store.wantMedia([theirs])
+    #expect(store.mediaNotes[made]?.contains("builder") == true, "the card says where its picture is coming from")
+    store.wantMedia([theirs])
+    let copy = ImageFiles.url(of: made, in: store.dataFolder)
+    try await waitUntil { store.mediaNotes[made] == nil && FileManager.default.fileExists(atPath: copy.path) }
+    #expect(try Data(contentsOf: copy) == png)
+    #expect(!FileManager.default.fileExists(atPath: ImageFiles.previewURL(of: made, in: store.dataFolder).path), "the preview goes once the picture is here")
 
     // A name that leaves the folder is never asked for; nor anything on this Mac's own store.
     for file in ["../account.json", "a/b.png", "..", ""] {
-        store.fetchMedia(ImageRecord(id: UUID(), worktree: "/w", name: "x", frame: .zero, file: file, pixelSize: .zero))
+        store.wantMedia([ImageRecord(id: UUID(), worktree: "/w", name: "x", frame: .zero, file: file, pixelSize: .zero)])
         #expect(store.mediaNotes[file] == nil)
     }
-    rig.hosts.local.fetchMedia(theirs)
+    rig.hosts.local.wantMedia([theirs])
     #expect(rig.hosts.local.mediaNotes.isEmpty)
 
     // Removing the card drops this Mac's copy.
     store.removeImage(theirs.id)
-    #expect(!FileManager.default.fileExists(atPath: ImageFiles.url(of: made.file, in: store.dataFolder).path))
+    #expect(!FileManager.default.fileExists(atPath: copy.path))
 }
 
 @MainActor @Test func aPictureThatCantReachTheHostAddsNoCard() async throws {

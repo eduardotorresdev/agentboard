@@ -336,7 +336,6 @@ struct Sidebar: View {
             Button(L("Add Project"), action: onAddProject)
             Button(L("Refresh")) {
                 store.reload()
-                store.refreshHostWorktrees(probing: true)
             }
         }
     }

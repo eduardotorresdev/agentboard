@@ -50,7 +50,8 @@ public enum CoreProtocol {
     /// 12: list events as deltas after the first full one (`BoardDeltas`), `runners` stats at most once a second
     /// and only for the runners a board watches (`watchRunners`), terminal output in frames of a few milliseconds;
     ///     liveness and resuming (docs/bus.md step 4): `status` pings, `sequenced` events, `hello`'s `resume`, `terminalResume`.
-    public static let version = 12
+    /// 13: content-addressed media pushed to boards that ask (`wantMedia`, `image` with preview and BlurHash, `mediaFile`); `worktrees` and `git` watched.
+    public static let version = 13
     public static let oldest = 2
     public static let versions = Versions(version: version, oldest: oldest)
 

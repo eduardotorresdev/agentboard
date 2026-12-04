@@ -172,6 +172,7 @@ struct BoardFixtures {
             ("setSketch", .setSketch(Self.sketch)),
             ("removeSketches", .removeSketches([ids[6], ids[5]])),
             ("watchRunners", .watchRunners([ids[1], ids[3]])),
+            ("wantMedia", .wantMedia(["a.png"])),
         ] + Self.intents.map { ("intent_" + $0.intent, BoardRequest.intent(id: ids[7], intent: $0.intent, args: $0.args)) }
         for (name, request) in requests { try write(request, "request_" + name) }
         let message = Message(id: ids[8], from: ids[0], to: ids[2], text: "Run the tests", date: Self.date)
@@ -212,6 +213,9 @@ struct BoardFixtures {
             ("answer_error", .answer(id: ids[7], ok: nil, error: IntentError(code: "failed", message: "fatal: not a git repository"))),
             ("worktrees", .worktrees(project: "/Users/me/shop", worktrees: [IntentWorktree(path: "/Users/me/shop", branch: "main"), IntentWorktree(path: "/Users/me/shop-x", branch: nil)])),
             ("git", .git(worktree: "/Users/me/shop", status: IntentResult(branch: "main", ahead: 0, behind: 0, changed: 1))),
+            ("image", .image(file: "a.png", preview: Data([0, 1, 250]), blurHash: "LEHV6nWB2yk8pyo0adR*.7kCMdnj")),
+            ("mediaFile", .mediaFile(file: "a.png", data: Data([0, 1, 250]))),
+            ("mediaFile_too_large", .mediaFile(file: "a.png", data: nil)),
         ]
         for (name, event) in events { try write(event, "event_" + name) }
         // Protocol 12: after `event_connections`, the next list goes as a delta (one line changed,

@@ -208,7 +208,7 @@ impl<'a> ToolProvider<Turn<'a>> for ImageTools {
                     };
                     // Removed while the file was copied: the copy goes too.
                     if turn.image(record.id).is_none() {
-                        ImageFiles::remove(&stored.file, &turn.data_folder);
+                        turn.remove_image_file(&stored.file);
                         return reply.send(ToolResult::error(format!("That {word} is gone.")));
                     }
                     let file = stored.file.clone();
@@ -292,7 +292,7 @@ impl ImageTools {
                     Err(refusal) => return reply.send(ToolResult::error(refusal)),
                 };
                 let Some(agent) = turn.record(caller).cloned() else {
-                    ImageFiles::remove(&stored.file, &turn.data_folder);
+                    turn.remove_image_file(&stored.file);
                     return reply.send(only_agents());
                 };
                 let siblings = turn.images.iter().filter(|image| image.worktree == agent.worktree && image.organization_id() == agent.organization_id());
