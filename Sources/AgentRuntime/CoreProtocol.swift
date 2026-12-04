@@ -46,7 +46,8 @@ public enum CoreProtocol {
     /// 9: decisions (`BoardEvent.decisions`, `BoardRequest.answerDecision`).
     /// 10: nothing new on the wire: the tools changed (removing board elements, decisions as one
     /// run of questions, `image_read` with the user's marks), so an older core is replaced; `deliver` may name one agent (`to`).
-    public static let version = 10
+    /// 11: intents (`BoardRequest.intent`, answered with `answer`) and the pushed `worktrees` and `git` events (docs/bus.md).
+    public static let version = 11
     public static let oldest = 2
     public static let versions = Versions(version: version, oldest: oldest)
 

@@ -1,0 +1,14 @@
+{
+  "worktrees" : {
+    "project" : "\/Users\/me\/shop",
+    "worktrees" : [
+      {
+        "branch" : "main",
+        "path" : "\/Users\/me\/shop"
+      },
+      {
+        "path" : "\/Users\/me\/shop-x"
+      }
+    ]
+  }
+}

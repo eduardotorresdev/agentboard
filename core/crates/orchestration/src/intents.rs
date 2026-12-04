@@ -1,0 +1,430 @@
+//! What a core does for an intent (docs/bus.md, "Intents"), on its own machine: a port of
+//! `Sources/Orchestration/Intents.swift`, answer for answer. Blocking: run it on a thread of its own.
+
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+use runtime::Data;
+
+use crate::board_protocol::{IntentArgs, IntentEntry, IntentError, IntentResult, IntentWorktree};
+use crate::image_card::ImageFiles;
+use crate::projects::{git, make_worktree, refs, start, worktree_location, Start};
+
+/// The most `fs.read` answers with at once, until `bulk` streams it (docs/bus.md, step 3).
+pub const READ_LIMIT: i64 = 16 * 1024 * 1024;
+
+/// Does `intent`; `home` is where clones of other machines' projects go (`<home>/agentboard/projects`).
+pub fn perform(intent: &str, args: &IntentArgs, home: &Path, data_folder: &Path) -> Result<IntentResult, IntentError> {
+    match intent {
+        "worktree.list" => {
+            let Some(repository) = repository(args, home, false)? else {
+                return Ok(IntentResult { worktrees: Some(vec![]), ..Default::default() });
+            };
+            let listed = worktrees(&repository).ok_or_else(|| failed(format!("{} isn't a git repository.", repository.display())))?;
+            Ok(IntentResult { path: Some(text(&repository)), worktrees: Some(listed), ..Default::default() })
+        }
+        "worktree.check" => {
+            let name = required(&args.name, "name")?;
+            match repository(args, home, false)? {
+                Some(repository) => Ok(check(name, args.branch.as_deref(), &repository)),
+                None => {
+                    // No clone yet: what `worktree.create` will make, judged by the name alone.
+                    let branch = args.branch.clone().unwrap_or_else(|| slug(name));
+                    let folder = usual_clone(required(&args.project, "project")?, home);
+                    Ok(IntentResult { folder: Some(text(&worktree_location(&folder, &branch))), branch: Some(branch), start: Some("new".into()), ..Default::default() })
+                }
+            }
+        }
+        "worktree.create" => {
+            let branch = required(&args.branch, "branch")?;
+            if branch.starts_with('-') || !valid_branch(branch) {
+                return Err(invalid(format!("“{branch}” isn't a valid branch name.")));
+            }
+            let repository = repository(args, home, true)?.ok_or_else(|| invalid("The project isn't on this machine."))?;
+            let is_clone = args.project.as_deref() != Some(&*text(&repository));
+            if is_clone {
+                git(Some(&repository), &["fetch", "origin"]).map_err(failed)?;
+            }
+            let path = make_worktree(&repository, branch, args.base.as_deref(), is_clone).map_err(failed)?;
+            Ok(IntentResult { path: Some(text(&path)), branch: Some(branch.clone()), ..Default::default() })
+        }
+        "worktree.remove" => {
+            let worktree = required(&args.worktree, "worktree")?;
+            let repository = repository(args, home, false)?.ok_or_else(|| invalid("The project isn't on this machine."))?;
+            // Worktrees are made locked; unlock first, lock again when it can't be removed.
+            let unlocked = git(Some(&repository), &["worktree", "unlock", "--", worktree]).is_ok();
+            let mut remove = vec!["worktree", "remove"];
+            if args.force == Some(true) {
+                remove.push("--force");
+            }
+            remove.extend(["--", worktree.as_str()]);
+            if let Err(error) = git(Some(&repository), &remove) {
+                if unlocked {
+                    let _ = git(Some(&repository), &["worktree", "lock", "--reason", "kept by the board; remove it from the sidebar", "--", worktree]);
+                }
+                return Err(failed(error));
+            }
+            Ok(IntentResult::default())
+        }
+        "worktree.pendingWork" => {
+            let worktree = PathBuf::from(required(&args.worktree, "worktree")?);
+            let changed = git(Some(&worktree), &["status", "--porcelain"]).map(|out| out.lines().count() as i64).unwrap_or(0);
+            let unpushed = git(Some(&worktree), &["rev-list", "--count", "HEAD", "--not", "--remotes"]).ok().and_then(|out| out.parse().ok()).unwrap_or(0);
+            Ok(IntentResult { changed_files: Some(changed), unpushed_commits: Some(unpushed), ..Default::default() })
+        }
+        "git.status" => Ok(status(Path::new(required(&args.worktree, "worktree")?))),
+        "git.pull" => {
+            let worktree = PathBuf::from(required(&args.worktree, "worktree")?);
+            let result = git(Some(&worktree), &["pull", "--ff-only"]).map_err(failed)?;
+            Ok(IntentResult { result: Some(result), ..Default::default() })
+        }
+        "git.commitAndPush" => {
+            let worktree = PathBuf::from(required(&args.worktree, "worktree")?);
+            let message = required(&args.message, "message")?;
+            if !git(Some(&worktree), &["status", "--porcelain"]).map_err(failed)?.is_empty() {
+                git(Some(&worktree), &["add", "-A"]).map_err(failed)?;
+                git(Some(&worktree), &["commit", "-m", message]).map_err(failed)?;
+            }
+            git(Some(&worktree), &["push", "-u", "origin", "HEAD"]).map_err(failed)?;
+            Ok(IntentResult { result: Some("pushed".into()), ..Default::default() })
+        }
+        "fs.list" => {
+            // shortcut: one level whatever `depth` says; the file tree asks folder by folder.
+            let path = required(&args.path, "path")?;
+            let read = std::fs::read_dir(path).map_err(|_| failed(format!("Couldn't read {path}.")))?;
+            let mut names: Vec<String> = read.filter_map(|entry| entry.ok()).map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+            names.sort();
+            let entries = names.into_iter().map(|name| entry(&Path::new(path).join(&name), name)).collect();
+            Ok(IntentResult { entries: Some(entries), ..Default::default() })
+        }
+        "fs.stat" => {
+            let entries = required(&args.paths, "paths")?.iter().map(|path| entry(Path::new(path), path.clone())).collect();
+            Ok(IntentResult { entries: Some(entries), ..Default::default() })
+        }
+        "fs.read" => {
+            let path = required(&args.path, "path")?;
+            let mut file = std::fs::File::open(path).map_err(|_| failed(format!("Couldn't read {path}.")))?;
+            let offset = args.range.as_ref().map(|range| range.offset.max(0)).unwrap_or(0);
+            let length = args.range.as_ref().map(|range| range.length).unwrap_or(READ_LIMIT).clamp(0, READ_LIMIT);
+            file.seek(SeekFrom::Start(offset as u64)).map_err(|error| failed(error.to_string()))?;
+            let mut data = Vec::new();
+            file.take(length as u64).read_to_end(&mut data).map_err(|error| failed(error.to_string()))?;
+            Ok(IntentResult { data: Some(Data(data)), ..Default::default() })
+        }
+        "fs.write" => {
+            let path = Path::new(required(&args.path, "path")?);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| failed(error.to_string()))?;
+            }
+            // Whole or not at all: written beside it, then renamed over it.
+            let part = path.with_file_name(format!(".{}.part", path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default()));
+            std::fs::write(&part, args.data.as_ref().map(|data| data.0.as_slice()).unwrap_or_default()).map_err(|error| failed(error.to_string()))?;
+            std::fs::rename(&part, path).map_err(|error| failed(error.to_string()))?;
+            Ok(IntentResult::default())
+        }
+        "media.get" => {
+            let file = required(&args.hash, "hash")?;
+            // A plain name inside the pictures folder, never a path out of it.
+            if !ImageFiles::is_plain_name(file) {
+                return Err(invalid("No such picture."));
+            }
+            let path = ImageFiles::url(file, data_folder);
+            let size = std::fs::metadata(&path).map_err(|_| failed("No such picture."))?.len();
+            if size > ImageFiles::MAXIMUM_BYTES {
+                return Err(IntentError { code: "tooLarge".into(), message: format!("Larger than {} MB.", ImageFiles::MAXIMUM_BYTES / 1024 / 1024) });
+            }
+            let data = std::fs::read(&path).map_err(|error| failed(error.to_string()))?;
+            Ok(IntentResult { data: Some(Data(data)), local_path: Some(text(&path)), ..Default::default() })
+        }
+        _ => Err(IntentError { code: "unknown".into(), message: format!("This core can't do “{intent}”.") }),
+    }
+}
+
+/// The project on this machine: its own folder when that is a repository here with the same
+/// origin, else this machine's clone of `origin` (made when `making`; none when missing).
+pub fn repository(args: &IntentArgs, home: &Path, making: bool) -> Result<Option<PathBuf>, IntentError> {
+    let project = required(&args.project, "project")?;
+    let here = Path::new(project);
+    let is_here = here.join(".git").exists();
+    let Some(origin) = &args.origin else {
+        return Ok(is_here.then(|| here.to_path_buf()));
+    };
+    let wanted = normalized(origin);
+    let same = |folder: &Path| origin_url(folder).map(|url| normalized(&url)) == Some(wanted.clone());
+    if is_here && same(here) {
+        return Ok(Some(here.to_path_buf()));
+    }
+    let usual = usual_clone(project, home);
+    let other = PathBuf::from(format!("{}-{}", text(&usual), short_hash(&wanted)));
+    for folder in [&usual, &other] {
+        if folder.exists() && same(folder) {
+            return Ok(Some(folder.clone()));
+        }
+    }
+    if !making {
+        return Ok(None);
+    }
+    let clone = if usual.exists() { other } else { usual };
+    if let Some(parent) = clone.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| failed(error.to_string()))?;
+    }
+    git(None, &["clone", "--", origin, &text(&clone)]).map_err(failed)?;
+    Ok(Some(clone))
+}
+
+fn usual_clone(project: &str, home: &Path) -> PathBuf {
+    let name = Path::new(project).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    home.join("agentboard/projects").join(name)
+}
+
+fn origin_url(repository: &Path) -> Option<String> {
+    git(Some(repository), &["remote", "get-url", "origin"]).ok().filter(|url| !url.is_empty())
+}
+
+/// A repository URL as one text for every way of writing it, as `Git.normalized` does.
+pub fn normalized(url: &str) -> String {
+    let mut text = url.trim().to_string();
+    if let Some(index) = text.find("://") {
+        text = text[index + 3..].to_string();
+    } else if let Some(colon) = text.find(':').filter(|&colon| !text[..colon].contains('/')) {
+        // scp-style: host:path.
+        text.replace_range(colon..=colon, "/");
+    } else {
+        // A folder: only the same path is the same repository.
+        return text.strip_suffix('/').map(str::to_string).unwrap_or(text);
+    }
+    let mut parts: Vec<String> = text.split('/').filter(|part| !part.is_empty()).map(str::to_string).collect();
+    if parts.is_empty() {
+        return text;
+    }
+    // The host without who signs in or the port, in one case.
+    let host = parts[0].rsplit('@').next().unwrap_or(&parts[0]).to_string();
+    parts[0] = host.split(':').next().unwrap_or(&host).to_lowercase();
+    let joined = parts.join("/");
+    joined.strip_suffix(".git").map(str::to_string).unwrap_or(joined)
+}
+
+/// Eight hex digits that stay the same for the same text, as `Git.shortHash` does.
+pub fn short_hash(text: &str) -> String {
+    Sha256::digest(text.as_bytes())[..4].iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn worktrees(repository: &Path) -> Option<Vec<IntentWorktree>> {
+    let output = git(Some(repository), &["worktree", "list", "--porcelain"]).ok()?;
+    let mut listed = Vec::new();
+    for block in output.split("\n\n") {
+        let mut path = None;
+        let mut branch = None;
+        for line in block.lines() {
+            if let Some(rest) = line.strip_prefix("worktree ") {
+                path = Some(rest.to_string());
+            } else if let Some(rest) = line.strip_prefix("branch ") {
+                branch = Some(rest.trim_start_matches("refs/heads/").to_string());
+            }
+        }
+        if let Some(path) = path {
+            listed.push(IntentWorktree { path, branch });
+        }
+    }
+    Some(listed)
+}
+
+fn valid_branch(name: &str) -> bool {
+    // `--branch` expands "@{-1}" to the last branch of whatever repository git runs in.
+    !name.is_empty() && !name.contains("@{") && git(None, &["check-ref-format", "--branch", name]).is_ok()
+}
+
+/// The branch new worktrees start from, as `Git.defaultBranch` says.
+fn default_branch(repository: &Path) -> Option<String> {
+    let output = |arguments: &[&str]| git(Some(repository), arguments).ok().filter(|out| !out.is_empty());
+    if let Some(remote) = output(&["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]) {
+        if let Some(branch) = remote.strip_prefix("origin/") {
+            return Some(branch.to_string());
+        }
+    }
+    if let Some(local) = ["main", "master"].into_iter().find(|name| !refs(repository, &format!("refs/heads/{name}")).is_empty()) {
+        return Some(local.to_string());
+    }
+    output(&["symbolic-ref", "--quiet", "--short", "HEAD"])
+}
+
+/// `worktree.check`, as `Intents.check` does: `problem` is a code the board words (`open`,
+/// with the other worktree in `path`; `exists`; `noCommits`; `tooMany`).
+pub fn check(name: &str, given: Option<&str>, repository: &Path) -> IntentResult {
+    let locals: Vec<String> = refs(repository, "refs/heads/").into_iter().map(|name| name.trim_start_matches("refs/heads/").to_string()).collect();
+    let open = worktrees(repository).unwrap_or_default();
+    let same = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
+    let answer = |branch: &str, start: Start, problem: Option<&str>, path: Option<String>| {
+        let (start, result) = match start {
+            Start::Existing => ("existing", None),
+            Start::Remote(remote) => ("remote", Some(remote)),
+            Start::New => ("new", default_branch(repository)),
+        };
+        IntentResult {
+            path,
+            branch: Some(branch.to_string()),
+            folder: Some(text(&worktree_location(repository, branch))),
+            start: Some(start.into()),
+            result,
+            problem: problem.map(str::to_string),
+            ..Default::default()
+        }
+    };
+    if valid_branch(name) {
+        let found = start(repository, name);
+        if found != Start::New {
+            if let Some(other) = open.iter().find(|worktree| worktree.branch.as_deref().is_some_and(|branch| same(branch, name))) {
+                return answer(name, found, Some("open"), Some(other.path.clone()));
+            }
+            if worktree_location(repository, name).exists() {
+                return answer(name, found, Some("exists"), None);
+            }
+            return answer(name, found, None, None);
+        }
+    }
+    let base = given.map(str::to_string).unwrap_or_else(|| slug(name));
+    let base = if base.is_empty() { "worktree".to_string() } else { base };
+    if git(Some(repository), &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).is_err() {
+        return answer(&base, Start::New, Some("noCommits"), None);
+    }
+    for number in 1..=99 {
+        let branch = if number == 1 { base.clone() } else { format!("{base}-{number}") };
+        let lower = branch.to_lowercase();
+        // Taken: a folder there, or a branch with this name, inside it ("x/y"), or holding it ("x" for "x/y").
+        let clashes = locals.iter().any(|local| {
+            let local = local.to_lowercase();
+            local == lower || local.starts_with(&format!("{lower}/")) || lower.starts_with(&format!("{local}/"))
+        });
+        if clashes || worktree_location(repository, &branch).exists() || !valid_branch(&branch) {
+            continue;
+        }
+        if start(repository, &branch) != Start::New {
+            continue;
+        }
+        return answer(&branch, Start::New, None, None);
+    }
+    answer(&base, Start::New, Some("tooMany"), None)
+}
+
+/// A slug of `name` for a core without the board's: lower-case ASCII letters and digits, words
+/// joined by dashes, up to 60 characters.
+/// shortcut: no transliteration (Swift uses ICU); the board sends its own slug in `branch`, so
+/// this only runs for a board that doesn't.
+pub fn slug(name: &str) -> String {
+    let mut slug = String::new();
+    for word in name.to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|word| !word.is_empty()) {
+        let next = if slug.is_empty() { word.to_string() } else { format!("{slug}-{word}") };
+        if next.len() > 60 {
+            return if slug.is_empty() { word.chars().take(60).collect() } else { slug };
+        }
+        slug = next;
+    }
+    slug
+}
+
+/// `git.status`: the branch (none when detached), how far it is from its upstream, and how many
+/// files changed.
+pub fn status(worktree: &Path) -> IntentResult {
+    let branch = git(Some(worktree), &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok().filter(|branch| !branch.is_empty());
+    let counts: Vec<i64> = git(Some(worktree), &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"])
+        .map(|out| out.split_whitespace().filter_map(|count| count.parse().ok()).collect())
+        .unwrap_or_default();
+    let changed = git(Some(worktree), &["status", "--porcelain"]).map(|out| out.lines().count() as i64).unwrap_or(0);
+    IntentResult {
+        branch,
+        ahead: Some(counts.first().copied().unwrap_or(0)),
+        behind: Some(counts.get(1).copied().unwrap_or(0)),
+        changed: Some(changed),
+        ..Default::default()
+    }
+}
+
+fn entry(path: &Path, name: String) -> IntentEntry {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => IntentEntry { name, kind: "folder".into(), size: None },
+        Ok(meta) => IntentEntry { name, kind: "file".into(), size: Some(meta.len() as i64) },
+        Err(_) => IntentEntry { name, kind: "missing".into(), size: None },
+    }
+}
+
+fn required<'a, T>(value: &'a Option<T>, name: &str) -> Result<&'a T, IntentError> {
+    value.as_ref().ok_or_else(|| invalid(format!("Missing “{name}”.")))
+}
+
+fn text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn invalid(message: impl Into<String>) -> IntentError {
+    IntentError { code: "invalid".into(), message: message.into() }
+}
+
+fn failed(message: impl Into<String>) -> IntentError {
+    IntentError { code: "failed".into(), message: message.into() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repository() -> (PathBuf, PathBuf) {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("intents-{}-{nanos}", std::process::id()));
+        let repository = root.join("shop");
+        std::fs::create_dir_all(&repository).unwrap();
+        git(Some(&repository), &["init", "-q", "-b", "main"]).unwrap();
+        git(Some(&repository), &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "first"]).unwrap();
+        (root, repository)
+    }
+
+    fn args(repository: &Path) -> IntentArgs {
+        IntentArgs { project: Some(text(repository)), ..Default::default() }
+    }
+
+    #[test]
+    fn creates_lists_checks_and_removes_a_worktree() {
+        let (root, repository) = repository();
+        let data = root.join("data");
+        let made = perform("worktree.create", &IntentArgs { branch: Some("fix-login".into()), ..args(&repository) }, &root, &data).unwrap();
+        let path = made.path.unwrap();
+        assert!(Path::new(&path).join(".git").exists());
+        let listed = perform("worktree.list", &args(&repository), &root, &data).unwrap().worktrees.unwrap();
+        assert_eq!(listed.iter().map(|each| each.branch.clone().unwrap_or_default()).collect::<Vec<_>>(), ["main", "fix-login"]);
+        // The branch is open in the worktree just made.
+        let checked = perform("worktree.check", &IntentArgs { name: Some("fix-login".into()), ..args(&repository) }, &root, &data).unwrap();
+        assert_eq!((checked.problem.as_deref(), checked.start.as_deref()), (Some("open"), Some("existing")));
+        assert!(checked.path.as_deref().is_some_and(|other| other.ends_with("fix-login")));
+        // A new name gets the next free slug.
+        let fresh = perform("worktree.check", &IntentArgs { name: Some("Fix Login!".into()), ..args(&repository) }, &root, &data).unwrap();
+        assert_eq!((fresh.branch.as_deref(), fresh.start.as_deref(), fresh.problem), (Some("fix-login-2"), Some("new"), None));
+        perform("worktree.remove", &IntentArgs { worktree: Some(path.clone()), ..args(&repository) }, &root, &data).unwrap();
+        assert!(!Path::new(&path).exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reads_writes_and_refuses_what_it_should() {
+        let (root, _) = repository();
+        let file = text(&root.join("a.txt"));
+        perform("fs.write", &IntentArgs { path: Some(file.clone()), data: Some(Data(b"hello world".to_vec())), ..Default::default() }, &root, &root).unwrap();
+        let range = crate::IntentRange { offset: 6, length: 5 };
+        let read = perform("fs.read", &IntentArgs { path: Some(file.clone()), range: Some(range), ..Default::default() }, &root, &root).unwrap();
+        assert_eq!(read.data.unwrap().0, b"world");
+        let stat = perform("fs.stat", &IntentArgs { paths: Some(vec![file, text(&root.join("gone"))]), ..Default::default() }, &root, &root).unwrap();
+        assert_eq!(stat.entries.unwrap().iter().map(|entry| (entry.kind.as_str(), entry.size)).collect::<Vec<_>>(), [("file", Some(11)), ("missing", None)]);
+        assert_eq!(perform("media.get", &IntentArgs { hash: Some("../a.txt".into()), ..Default::default() }, &root, &root).unwrap_err().code, "invalid");
+        assert_eq!(perform("nope", &IntentArgs::default(), &root, &root).unwrap_err().code, "unknown");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn writes_urls_and_names_as_swift_does() {
+        assert_eq!(normalized("git@GitHub.com:me/shop.git"), "github.com/me/shop");
+        assert_eq!(normalized("https://user@github.com:443/me/shop/"), "github.com/me/shop");
+        // `printf github.com/me/shop | shasum -a 256`, first eight digits.
+        assert_eq!(short_hash("github.com/me/shop"), "117a7de5");
+        assert_eq!(slug("Fix the Login, now!"), "fix-the-login-now");
+    }
+}

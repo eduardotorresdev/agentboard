@@ -160,7 +160,15 @@ pub fn create_worktree(projects: &Path, repository: &Path, branch: &str) -> Crea
     if branch.is_empty() || branch.starts_with('-') || branch.contains("@{") || git(None, &["check-ref-format", "--branch", branch]).is_err() {
         return Err(format!("“{branch}” isn't a valid branch name."));
     }
-    let location = inside(projects, &worktree_location(&repository, branch))?;
+    inside(projects, &worktree_location(&repository, branch))?;
+    make_worktree(&repository, branch, None, false)
+}
+
+/// `create_worktree` in any repository: a new branch starts from `base` (else HEAD), as origin
+/// has it when `from_origin` (a clone that is fetched, never pulled).
+pub fn make_worktree(repository: &Path, branch: &str, base: Option<&str>, from_origin: bool) -> Created {
+    let repository = repository.to_path_buf();
+    let location = worktree_location(&repository, branch);
     if location.exists() {
         return Err(format!("{} already exists.", location.display()));
     }
@@ -184,8 +192,16 @@ pub fn create_worktree(projects: &Path, repository: &Path, branch: &str) -> Crea
                 let _ = git(Some(&repository), &["branch", &format!("--set-upstream-to={remote}"), branch]);
             }
             Start::New => {
-                let head = git(Some(&repository), &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
-                    .map_err(|_| "The repository has no commits yet. Make a first commit, then add worktrees.".to_string())?;
+                let at = |reference: String| git(Some(&repository), &["rev-parse", "--verify", "--quiet", &format!("{reference}^{{commit}}")]).ok();
+                let head = if from_origin {
+                    base.and_then(|base| at(format!("refs/remotes/origin/{base}")))
+                        .or_else(|| at("refs/remotes/origin/HEAD".into()))
+                        .ok_or_else(|| format!("origin has no branch to start {branch} from. Push one, then try again."))?
+                } else {
+                    base.and_then(|base| at(format!("refs/heads/{base}")))
+                        .or_else(|| at("HEAD".into()))
+                        .ok_or_else(|| "The repository has no commits yet. Make a first commit, then add worktrees.".to_string())?
+                };
                 make_branch(head, &mut made_branch)?;
             }
         }
@@ -217,12 +233,12 @@ pub fn create_worktree(projects: &Path, repository: &Path, branch: &str) -> Crea
     }
 }
 
-fn refs(repository: &Path, pattern: &str) -> Vec<String> {
+pub(crate) fn refs(repository: &Path, pattern: &str) -> Vec<String> {
     git(Some(repository), &["for-each-ref", "--format=%(refname)", pattern]).map(|out| out.lines().map(str::to_string).collect()).unwrap_or_default()
 }
 
 /// Runs git (in `directory` when given): its output, trimmed, or its last error line.
-fn git(directory: Option<&Path>, arguments: &[&str]) -> Result<String, String> {
+pub(crate) fn git(directory: Option<&Path>, arguments: &[&str]) -> Result<String, String> {
     let mut command = Command::new("git");
     if let Some(directory) = directory {
         command.arg("-C").arg(directory);

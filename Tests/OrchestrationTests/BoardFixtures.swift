@@ -11,6 +11,23 @@ struct BoardFixtures {
     private static let ids = (1...9).map { UUID(uuidString: "0000000\($0)-ABCD-4EF0-8A1B-00000000000\($0)")! }
     private static let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         .appendingPathComponent("core/fixtures/orchestration")
+    /// One request per intent in docs/bus.md (steps 1 and 2), with the arguments it reads.
+    static let intents: [(intent: String, args: IntentArgs)] = [
+        ("worktree.list", IntentArgs(project: "/Users/me/shop", origin: "git@github.com:me/shop.git")),
+        ("worktree.check", IntentArgs(project: "/Users/me/shop", name: "Fix login", branch: "fix-login")),
+        ("worktree.create", IntentArgs(project: "/Users/me/shop", origin: "git@github.com:me/shop.git", branch: "fix-login", base: "main")),
+        ("worktree.remove", IntentArgs(project: "/Users/me/shop", worktree: "/Users/me/shop-fix", force: true)),
+        ("worktree.pendingWork", IntentArgs(worktree: "/Users/me/shop-fix")),
+        ("git.status", IntentArgs(worktree: "/Users/me/shop")),
+        ("git.pull", IntentArgs(worktree: "/Users/me/shop")),
+        ("git.commitAndPush", IntentArgs(worktree: "/Users/me/shop", message: "Fix the login")),
+        ("fs.list", IntentArgs(path: "/Users/me/shop", depth: 1)),
+        ("fs.stat", IntentArgs(paths: ["/Users/me/shop/a.txt", "/Users/me/shop/gone"])),
+        ("fs.read", IntentArgs(path: "/Users/me/shop/a.txt", range: IntentRange(offset: 4, length: 8))),
+        ("fs.write", IntentArgs(path: "/Users/me/shop/a.txt", data: Data("hi".utf8))),
+        ("media.get", IntentArgs(hash: "a.png")),
+    ]
+
     private static let date = Date(timeIntervalSinceReferenceDate: 784_111_222.5)
 
     private static var agent: AgentRecord {
@@ -154,7 +171,7 @@ struct BoardFixtures {
             ("removeImageGroup", .removeImageGroup(ids[6])),
             ("setSketch", .setSketch(Self.sketch)),
             ("removeSketches", .removeSketches([ids[6], ids[5]])),
-        ]
+        ] + Self.intents.map { ("intent_" + $0.intent, BoardRequest.intent(id: ids[7], intent: $0.intent, args: $0.args)) }
         for (name, request) in requests { try write(request, "request_" + name) }
         let message = Message(id: ids[8], from: ids[0], to: ids[2], text: "Run the tests", date: Self.date)
         let events: [(String, BoardEvent)] = [
@@ -185,6 +202,15 @@ struct BoardFixtures {
             ("imageGroups", .imageGroups([group])),
             ("sketch", .sketch(Self.stroke)),
             ("sketchesRemoved", .sketchesRemoved([ids[6]])),
+            ("progress", .progress(id: ids[7], progress: IntentProgress(step: "cloning", share: 0.5))),
+            ("answer_check", .answer(id: ids[7], ok: IntentResult(path: "/Users/me/shop-fix", branch: "fix/login", folder: "/Users/me/shop-fix/login", start: "remote", problem: "open", result: "origin"), error: nil)),
+            ("answer_status", .answer(id: ids[7], ok: IntentResult(branch: "main", ahead: 2, behind: 1, changed: 3), error: nil)),
+            ("answer_pendingWork", .answer(id: ids[7], ok: IntentResult(changedFiles: 4, unpushedCommits: 1), error: nil)),
+            ("answer_list", .answer(id: ids[7], ok: IntentResult(entries: [IntentEntry(name: "src", kind: "folder"), IntentEntry(name: "a.txt", kind: "file", size: 12)]), error: nil)),
+            ("answer_media", .answer(id: ids[7], ok: IntentResult(data: Data([0, 1, 250]), localPath: "/data/images/a.png"), error: nil)),
+            ("answer_error", .answer(id: ids[7], ok: nil, error: IntentError(code: "failed", message: "fatal: not a git repository"))),
+            ("worktrees", .worktrees(project: "/Users/me/shop", worktrees: [IntentWorktree(path: "/Users/me/shop", branch: "main"), IntentWorktree(path: "/Users/me/shop-x", branch: nil)])),
+            ("git", .git(worktree: "/Users/me/shop", status: IntentResult(branch: "main", ahead: 0, behind: 0, changed: 1))),
         ]
         for (name, event) in events { try write(event, "event_" + name) }
         let state = BoardState(cards: [Self.agent, Self.runner, Self.plain], connections: Self.lines, runners: Self.runners,

@@ -1,0 +1,12 @@
+{
+  "intent" : {
+    "args" : {
+      "paths" : [
+        "\/Users\/me\/shop\/a.txt",
+        "\/Users\/me\/shop\/gone"
+      ]
+    },
+    "id" : "00000008-ABCD-4EF0-8A1B-000000000008",
+    "intent" : "fs.stat"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "intent" : {
+    "args" : {
+      "base" : "main",
+      "branch" : "fix-login",
+      "origin" : "git@github.com:me\/shop.git",
+      "project" : "\/Users\/me\/shop"
+    },
+    "id" : "00000008-ABCD-4EF0-8A1B-000000000008",
+    "intent" : "worktree.create"
+  }
+}

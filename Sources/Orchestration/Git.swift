@@ -275,7 +275,7 @@ package enum Git {
     /// remove`, the folder only if empty. Anything else stays, and the error says where. Never
     /// prunes, forces or deletes recursively. Creates in one repository run one at a time.
     /// `start` is decided here unless given (tests pass it to stage races).
-    package static func createWorktree(branch: String, in repository: String, start given: WorktreeStart? = nil) throws -> CreatedWorktree {
+    package static func createWorktree(branch: String, in repository: String, start given: WorktreeStart? = nil, fromOrigin: Bool = false) throws -> CreatedWorktree {
         let lock = creationLock(for: repository)
         lock.lock()
         defer { lock.unlock() }
@@ -311,7 +311,7 @@ package enum Git {
                     .trimmingCharacters(in: .whitespacesAndNewlines))
                 _ = try? run(["-C", repository, "branch", "--set-upstream-to=\(remote)", branch])
             case .newBranch(let base):
-                guard host != nil else {
+                guard host != nil || fromOrigin else {
                     // The default branch as this Mac has it, else HEAD (a base with no local branch yet).
                     guard let head = base.flatMap({ commit("refs/heads/\($0)", in: repository) }) ?? headCommit(in: repository) else {
                         throw GitError(message: L("The repository has no commits yet. Make a first commit, then add workspaces."))

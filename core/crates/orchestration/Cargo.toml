@@ -10,6 +10,8 @@ terminal = { path = "../terminal" }
 serde.workspace = true
 serde_json.workspace = true
 libc.workspace = true
+# Where a host keeps its clone of a project from another origin (`intents::repository`), as Swift names it.
+sha2 = "0.10"
 # The board's SQLite file, shared with the Mac app; bundled so a host needs no system library.
 rusqlite = { version = "0.32", features = ["bundled"] }
 # A picture's size from its header, and the downscaled copy `image_read` gives.

@@ -113,6 +113,9 @@ pub enum BoardRequest {
     ServesStreams { port: i64, token: String },
     /// Asks how to reach a card's stream: answered to this board alone with `streamTicket`.
     StreamTicket { card: Uuid },
+    /// Asks the core to do `intent` (docs/bus.md, "Intents") where the files are: answered to
+    /// this board alone with `answer`. Version 11.
+    Intent { id: Uuid, intent: String, args: IntentArgs },
 }
 
 /// Core → board.
@@ -176,6 +179,128 @@ pub enum BoardEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// How far intent `id` got, to the board that asked.
+    Progress { id: Uuid, progress: IntentProgress },
+    /// The answer to intent `id`, to the board that asked: what it gave, or why not.
+    Answer {
+        id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ok: Option<IntentResult>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<IntentError>,
+    },
+    /// The worktrees of the project at `project` changed: all of them, as the core lists them.
+    Worktrees { project: String, worktrees: Vec<IntentWorktree> },
+    /// A worktree's branch, ahead/behind or changed count moved.
+    Git { worktree: String, status: IntentResult },
+}
+
+/// The arguments of an intent: each intent reads the ones it needs.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntentArgs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<IntentRange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Data>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IntentRange {
+    pub offset: i64,
+    pub length: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IntentProgress {
+    pub step: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<f64>,
+}
+
+/// `invalid` (bad arguments), `failed` (git or the disk said no), `unknown` (no such intent).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IntentError {
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IntentWorktree {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IntentEntry {
+    pub name: String,
+    /// `file`, `folder` or `missing`.
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<i64>,
+}
+
+/// What an intent gives back: each intent fills the fields it answers with.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntentResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktrees: Option<Vec<IntentWorktree>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_files: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unpushed_commits: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ahead: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behind: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entries: Option<Vec<IntentEntry>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Data>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "local_path")]
+    pub local_path: Option<String>,
 }
 
 /// The one unlabelled value of a Swift enum case: `{"_0": value}`.

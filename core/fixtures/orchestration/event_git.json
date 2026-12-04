@@ -1,0 +1,11 @@
+{
+  "git" : {
+    "status" : {
+      "ahead" : 0,
+      "behind" : 0,
+      "branch" : "main",
+      "changed" : 1
+    },
+    "worktree" : "\/Users\/me\/shop"
+  }
+}

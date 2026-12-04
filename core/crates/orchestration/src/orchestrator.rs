@@ -1298,7 +1298,43 @@ impl Turn<'_> {
                 let (port, token) = self.streams.as_ref().map(|(_, port, token)| (*port, token.clone())).unzip();
                 board.send(&BoardEvent::StreamTicket { card, port, token }.encoded());
             }
+            BoardRequest::Intent { id, intent, args } => self.intent(id, intent, args, board),
         }
+    }
+
+    /// Does an intent on a thread of its own, answers the board that asked, and tells every
+    /// board what changed (`worktrees`, `git`), as `Orchestrator.perform` does in Swift.
+    fn intent(&mut self, id: Uuid, intent: String, args: crate::IntentArgs, board: &CoreBoard) {
+        let (board, boards, data_folder) = (board.clone(), self.boards.clone(), self.data_folder.clone());
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
+        std::thread::spawn(move || {
+            let done = crate::intents::perform(&intent, &args, &home, &data_folder);
+            let changed = done.is_ok();
+            let (ok, error) = match done {
+                Ok(result) => (Some(result), None),
+                Err(error) => (None, Some(error)),
+            };
+            board.send(&BoardEvent::Answer { id, ok, error }.encoded());
+            if !changed {
+                return;
+            }
+            let pushed = match intent.as_str() {
+                "worktree.create" | "worktree.remove" => crate::intents::perform("worktree.list", &args, &home, &data_folder)
+                    .ok()
+                    .and_then(|listed| Some(BoardEvent::Worktrees { project: args.project.clone()?, worktrees: listed.worktrees? })),
+                "git.pull" | "git.commitAndPush" => args.worktree.clone().map(|worktree| {
+                    let status = crate::intents::status(Path::new(&worktree));
+                    BoardEvent::Git { worktree, status }
+                }),
+                _ => None,
+            };
+            if let Some(event) = pushed {
+                let encoded = event.encoded();
+                for board in &boards {
+                    board.send(&encoded);
+                }
+            }
+        });
     }
 
     /// Runs git for a board's create on a thread of its own (a clone takes its time), then
