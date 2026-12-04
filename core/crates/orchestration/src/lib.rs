@@ -18,6 +18,7 @@
 
 mod attention;
 mod board_protocol;
+pub mod board_deltas;
 mod browser_relay;
 mod card_database;
 mod card_tools;

@@ -65,6 +65,8 @@ public final class Orchestrator: CoreService {
     /// The board serving card streams, and how to reach them.
     private var streams: (board: CoreBoard, port: Int, token: String)?
     private var toolCalls: [UUID: (board: CoreBoard, done: CheckedContinuation<ToolResult, Never>)] = [:]
+    /// What each board of protocol 12 was last sent (see `BoardFeed`).
+    var feeds: [CoreBoard: BoardFeed] = [:]
 
     // Runners (see Orchestrator+Runners.swift).
     var runnerStats: [UUID: RunnerStats] = [:]
@@ -350,6 +352,7 @@ public final class Orchestrator: CoreService {
     public func boardDisconnected(_ board: CoreBoard) {
         boards.remove(board)
         toolBoards.remove(board)
+        feeds[board] = nil
         questionsLostTheirBoard()
         if streams?.board == board { streams = nil }
         for (call, pending) in toolCalls where pending.board == board {
@@ -519,6 +522,9 @@ public final class Orchestrator: CoreService {
             board.send(BoardEvent.streamTicket(card: card, port: streams?.port, token: streams?.token).encoded)
         case .intent(let id, let intent, let args):
             perform(id, intent, args, for: board)
+        case .watchRunners(let ids):
+            feed(board).watched = Set(ids)
+            sendRunners(to: board)
         }
     }
 
@@ -558,7 +564,49 @@ public final class Orchestrator: CoreService {
 
     func broadcast(_ event: BoardEvent, except sender: CoreBoard? = nil) {
         let data = event.encoded
-        for board in boards where board != sender { board.send(data) }
+        for board in boards where board != sender {
+            guard (board.version ?? 0) >= BoardFeed.version else {
+                board.send(data)
+                continue
+            }
+            if case .runners = event {
+                sendRunners(to: board)
+            } else if let changed = feed(board).deltas.outgoing(data) {
+                board.send(changed)
+            }
+        }
+    }
+
+    func feed(_ board: CoreBoard) -> BoardFeed {
+        if let feed = feeds[board] { return feed }
+        let feed = BoardFeed()
+        feeds[board] = feed
+        return feed
+    }
+
+    /// The runners' report to a board of protocol 12: stats only for the runners it watches, at
+    /// most once a second (a change sooner goes out when the second is up).
+    func sendRunners(to board: CoreBoard) {
+        let feed = feed(board)
+        let wait = 1 - Date().timeIntervalSince(feed.runnersSent)
+        guard wait <= 0 else {
+            guard !feed.runnersDue else { return }
+            feed.runnersDue = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+                MainActor.assumeIsolated {
+                    feed.runnersDue = false
+                    guard let self, self.boards.contains(board) else { return }
+                    self.sendRunners(to: board)
+                }
+            }
+            return
+        }
+        var report = reportedRunners
+        report.stats = report.stats.filter { feed.watched.contains($0.key) }
+        guard report != feed.runners else { return }
+        feed.runners = report
+        feed.runnersSent = Date()
+        board.send(BoardEvent.runners(report).encoded)
     }
 
     /// Runs a tool only a board can (a browser's) on a connected one.

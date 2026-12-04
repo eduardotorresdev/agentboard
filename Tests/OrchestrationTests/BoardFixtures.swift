@@ -171,6 +171,7 @@ struct BoardFixtures {
             ("removeImageGroup", .removeImageGroup(ids[6])),
             ("setSketch", .setSketch(Self.sketch)),
             ("removeSketches", .removeSketches([ids[6], ids[5]])),
+            ("watchRunners", .watchRunners([ids[1], ids[3]])),
         ] + Self.intents.map { ("intent_" + $0.intent, BoardRequest.intent(id: ids[7], intent: $0.intent, args: $0.args)) }
         for (name, request) in requests { try write(request, "request_" + name) }
         let message = Message(id: ids[8], from: ids[0], to: ids[2], text: "Run the tests", date: Self.date)
@@ -213,6 +214,17 @@ struct BoardFixtures {
             ("git", .git(worktree: "/Users/me/shop", status: IntentResult(branch: "main", ahead: 0, behind: 0, changed: 1))),
         ]
         for (name, event) in events { try write(event, "event_" + name) }
+        // Protocol 12: after `event_connections`, the next list goes as a delta (one line changed,
+        // one gone, one new); a card event goes as a `cards` delta.
+        let next = [Connection(id: Self.lines[0].id, a: Self.lines[0].a, b: Self.lines[0].b), Connection(id: ids[6], a: ids[2], b: ids[4])]
+        try write(BoardEvent.connections(next), "event_connections_next")
+        let deltas = BoardDeltas()
+        #expect(deltas.outgoing(BoardEvent.connections(Self.lines).encoded) != nil)
+        for (name, event) in [("connections", BoardEvent.connections(next)), ("cards", .cardRemoved(ids[1]))] {
+            let delta = try #require(deltas.outgoing(event.encoded))
+            let pretty = try JSONSerialization.data(withJSONObject: JSONSerialization.jsonObject(with: delta), options: [.sortedKeys, .prettyPrinted])
+            try pretty.write(to: Self.folder.appendingPathComponent("event_delta_\(name).json"))
+        }
         let state = BoardState(cards: [Self.agent, Self.runner, Self.plain], connections: Self.lines, runners: Self.runners,
                                postIts: [Self.postIt, Self.emptyPostIt], attention: Self.attention, images: [Self.image, Self.video],
                                decisions: Self.decisions, elements: [element], fileTrees: [Self.fileTree, Self.bareFileTree], imageGroups: [group],
@@ -227,6 +239,27 @@ struct BoardFixtures {
         old.fileTrees = nil
         old.eventSources = nil
         try write(old, "state_of_an_older_core")
+    }
+
+    /// Protocol 12: a list goes full once, then as what changed (nothing when nothing did), and a
+    /// board turns the delta back into the whole list; a new order goes whole again.
+    @Test func deltasComeBackWhole() throws {
+        let (core, board) = (BoardDeltas(), BoardDeltas())
+        let ids = Self.ids
+        let first = BoardEvent.connections(Self.lines).encoded
+        #expect(core.outgoing(first) == first)
+        #expect(board.incoming(first) == [first])
+        #expect(core.outgoing(first) == nil)
+        let next = [Connection(id: Self.lines[0].id, a: Self.lines[0].a, b: Self.lines[0].b), Connection(id: ids[6], a: ids[2], b: ids[4])]
+        let delta = try #require(core.outgoing(BoardEvent.connections(next).encoded))
+        let whole = board.incoming(delta).compactMap { BoardEvent($0) }
+        guard case .connections(let lines) = whole.first, whole.count == 1 else { Issue.record("not the whole list"); return }
+        #expect(lines == next)
+        let reordered = BoardEvent.connections(next.reversed()).encoded
+        #expect(core.outgoing(reordered) == reordered)
+        let card = try #require(core.outgoing(BoardEvent.cardRemoved(ids[1]).encoded))
+        guard case .cardRemoved(let id) = board.incoming(card).compactMap({ BoardEvent($0) }).first else { Issue.record("not a card"); return }
+        #expect(id == ids[1])
     }
 
     /// A database as this core writes it: the Rust core must read the same cards and lines from it.

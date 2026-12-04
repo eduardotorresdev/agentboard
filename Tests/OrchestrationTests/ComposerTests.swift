@@ -139,7 +139,7 @@ struct ComposerTests {
         let a = agent("Ada", in: core.folder)
         let link = try await board(core)
         let inbox = Inbox()
-        link.onService { data in if let event = BoardEvent(data) { inbox.add(event) } }
+        link.onBoardEvent { event in inbox.add(event) }
         link.send(.addCard(a))
         link.send(.open(id: a.id, cols: 80, rows: 24, start: true))
         try await waitUntil { core.screen(a.id).contains("ready") }
@@ -157,7 +157,7 @@ struct ComposerTests {
         let a = agent("Ada", in: core.folder), b = agent("Bob", in: core.folder)
         let link = try await board(core)
         let inbox = Inbox()
-        link.onService { data in if let event = BoardEvent(data) { inbox.add(event) } }
+        link.onBoardEvent { event in inbox.add(event) }
         for card in [a, b] { link.send(.addCard(card)) }
         link.send(.connect(Connection(a: a.id, b: b.id)))
         for card in [a, b] { link.send(.open(id: card.id, cols: 120, rows: 24, start: true)) }

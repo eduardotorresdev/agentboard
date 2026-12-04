@@ -89,7 +89,7 @@ struct DecisionTests {
         let a = agent("Ada", in: core.folder)
         let link = try await board(core)
         let inbox = Inbox()
-        link.onService { data in if let event = BoardEvent(data) { inbox.add(event) } }
+        link.onBoardEvent { event in inbox.add(event) }
         link.send(.addCard(a))
         link.send(.open(id: a.id, cols: 200, rows: 24, start: true))
         try await waitUntil { core.screen(a.id).contains("ready") }

@@ -527,6 +527,7 @@ private final class Hosted {
         let key = ObjectIdentifier(client)
         let observed = lock.withLock { () -> Bool in
             subscribersByID[key] = nil
+            pending[key] = nil
             observers.remove(key)
             return !observers.isEmpty
         }
@@ -536,6 +537,7 @@ private final class Hosted {
     func removeAll() {
         lock.withLock {
             subscribersByID.removeAll()
+            pending.removeAll()
             observers.removeAll()
         }
         session.isObserved = false
@@ -553,11 +555,38 @@ private final class Hosted {
 
     func broadcastStatus() { send(CoreEvent.status(id: id, status: session.status)) }
 
+    /// Boards of protocol 12 get output in frames of this many milliseconds: fewer messages, the same feel.
+    static let frame = 5
+    /// Output waiting for the frame, per board of protocol 12.
+    private var pending: [ObjectIdentifier: [UInt8]] = [:]
+    private var flushing = false
+
     private func broadcast(_ bytes: UnsafeRawBufferPointer) {
-        for client in lock.withLock({ Array(subscribersByID.values) }) { client.socket.send(.data, id: id, bytes) }
+        let schedule = lock.withLock { () -> Bool in
+            for (key, client) in subscribersByID {
+                if (client.version ?? 0) >= 12 { pending[key, default: []].append(contentsOf: bytes) } else { client.socket.send(.data, id: id, bytes) }
+            }
+            guard !pending.isEmpty, !flushing else { return false }
+            flushing = true
+            return true
+        }
+        if schedule {
+            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(Self.frame)) { [weak self] in self?.flush() }
+        }
+    }
+
+    /// Sends the output waiting; under the lock, so nothing sent after can overtake it.
+    private func flush() {
+        lock.withLock {
+            flushing = false
+            for (key, bytes) in pending { subscribersByID[key]?.socket.send(.data, id: id, bytes) }
+            pending.removeAll()
+        }
     }
 
     private func send(_ event: CoreEvent) {
+        // A status after output (an exit) must not overtake it.
+        flush()
         for client in lock.withLock({ Array(subscribersByID.values) }) { client.socket.send(event) }
     }
 }

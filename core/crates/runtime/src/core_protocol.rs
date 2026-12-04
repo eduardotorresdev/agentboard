@@ -55,7 +55,9 @@ impl Versions {
 /// 10: nothing new on the wire: the tools changed (removing board elements, `image_read` with the user's marks), so an older core is
 /// replaced; `deliver` may name one agent (`to`).
 /// 11: intents (`BoardRequest::Intent`, answered with `Answer`) and the pushed `worktrees` and `git` events (docs/bus.md).
-pub const VERSION: i64 = 11;
+/// 12: list events as deltas after the first full one (`orchestration::BoardDeltas`), `runners` stats at most once a second and only
+/// for the runners a board watches (`watchRunners`), terminal output in frames of a few milliseconds.
+pub const VERSION: i64 = 12;
 pub const OLDEST: i64 = 2;
 pub const VERSIONS: Versions = Versions { version: VERSION, oldest: OLDEST };
 

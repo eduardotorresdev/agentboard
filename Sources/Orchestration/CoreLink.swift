@@ -107,10 +107,7 @@ public final class CoreLink {
         let waiting = pending
         pending.removeAll()
         onConnect?(client, state, waiting)
-        client.onService { [weak self] data in
-            guard let event = BoardEvent(data) else { return }
-            DispatchQueue.main.async { self?.onEvent?(event) }
-        }
+        client.onBoardEvent { [weak self] event in DispatchQueue.main.async { self?.onEvent?(event) } }
         waiting.forEach(client.send)
     }
 

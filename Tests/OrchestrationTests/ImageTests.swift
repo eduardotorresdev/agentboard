@@ -74,7 +74,7 @@ struct ImageTests {
         let a = agent("Ada", in: folder)
         let client = try await board(core)
         let inbox = Inbox()
-        client.onService { data in if let event = BoardEvent(data) { inbox.add(event) } }
+        client.onBoardEvent { event in inbox.add(event) }
         client.send(.addCard(a))
         try await waitUntil { core.orchestrator.record(a.id) != nil }
         let png = picture(800, 400)
@@ -202,10 +202,10 @@ struct ImageTests {
         let a = agent("Ada", in: folder)
         let client = try await board(core)
         let inbox = Inbox()
-        client.onService { data in if let event = BoardEvent(data) { inbox.add(event) } }
+        client.onBoardEvent { event in inbox.add(event) }
         let other = try await board(core)
         let otherInbox = Inbox()
-        other.onService { data in if let event = BoardEvent(data) { otherInbox.add(event) } }
+        other.onBoardEvent { event in otherInbox.add(event) }
         let image = try boardImage("Shot", picture(400, 200), in: folder)
         client.send(.addCard(a))
         client.send(.addImage(image))
@@ -244,8 +244,7 @@ struct ImageTests {
         // The user's image: a board is asked first (whichever the core picks), and allows it here.
         for (board, events) in [(client, inbox), (other, otherInbox)] {
             board.send(.elements([]))  // boards that run board tools say which elements they have
-            board.onService { data in
-                guard let event = BoardEvent(data) else { return }
+            board.onBoardEvent { event in
                 events.add(event)
                 if case .toolCall(let call, "board_confirm_removal", _, _) = event { board.send(.toolResult(call: call, result: WireToolResult(.text("allowed")))) }
             }
@@ -316,10 +315,10 @@ struct ImageTests {
         let a = agent("Ada", in: folder)
         let sender = try await board(core)
         let senderInbox = Inbox()
-        sender.onService { data in if let event = BoardEvent(data) { senderInbox.add(event) } }
+        sender.onBoardEvent { event in senderInbox.add(event) }
         let other = try await board(core)
         let otherInbox = Inbox()
-        other.onService { data in if let event = BoardEvent(data) { otherInbox.add(event) } }
+        other.onBoardEvent { event in otherInbox.add(event) }
         let image = try boardImage("Shot", picture(100, 50), in: folder)
         var missing = try boardImage("Gone", picture(10, 10), in: folder)
         ImageFiles.remove(missing.file, in: folder)
