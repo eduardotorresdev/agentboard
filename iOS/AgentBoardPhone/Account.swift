@@ -32,7 +32,7 @@ struct Host: Codable, Identifiable, Hashable {
     let platform: String?
     let public_key: String
     let online: Bool
-    let addresses: [String]?
+    let paths: [String: HostPath]?
 
     var uuid: UUID? { UUID(uuidString: id) }
 }

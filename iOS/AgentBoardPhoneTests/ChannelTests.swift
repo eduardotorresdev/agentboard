@@ -3,7 +3,6 @@ import TerminalRenderer
 import Metal
 import CryptoKit
 import Foundation
-import Network
 import TerminalCore
 import XCTest
 @testable import AgentBoardPhone
@@ -15,8 +14,8 @@ final class ChannelTests: XCTestCase {
     func testTrustedBoardGetsAStreamToTheCore() throws {
         let board = Curve25519.Signing.PrivateKey()
         let host = try FakeHost(trusting: [board.publicKey.rawRepresentation])
-        let opened = HostChannel.open(server: host.url, token: "t", host: UUID(), hostKey: host.identity.publicKey.rawRepresentation,
-                                      board: .init(key: board, name: "Phone"), timeout: 5)
+        let opened = host.open(hostKey: host.identity.publicKey.rawRepresentation,
+                                      board: .init(key: board, name: "Phone"))
         guard case .channel(let fd) = opened else { return XCTFail("\(opened)") }
         defer { close(fd) }
         XCTAssertEqual(write(fd, "ping", 4), 4)
@@ -29,16 +28,16 @@ final class ChannelTests: XCTestCase {
 
     func testUnknownBoardIsPending() throws {
         let host = try FakeHost(trusting: [Curve25519.Signing.PrivateKey().publicKey.rawRepresentation])
-        let opened = HostChannel.open(server: host.url, token: "t", host: UUID(), hostKey: host.identity.publicKey.rawRepresentation,
-                                      board: .init(key: Curve25519.Signing.PrivateKey(), name: "Phone"), timeout: 5)
+        let opened = host.open(hostKey: host.identity.publicKey.rawRepresentation,
+                                      board: .init(key: Curve25519.Signing.PrivateKey(), name: "Phone"))
         XCTAssertEqual(opened, .pending(trusted: 1))
     }
 
     func testAHostThatIsNotWhoItsKeySaysGetsNothing() throws {
         let board = Curve25519.Signing.PrivateKey()
         let host = try FakeHost(trusting: [board.publicKey.rawRepresentation])
-        let opened = HostChannel.open(server: host.url, token: "t", host: UUID(), hostKey: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation,
-                                      board: .init(key: board, name: "Phone"), timeout: 5)
+        let opened = host.open(hostKey: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation,
+                                      board: .init(key: board, name: "Phone"))
         XCTAssertEqual(opened, .failed)
         XCTAssertNil(host.name, "no proof goes to a host that didn't prove itself")
     }
@@ -99,12 +98,10 @@ final class ChannelTests: XCTestCase {
     static let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
 }
 
-/// The account server's relay and the host behind it, in one: a WebSocket listener on the
-/// loopback that answers the board as docs/hosts.md says a host does, then echoes the stream.
+/// The host as docs/hosts.md writes it: answers the board over an in-memory transport (a
+/// socket pair, no network), then echoes the stream.
 final class FakeHost: @unchecked Sendable {
     let identity = Curve25519.Signing.PrivateKey()
-    private(set) var url = URL(string: "http://127.0.0.1")!
-    private let listener: NWListener
     private let trusted: [Data]
     private let lock = NSLock()
     private var _carried: String?
@@ -112,23 +109,31 @@ final class FakeHost: @unchecked Sendable {
     var carried: String? { lock.withLock { _carried } }
     var name: String? { lock.withLock { _name } }
 
-    init(trusting trusted: [Data]) throws {
-        self.trusted = trusted
-        let parameters = NWParameters.tcp
-        parameters.defaultProtocolStack.applicationProtocols.insert(NWProtocolWebSocket.Options(), at: 0)
-        listener = try NWListener(using: parameters, on: .any)
-        let ready = DispatchSemaphore(value: 0)
-        listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
-        listener.newConnectionHandler = { [weak self] connection in
-            connection.start(queue: .global())
-            Thread.detachNewThread { self?.serve(Messages(connection)) }
-        }
-        listener.start(queue: .global())
-        _ = ready.wait(timeout: .now() + 5)
-        url = URL(string: "http://127.0.0.1:\(listener.port!.rawValue)")!
+    init(trusting trusted: [Data]) throws { self.trusted = trusted }
+
+    /// What `HostChannel.open` does over a transport that leads here, with a ticket from nowhere.
+    func open(hostKey: Data, board: HostChannel.Board) -> HostChannel.Opened {
+        HostChannel.open(host: HostRecord(id: UUID()), hostKey: hostKey, board: board, carrying: .core,
+                         transports: [Pipe(host: self)], timeout: 5, took: nil) { Data(repeating: 7, count: 32) }
     }
 
-    deinit { listener.cancel() }
+    private struct Pipe: HostTransport {
+        let host: FakeHost
+        var id: String { "fake" }
+        var title: String { "Fake" }
+        func availability() -> TransportAvailability { .ready }
+        func dial(_ record: HostRecord, timeout: Double) -> HostChannel.Line? { host.line() }
+    }
+
+    private func line() -> HostChannel.Line {
+        var pair: [Int32] = [0, 0]
+        precondition(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+        var one: Int32 = 1
+        for fd in pair { setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size)) }
+        let fd = pair[1]
+        Thread.detachNewThread { self.serve(Messages(fd: fd)) }
+        return HostChannel.framed(pair[0])
+    }
 
     private func serve(_ line: Messages) {
         let info = Data("agentboard channel v1".utf8)
@@ -154,8 +159,9 @@ final class FakeHost: @unchecked Sendable {
             said += 1
             line.send(box.ciphertext + box.tag)
         }
-        // The proof: key, signature over the two ephemeral keys and this host's identity, name.
-        guard let proof = open(), proof.count >= 96, proof.count <= 160,
+        // The ticket comes first, then the proof: key, signature over the two ephemeral keys and
+        // this host's identity, name.
+        guard open() != nil, let proof = open(), proof.count >= 96, proof.count <= 160,
               let key = try? Curve25519.Signing.PublicKey(rawRepresentation: proof.prefix(32)),
               key.isValidSignature(proof.dropFirst(32).prefix(64),
                                    for: Data("agentboard board v1".utf8) + boardEphemeral + hostEphemeral + identity.publicKey.rawRepresentation)
@@ -172,32 +178,33 @@ final class FakeHost: @unchecked Sendable {
         line.close()
     }
 
-    /// Blocking WebSocket messages over one connection.
+    /// Blocking messages over one socket, each behind its length (4 bytes, big-endian).
     final class Messages: @unchecked Sendable {
-        let connection: NWConnection
-        init(_ connection: NWConnection) { self.connection = connection }
+        let fd: Int32
+        init(fd: Int32) { self.fd = fd }
 
         func receive() -> Data? {
-            let done = DispatchSemaphore(value: 0)
-            nonisolated(unsafe) var result: Data?
-            connection.receiveMessage { data, _, _, error in
-                if error == nil { result = data ?? Data() }
-                done.signal()
+            var time = timeval(tv_sec: 10, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &time, socklen_t(MemoryLayout<timeval>.size))
+            func fill(_ count: Int) -> Data? {
+                var data = Data(count: count), filled = 0
+                while filled < count {
+                    let got = data.withUnsafeMutableBytes { read(fd, $0.baseAddress! + filled, count - filled) }
+                    guard got > 0 else { return nil }
+                    filled += got
+                }
+                return data
             }
-            guard done.wait(timeout: .now() + 10) == .success else { return nil }
-            return result
+            guard let length = fill(4) else { return nil }
+            return fill(Int(length.reduce(0) { $0 << 8 | UInt32($1) }))
         }
 
         func send(_ data: Data) {
-            let metadata = NWProtocolWebSocket.Metadata(opcode: .binary)
-            let context = NWConnection.ContentContext(identifier: "message", metadata: [metadata])
-            // Waits until it's out, so a close right after doesn't cut it.
-            let sent = DispatchSemaphore(value: 0)
-            connection.send(content: data, contentContext: context, isComplete: true, completion: .contentProcessed { _ in sent.signal() })
-            _ = sent.wait(timeout: .now() + 5)
+            let frame = withUnsafeBytes(of: UInt32(data.count).bigEndian) { Data($0) } + data
+            _ = frame.withUnsafeBytes { write(fd, $0.baseAddress!, frame.count) }
         }
 
-        func close() { connection.cancel() }
+        func close() { Darwin.close(fd) }
     }
 }
 

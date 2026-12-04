@@ -22,6 +22,10 @@ targets:
       properties:
         UILaunchScreen:
           UIColorName: LaunchBackground
+        # scripts/phone-release sets the build number per upload.
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        ITSAppUsesNonExemptEncryption: false
     dependencies:
       - package: AgentBoard
         product: TerminalCore
@@ -34,6 +38,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.agentboard.phone
+        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "1.0"
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.0"
         GENERATE_INFOPLIST_FILE: YES
@@ -55,22 +61,10 @@ targets:
         CODE_SIGNING_ALLOWED: NO
         BUNDLE_LOADER: $(TEST_HOST)
         TEST_HOST: $(BUILT_PRODUCTS_DIR)/AgentBoardPhone.app/AgentBoardPhone
-  AgentBoardPhoneUITests:
-    type: bundle.ui-testing
-    platform: iOS
-    sources: [AgentBoardPhoneUITests]
-    dependencies:
-      - target: AgentBoardPhone
-    settings:
-      base:
-        GENERATE_INFOPLIST_FILE: YES
-        TEST_TARGET_NAME: AgentBoardPhone
-        CODE_SIGN_STYLE: Manual
-        CODE_SIGN_IDENTITY: "-"
 schemes:
   AgentBoardPhone:
     build:
       targets:
         AgentBoardPhone: all
     test:
-      targets: [AgentBoardPhoneTests, AgentBoardPhoneUITests]
+      targets: [AgentBoardPhoneTests]

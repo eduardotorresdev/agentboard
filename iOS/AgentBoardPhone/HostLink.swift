@@ -17,7 +17,7 @@ import UIKit
 
     let host: Host
     private(set) var phase: Phase = .connecting
-    private(set) var path: HostChannel.Path?
+    private(set) var path: String?
     private(set) var cards: [Card] = []
     private(set) var lines: [Line] = []
     private(set) var postIts: [PostIt] = []
@@ -103,12 +103,12 @@ import UIKit
         // A reconnect behind a board shown connected keeps showing it so.
         if !lifecycle.shown { phase = .connecting }
         let board = HostChannel.Board(key: account.boardKey, name: UIDevice.current.name)
-        let addresses = host.addresses ?? []
+        let record = HostRecord(id: id, paths: host.paths ?? [:])
         opening = true
         Task.detached { [weak self] in
-            var took: HostChannel.Path?
-            let opened = HostChannel.open(server: AccountServer.url, token: token, host: id, hostKey: key, board: board,
-                                          addresses: addresses, took: { took = $0 })
+            var took: String?
+            let opened = HostChannel.open(server: AccountServer.url, token: token, host: record, hostKey: key, board: board,
+                                          took: { took = $0 })
             await self?.opened(opened, path: took)
         }
     }
@@ -150,7 +150,7 @@ import UIKit
         }
     }
 
-    private func opened(_ opened: HostChannel.Opened, path: HostChannel.Path?) async {
+    private func opened(_ opened: HostChannel.Opened, path: String?) async {
         switch opened {
         case .pending(let trusted):
             opening = false
@@ -209,10 +209,9 @@ import UIKit
         guard let ticket = await streamTicket(card), let port = UInt16(exactly: ticket.port),
               let id = host.uuid, let key = Data(base64Encoded: host.public_key), let account, let token = account.token else { return nil }
         let board = HostChannel.Board(key: account.boardKey, name: UIDevice.current.name)
-        let addresses = host.addresses ?? []
+        let record = HostRecord(id: id, paths: host.paths ?? [:])
         let opened = await Task.detached {
-            HostChannel.open(server: AccountServer.url, token: token, host: id, hostKey: key, board: board, carrying: .tcp(port: port),
-                             addresses: addresses)
+            HostChannel.open(server: AccountServer.url, token: token, host: record, hostKey: key, board: board, carrying: .tcp(port: port))
         }.value
         guard case .channel(let fd) = opened else { return nil }
         let stream = StreamClient(fd: fd)

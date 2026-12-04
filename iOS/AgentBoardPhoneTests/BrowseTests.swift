@@ -12,7 +12,7 @@ final class BrowseTests: XCTestCase {
     }
 
     func testBrowseCacheRoundTrips() throws {
-        let host = Host(id: UUID().uuidString, name: "h", platform: "linux", public_key: "k", online: true, addresses: ["10.0.0.1"])
+        let host = Host(id: UUID().uuidString, name: "h", platform: "linux", public_key: "k", online: true, paths: [TailscaleTransport.id: HostPath(addresses: ["10.0.0.1"])])
         let org = Organization(id: UUID(), name: "Work", color: 2, image: Data([1, 2, 3]))
         let snapshot = BrowseCache.Snapshot(hosts: [host], browse: Browse(organizations: [org], worktrees: [worktree("/b", position: 1), worktree("/a")]))
         let decoded = try JSONDecoder().decode(BrowseCache.Snapshot.self, from: JSONEncoder().encode(snapshot))
@@ -31,7 +31,7 @@ final class BrowseTests: XCTestCase {
         BoardCache.save(cache, host: host)
         XCTAssertEqual(BoardCache.load(host: host), cache)
         // A link starts from it, not live, before any welcome.
-        let link = HostLink(host: Host(id: host, name: "h", platform: nil, public_key: "", online: true, addresses: nil))
+        let link = HostLink(host: Host(id: host, name: "h", platform: nil, public_key: "", online: true, paths: nil))
         XCTAssertEqual(link.cards, [card])
         XCTAssertFalse(link.live)
     }

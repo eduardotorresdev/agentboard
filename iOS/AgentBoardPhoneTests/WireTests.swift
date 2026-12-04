@@ -128,7 +128,7 @@ final class WireTests: XCTestCase {
 
     /// The core tells every board but the sender about an add, so the phone shows its own at once.
     @MainActor func testAddedCardsShowWithoutTheCoresEcho() throws {
-        let link = HostLink(host: Host(id: UUID().uuidString, name: "h", platform: nil, public_key: "", online: true, addresses: nil))
+        let link = HostLink(host: Host(id: UUID().uuidString, name: "h", platform: nil, public_key: "", online: true, paths: nil))
         link.addAgent(try XCTUnwrap(AgentCatalog.all.first), to: "/w")
         link.addRunner("npm run dev", to: "/w")
         link.addPostIt("plan", to: "/w")
@@ -349,7 +349,7 @@ final class WireTests: XCTestCase {
     /// As the Mac's store: a closed decision with an echo stays a while so the echo shows, then
     /// goes; one closed without an echo goes at once.
     @MainActor func testClosedDecisionsStayForTheirEcho() async throws {
-        let link = HostLink(host: Host(id: UUID().uuidString, name: "h", platform: nil, public_key: "", online: true, addresses: nil))
+        let link = HostLink(host: Host(id: UUID().uuidString, name: "h", platform: nil, public_key: "", online: true, paths: nil))
         link.echoLinger = 50_000_000
         link.serviced(try fixture("event_decisions"))
         let closed = try XCTUnwrap(link.decisions.first { $0.state == .closed })
@@ -371,7 +371,7 @@ final class WireTests: XCTestCase {
     /// As the Mac's 5 s undo: the last answer waits out the window (undo brings the question
     /// back), then goes; with another question waiting it goes at once.
     @MainActor func testTheLastAnswerWaitsFiveSecondsToBeUndone() async throws {
-        let link = HostLink(host: Host(id: UUID().uuidString, name: "h", platform: nil, public_key: "", online: true, addresses: nil))
+        let link = HostLink(host: Host(id: UUID().uuidString, name: "h", platform: nil, public_key: "", online: true, paths: nil))
         link.undoTick = 10_000_000
         let agent = UUID(), first = UUID(), second = UUID()
         func decision(_ id: UUID) -> [String: Any] {
@@ -417,7 +417,7 @@ final class WireTests: XCTestCase {
     /// As the Mac's `NeedsYouItem.queue`: blocking decisions, then the terminal waits, then
     /// provisional decisions; an agent that only ended its turn shows as its decisions alone.
     @MainActor func testNeedsYouQueuesAsTheMacDoes() throws {
-        let link = HostLink(host: Host(id: UUID().uuidString, name: "h", platform: nil, public_key: "", online: true, addresses: nil))
+        let link = HostLink(host: Host(id: UUID().uuidString, name: "h", platform: nil, public_key: "", online: true, paths: nil))
         let ids = (0..<4).map { _ in UUID() }
         func card(_ id: UUID) -> [String: Any] {
             ["id": id.uuidString, "worktree": "/w", "providerID": "claude", "name": "A", "frame": [[0, 0], [1, 1]]]
@@ -438,7 +438,7 @@ final class WireTests: XCTestCase {
 
     /// A worktree with only an element on its board isn't empty.
     @MainActor func testElementsMakeAWorktree() throws {
-        let link = HostLink(host: Host(id: UUID().uuidString, name: "h", platform: nil, public_key: "", online: true, addresses: nil))
+        let link = HostLink(host: Host(id: UUID().uuidString, name: "h", platform: nil, public_key: "", online: true, paths: nil))
         link.serviced(try fixture("event_elements"))
         XCTAssertFalse(link.worktrees.isEmpty)
     }

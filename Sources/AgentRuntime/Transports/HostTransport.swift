@@ -40,7 +40,7 @@ public struct HostRecord: Sendable, Equatable {
 
 /// One transport's entry in a host's `paths`. Read leniently: the server checks only that it is
 /// an object, so a field of another shape reads as absent.
-public struct HostPath: Codable, Sendable, Equatable {
+public struct HostPath: Codable, Sendable, Hashable {
     public var addresses: [String]?
     public var dnsName: String?
 
