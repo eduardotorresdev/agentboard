@@ -15,6 +15,10 @@ let package = Package(
         // Loaded into Playwright's WebKit process, not linked by the app; see BrowserStore.
         .library(name: "BrowserInjection", type: .dynamic, targets: ["BrowserInjection"]),
     ],
+    dependencies: [
+        // zstd for the bus lanes (docs/bus.md): Apple's Compression framework has none.
+        .package(url: "https://github.com/facebook/zstd", exact: "1.5.7"),
+    ],
     targets: [
         // Terminal emulation: parser, screen model, scrollback. No UI or platform code.
         .target(name: "TerminalCore"),
@@ -23,7 +27,7 @@ let package = Package(
         .target(name: "TerminalRenderer", dependencies: ["TerminalCore"]),
         // Agent processes: what to launch (`AgentProvider`), the PTY, and the session that
         // feeds a terminal and tells the board when something visible changed.
-        .target(name: "AgentRuntime", dependencies: ["TerminalCore"]),
+        .target(name: "AgentRuntime", dependencies: ["TerminalCore", .product(name: "libzstd", package: "zstd")]),
         // Lines between board elements and the messages that travel along them: the graph, the
         // bus that delivers, the router that lays the lines out, and the MCP server agents use.
         .target(name: "Connections"),
