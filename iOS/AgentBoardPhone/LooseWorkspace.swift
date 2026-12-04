@@ -20,12 +20,12 @@ enum LooseWorkspace {
     }
 
     /// Prints each loose workspace the host's board lists: path, organization, and the name the
-    /// user gave it, tab-separated, oldest first. Exits 3 on a host with no board database.
+    /// user (or else an agent) gave it, tab-separated, oldest first. Exits 3 on a host with no board database.
     static let listScript = #"""
     f=$(agentboard data-folder 2>/dev/null) || exit 3
     db="${f%/}/agentboard.sqlite"
     [ -f "$db" ] && command -v sqlite3 >/dev/null || exit 3
-    sqlite3 -readonly -separator '	' "$db" "SELECT l.path, l.organization, COALESCE(a.alias, '') FROM loose_workspaces l LEFT JOIN worktree_aliases a ON a.path = l.path ORDER BY l.rowid" 2>/dev/null || exit 3
+    sqlite3 -readonly -separator '	' "$db" "SELECT l.path, l.organization, COALESCE(a.alias, t.title, '') FROM loose_workspaces l LEFT JOIN worktree_aliases a ON a.path = l.path LEFT JOIN worktree_titles t ON t.path = l.path ORDER BY l.rowid" 2>/dev/null || exit 3
     """#
 
     struct Listed: Equatable {

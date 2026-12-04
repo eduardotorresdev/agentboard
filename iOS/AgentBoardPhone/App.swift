@@ -190,7 +190,7 @@ struct Fingerprint: View {
     /// The most pressing of an organization's agents, as the Mac switcher's dot: waiting for the
     /// user outranks crashed; nil when neither.
     func attention(in group: OrganizationGroup) -> CardStatus? {
-        group.projects.flatMap(\.worktrees).compactMap { worktree -> CardStatus? in
+        (group.projects.flatMap(\.worktrees) + group.workspaces).compactMap { worktree -> CardStatus? in
             guard let link = link(id: worktree.host) else { return nil }
             return link.cards.filter { $0.worktree == worktree.path && $0.runner == nil }.map(link.status(of:))
                 .filter { $0 == .waiting || $0 == .crashed }.max()

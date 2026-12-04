@@ -360,7 +360,7 @@ struct AgentUsageBlock: View {
                 .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
             }
         }
-        .onChange(of: shown) { _, shown in if !shown.contains(selected), let first = shown.first { selected = first } }
+        .onChange(of: shown, initial: true) { _, shown in if !shown.contains(selected), let first = shown.first { selected = first } }
     }
 
     private static func color(_ window: AgentUsage.Window, _ color: Color) -> Color { window.used > 80 ? Theme.danger : color }
