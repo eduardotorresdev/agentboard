@@ -24,3 +24,16 @@ jobs:
           name: core-${{ steps.tree.outputs.hash }}
           path: core/target/release/agentboard
           retention-days: 30
+  # Hosts run on Linux: the core (zstd's C code included) must test and build statically there too.
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: core }
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: rustup target add x86_64-unknown-linux-musl
+      - run: cargo test --workspace
+        working-directory: core
+      - run: cargo build --release -p agentboard --target x86_64-unknown-linux-musl
+        working-directory: core
