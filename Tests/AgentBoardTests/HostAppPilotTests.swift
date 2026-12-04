@@ -325,7 +325,7 @@ import Testing
         let theirs = "pilot-\(UUID().uuidString).png"
         #expect(await files.write(png, to: "\(hostData)/images/\(theirs)"))
         let record = ImageRecord(id: UUID(), worktree: worktree.path, name: "Theirs", frame: .zero, file: theirs, pixelSize: CGSize(width: 1, height: 1))
-        store.fetchMedia(record)
+        store.wantMedia([record])
         let copy = ImageFiles.url(of: theirs, in: store.dataFolder)
         try await waitUntil(30) { store.mediaNotes[theirs] == nil && FileManager.default.fileExists(atPath: copy.path) }
         #expect((try? Data(contentsOf: copy)) == png, "\(store.mediaNotes[theirs] ?? "not fetched")")

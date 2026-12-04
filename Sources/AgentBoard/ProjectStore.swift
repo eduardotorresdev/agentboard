@@ -66,6 +66,7 @@ final class ProjectStore {
     @ObservationIgnored weak var hosts: HostStores? {
         // This Mac's core says when a project's worktrees changed, whichever board changed them.
         didSet {
+            hosts?.onHostConnect = { [weak self] host in self?.hostConnected(host) }
             hosts?.local.onWorktrees = { [weak self] repository, listed in
                 guard let self, let project = projects.first(where: { $0.path == repository }) else { return }
                 local[project.id] = listed.map { Worktree(path: $0.path, branch: $0.branch) }
@@ -404,19 +405,16 @@ final class ProjectStore {
         } catch {
             errorMessage = "\(error)"
         }
-        refreshHostWorktrees()
     }
 
     // MARK: Other hosts
 
-    /// Lists again what the online hosts' clones hold: the clones this Mac knows of, or, when
-    /// `probing`, every project on every host (a clone made from another computer shows then).
-    func refreshHostWorktrees(probing: Bool = false) {
-        guard let hosts else { return }
-        for host in hosts.account.hosts where host.online {
-            for repository in Set(projects.map(\.path)) where probing || hostWorktrees[host.id]?[repository] != nil {
-                Task { await listHostWorktrees(of: repository, on: host.id) }
-            }
+    /// `host`'s core answered: what its clones of every project hold is listed once (a clone
+    /// made from another computer shows then); after that its core pushes `worktrees` when they
+    /// change. Nothing polls.
+    func hostConnected(_ host: UUID) {
+        for repository in Set(projects.map(\.path)) {
+            Task { await listHostWorktrees(of: repository, on: host) }
         }
     }
 

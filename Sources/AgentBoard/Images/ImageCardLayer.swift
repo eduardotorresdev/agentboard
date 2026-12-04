@@ -140,9 +140,16 @@ final class ImageCardLayer: CALayer {
             if let old = shownFile { Self.cache[old] = nil }
             shownFile = record.file
             let file = record.file
-            Self.load(file, in: dataFolder) { [weak self] image in
-                guard let self, self.shownFile == file else { return }
-                if let image { Self.cache[file] = image }
+            // Still on its way from a host: its blur shows until a preview or the picture is here.
+            if let hash = Self.blurHashes[file], let blur = BlurHash.decode(hash) {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                picture.contents = blur
+                CATransaction.commit()
+            }
+            Self.load(file, in: dataFolder) { [weak self] image, final in
+                guard let self, self.shownFile == file, image != nil || self.picture.contents == nil else { return }
+                if let image, final { Self.cache[file] = image }
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 self.picture.contents = image
@@ -163,10 +170,16 @@ final class ImageCardLayer: CALayer {
     /// Loaded pictures by file name, only of cards that show them; a replaced picture has a new one.
     @MainActor static var cache: [String: CGImage] = [:]
 
-    /// The picture, decoded off the main thread at most 2048 px on its longer side.
-    @MainActor private static func load(_ file: String, in dataFolder: URL, done: @escaping @MainActor (CGImage?) -> Void) {
-        if let image = cache[file] { return done(image) }
-        let url = ImageFiles.url(of: file, in: dataFolder)
+    /// BlurHashes of pictures on their way from a host, by file (`BoardEvent.image`).
+    @MainActor static var blurHashes: [String: String] = [:]
+
+    /// The picture, decoded off the main thread at most 2048 px on its longer side; its preview
+    /// while only that is here (`final` false), which isn't cached.
+    @MainActor private static func load(_ file: String, in dataFolder: URL, done: @escaping @MainActor (CGImage?, Bool) -> Void) {
+        if let image = cache[file] { return done(image, true) }
+        let whole = ImageFiles.url(of: file, in: dataFolder)
+        let final = FileManager.default.fileExists(atPath: whole.path)
+        let url = final ? whole : ImageFiles.previewURL(of: file, in: dataFolder)
         DispatchQueue.global(qos: .userInitiated).async {
             let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
                                             kCGImageSourceCreateThumbnailWithTransform: true,
@@ -175,7 +188,7 @@ final class ImageCardLayer: CALayer {
             let loaded = image
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    done(loaded)
+                    done(loaded, final)
                 }
             }
         }

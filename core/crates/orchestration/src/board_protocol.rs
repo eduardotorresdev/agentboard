@@ -119,6 +119,9 @@ pub enum BoardRequest {
     /// The runners this board shows: from then on `runners` carries stats for these alone, at
     /// most once a second. Version 12.
     WatchRunners(Unlabelled<Vec<Uuid>>),
+    /// The picture files this board lacks: the core pushes each (`image`, then `mediaFile`), and
+    /// from then on every picture added or replaced. Version 13.
+    WantMedia(Unlabelled<Vec<String>>),
 }
 
 /// Core → board.
@@ -196,6 +199,21 @@ pub enum BoardEvent {
     Worktrees { project: String, worktrees: Vec<IntentWorktree> },
     /// A worktree's branch, ahead/behind or changed count moved.
     Git { worktree: String, status: IntentResult },
+    /// A picture on its way to a board that wants media: a small JPEG and its BlurHash, which
+    /// show until `mediaFile` brings the whole file. Version 13.
+    Image {
+        file: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preview: Option<Data>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blur_hash: Option<String>,
+    },
+    /// The whole file; none when it is gone or too large to send.
+    MediaFile {
+        file: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<Data>,
+    },
 }
 
 /// The arguments of an intent: each intent reads the ones it needs.

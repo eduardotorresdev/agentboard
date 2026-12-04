@@ -100,6 +100,10 @@ pub(crate) struct BoardFeed {
     pub(crate) runners_sent: Option<Instant>,
     /// A report waits for the second to be up.
     pub(crate) runners_due: bool,
+    /// It asked for media (`wantMedia`): pictures added or replaced are pushed to it.
+    pub(crate) wants_media: bool,
+    /// The files already pushed to it, never pushed twice.
+    pub(crate) media_sent: HashSet<String>,
 }
 
 fn parse(event: &[u8]) -> Option<(String, Value)> {

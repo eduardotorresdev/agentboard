@@ -111,7 +111,7 @@ extension AgentStore {
                 sendingMedia.remove(record.file)
                 mediaNotes[record.file] = nil
                 images.removeAll { $0.id == record.id }
-                ImageFiles.remove(stored.file, in: dataFolder)
+                if !images.contains(where: { $0.file == stored.file }) { ImageFiles.remove(stored.file, in: dataFolder) }
                 throw error
             }
             sendingMedia.remove(record.file)
@@ -148,8 +148,10 @@ extension AgentStore {
         let url = ImageFiles.url(of: file, in: dataFolder)
         guard let data = await Task.detached(operation: { try? Data(contentsOf: url, options: .mappedIfSafe) }).value,
               data.count <= HostMediaFailure.maximumBytes else { throw HostMediaFailure.tooLarge }
-        guard let folder = await hostMediaFolder(),
-              await write(data, to: folder + "/" + file, piece: Self.attachmentPiece, progress: progress) else {
+        guard let folder = await hostMediaFolder() else { throw HostMediaFailure.unreachable }
+        // Named by content: a picture the host has already goes once.
+        if (try? await ask("fs.stat", IntentArgs(paths: [folder + "/" + file])))?.entries?.first != nil { return progress(1) }
+        guard await write(data, to: folder + "/" + file, piece: Self.attachmentPiece, progress: progress) else {
             throw HostMediaFailure.unreachable
         }
     }
@@ -181,7 +183,7 @@ extension AgentStore {
             defer { state.sending = false }
             // The host's core reads the marked copy from its own folder.
             do { try await upload(stored.file) { _ in } } catch {
-                ImageFiles.remove(stored.file, in: dataFolder)
+                if !images.contains(where: { $0.file == stored.file }) { ImageFiles.remove(stored.file, in: dataFolder) }
                 state.failure = L("Couldn't send the picture to \(host.name). Nothing was sent.")
                 return
             }
@@ -228,16 +230,79 @@ extension AgentStore {
     /// Prints the file when it is no larger than `$2` bytes; exits with 3 when it is.
     private static let fetchScript = "n=$(wc -c < \"$1\") || exit 1; [ \"$n\" -le \"$2\" ] || exit 3; cat \"$1\""
 
-    /// Brings a picture kept on another host (one an agent made there) to this Mac's copy of
-    /// that host's pictures, off the main thread, and says when it is here (`onMediaChange`).
-    /// Does nothing for this Mac's own pictures, or one already here, on its way, or refused.
-    func fetchMedia(_ record: ImageRecord, limit: Int = HostMediaFailure.maximumBytes) {
-        let file = record.file
-        // A plain file name inside the pictures folder, never a path out of it.
-        guard let host, mediaNotes[file] == nil, !file.isEmpty, file != ".", file != "..",
-              (file as NSString).lastPathComponent == file else { return }
+    /// Whether the core pushes pictures (`wantMedia`, protocol 13).
+    var corePushesMedia: Bool { (core?.version ?? 0) >= 13 }
+
+    /// A plain file name inside the pictures folder, never a path out of it.
+    nonisolated static func isPlainName(_ file: String) -> Bool {
+        !file.isEmpty && file != "." && file != ".." && (file as NSString).lastPathComponent == file
+    }
+
+    /// Asks another host's core for the pictures of `records` this Mac's copy lacks; files are
+    /// named by their content, so one already here is never asked for again. A core of protocol
+    /// 13 pushes them (`image`, then `mediaFile`) and, once asked, every picture added after;
+    /// an older one is fetched from, one file at a time.
+    func wantMedia(_ records: [ImageRecord], subscribing: Bool = false) {
+        guard let host else { return }
+        let missing = Array(Set(records.map(\.file).filter {
+            Self.isPlainName($0) && mediaNotes[$0] == nil && !FileManager.default.fileExists(atPath: ImageFiles.url(of: $0, in: dataFolder).path)
+        }))
+        if corePushesMedia {
+            guard subscribing || !missing.isEmpty else { return }
+            for file in missing { mediaNotes[file] = L("Fetching from \(host.name)…") }
+            send(.wantMedia(missing))
+        } else {
+            missing.forEach { fetchFromOlderCore($0) }
+        }
+    }
+
+    /// A picture's preview and BlurHash, pushed ahead of its file: the card shows them meanwhile.
+    func heardPreview(_ file: String, _ preview: Data?, blurHash: String?) {
+        guard let host, Self.isPlainName(file), !FileManager.default.fileExists(atPath: ImageFiles.url(of: file, in: dataFolder).path) else { return }
+        if let blurHash { ImageCardLayer.blurHashes[file] = blurHash }
+        mediaNotes[file] = L("Fetching from \(host.name)…")
+        let destination = ImageFiles.previewURL(of: file, in: dataFolder)
+        Task {
+            if let preview {
+                _ = await Task.detached {
+                    try? FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try? preview.write(to: destination, options: .atomic)
+                }.value
+            }
+            onMediaChange?(file)
+        }
+    }
+
+    /// A picture's whole file, pushed: written to a `.part` and renamed once whole, so a card
+    /// never loads half a picture; nil when it was too large to push.
+    func heardMedia(_ file: String, _ data: Data?) {
+        guard let host, Self.isPlainName(file) else { return }
+        let destination = ImageFiles.url(of: file, in: dataFolder), folder = dataFolder
+        guard let data else {
+            mediaNotes[file] = L("Larger than \(HostMediaFailure.maximumBytes / 1024 / 1024) MB: too large to bring from \(host.name).")
+            onMediaChange?(file)
+            return
+        }
+        Task {
+            let saved = await Task.detached { () -> Bool in
+                let part = destination.appendingPathExtension("part")
+                try? FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                guard (try? data.write(to: part)) != nil else { return false }
+                try? FileManager.default.removeItem(at: destination)
+                guard (try? FileManager.default.moveItem(at: part, to: destination)) != nil else { return false }
+                try? FileManager.default.removeItem(at: ImageFiles.previewURL(of: file, in: folder))
+                return true
+            }.value
+            mediaNotes[file] = saved ? nil : L("Couldn't fetch this from \(host.name).")
+            if saved { ImageCardLayer.blurHashes[file] = nil }
+            onMediaChange?(file)
+        }
+    }
+
+    /// Brings a picture from a host whose core predates pushing them (protocol 12 and older).
+    private func fetchFromOlderCore(_ file: String, limit: Int = HostMediaFailure.maximumBytes) {
+        guard let host else { return }
         let destination = ImageFiles.url(of: file, in: dataFolder)
-        guard !FileManager.default.fileExists(atPath: destination.path) else { return }
         mediaNotes[file] = L("Fetching from \(host.name)…")
         Task {
             var note: String? = L("Couldn't fetch this from \(host.name).")
@@ -279,6 +344,8 @@ extension AgentStore {
     /// own pictures are its core's to remove.
     func forgetHostMedia(of id: UUID) {
         guard host != nil, let record = image(id) else { return }
+        // Named by content: another card may show the same file.
+        guard !images.contains(where: { $0.id != id && $0.file == record.file }) else { return }
         ImageFiles.remove(record.file, in: dataFolder)
         mediaNotes[record.file] = nil
     }

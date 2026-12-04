@@ -155,7 +155,7 @@ struct ContentView: View {
         // The hosts are known a moment after launch, and what they hold later still: a worktree
         // of one that was open is restored then.
         .onChange(of: hosts.account.hosts, initial: true) {
-            store.refreshHostWorktrees()
+            for host in hosts.account.hosts where host.online && store.hostWorktrees[host.id] != nil { hosts.store(for: host.id) }
             restoreSelection()
         }
         // Worktrees listed after a switch or from a host: one that was open is restored then.
@@ -454,7 +454,6 @@ struct ContentView: View {
         case .addProject: addProject()
         case .reload:
             store.reload()
-            store.refreshHostWorktrees(probing: true)
         case .zen: boardController.isZen.toggle()
         case .caffeinate: Caffeinate.shared.isOn.toggle()
         case .sidebar: toggleSidebar()

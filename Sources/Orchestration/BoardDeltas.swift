@@ -98,6 +98,10 @@ final class BoardFeed {
     var runnersSent = Date.distantPast
     /// A report waits for the second to be up.
     var runnersDue = false
+    /// It keeps its own copy of the pictures (`wantMedia`): each added one is pushed to it.
+    var wantsMedia = false
+    /// The pictures pushed to it, never pushed twice.
+    var mediaSent: Set<String> = []
 }
 
 extension CoreClient {

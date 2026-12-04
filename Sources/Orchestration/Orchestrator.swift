@@ -69,6 +69,8 @@ public final class Orchestrator: CoreService {
     private var toolCalls: [UUID: (board: CoreBoard, done: CheckedContinuation<ToolResult, Never>)] = [:]
     /// What each board of protocol 12 was last sent (see `BoardFeed`).
     var feeds: [CoreBoard: BoardFeed] = [:]
+    /// The projects boards listed, watched for `worktrees` and `git` (Orchestrator+Watching.swift).
+    let watching = Watching()
 
     // Runners (see Orchestrator+Runners.swift).
     var runnerStats: [UUID: RunnerStats] = [:]
@@ -527,6 +529,12 @@ public final class Orchestrator: CoreService {
         case .watchRunners(let ids):
             feed(board).watched = Set(ids)
             sendRunners(to: board)
+        case .wantMedia(let files):
+            let feed = feed(board)
+            feed.wantsMedia = true
+            // Asked for again: the board lost what it was sent.
+            feed.mediaSent.subtract(files)
+            pushMedia(files, to: board)
         }
     }
 
@@ -567,11 +575,20 @@ public final class Orchestrator: CoreService {
             }
             intentAnswers.finish(id, answer)
             board.send(answer)
-            if let pushed = outcome.1 { broadcast(pushed) }
+            if case .success(let result) = outcome.0, intent == "worktree.list" { watch(args, listed: result.worktrees) }
+            if let pushed = outcome.1 {
+                watching.heard(pushed, args: args)
+                broadcast(pushed)
+            }
         }
     }
 
     func broadcast(_ event: BoardEvent, except sender: CoreBoard? = nil) {
+        switch event {
+        case .imageAdded(let record), .imageUpdated(let record):
+            for board in boards where board != sender && feeds[board]?.wantsMedia == true { pushMedia([record.file], to: board) }
+        default: break
+        }
         let data = event.encoded
         for board in boards where board != sender {
             guard (board.version ?? 0) >= BoardFeed.version else {
@@ -742,7 +759,7 @@ public final class Orchestrator: CoreService {
         let before = images[index]
         change(&images[index])
         guard images[index] != before else { return }
-        if images[index].file != before.file { ImageFiles.remove(before.file, in: dataFolder) }
+        if images[index].file != before.file { removeImageFile(before.file) }
         try? database?.saveImage(images[index])
         broadcast(.imageUpdated(images[index]), except: sender)
         // A replaced picture has another proportion: its group's grid is laid out again.
@@ -755,7 +772,7 @@ public final class Orchestrator: CoreService {
         bus.remove(element: id)
         images.removeAll { $0.id == id }
         try? database?.deleteImage(id: id)
-        ImageFiles.remove(record.file, in: dataFolder)
+        removeImageFile(record.file)
         broadcast(.imageRemoved(id), except: sender)
         imageLeftBoard(id)
     }

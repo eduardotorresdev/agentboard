@@ -19,6 +19,8 @@ final class HostStores {
     private(set) var remote: [UUID: AgentStore] = [:]
     /// Gives a new host's store what the app gave this Mac's (its tools).
     @ObservationIgnored var prepare: ((AgentStore) -> Void)?
+    /// A host's core answered, first or again (`ProjectStore.hostConnected`).
+    @ObservationIgnored var onHostConnect: ((UUID) -> Void)?
     /// The home whose skills and MCP servers go to each host the first time it answers after
     /// launch (see `HostSync`); nil copies nothing unasked.
     @ObservationIgnored var syncHome: URL?
@@ -518,6 +520,7 @@ final class HostStores {
             return HostChannel.failure(for: host)
         }
         store.onConnect = { [weak self] in
+            self?.onHostConnect?(host)
             guard let self, syncHome != nil, synced.insert(host).inserted else { return }
             // Skills and keys are kept in the account only after the user said so, once.
             guard account.vaultAllowed else { return vaultQuestion = true }

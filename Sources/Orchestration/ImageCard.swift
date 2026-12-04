@@ -1,4 +1,5 @@
 import AgentRuntime
+import CryptoKit
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -124,15 +125,17 @@ public enum ImageFiles {
         return try store(data, in: dataFolder)
     }
 
-    /// Stores `data` (a pasted picture) under a new name, as it is.
+    /// Stores `data` (a pasted picture) as it is, named by its content (SHA-256): the same
+    /// picture stored twice is one file, and a board that has the name never fetches it again.
     public static func store(_ data: Data, in dataFolder: URL) throws -> Stored {
         guard data.count <= maximumBytes else { throw Failure.tooLarge }
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let type = CGImageSourceGetType(source).flatMap({ UTType($0 as String) }),
               let pixelSize = pixelSize(of: source) else { throw Failure.notAnImage }
-        let file = UUID().uuidString + "." + (type.preferredFilenameExtension ?? "img")
+        let file = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() + "." + (type.preferredFilenameExtension ?? "img")
         try FileManager.default.createDirectory(at: folder(in: dataFolder), withIntermediateDirectories: true)
-        try data.write(to: url(of: file, in: dataFolder))
+        let destination = url(of: file, in: dataFolder)
+        if !FileManager.default.fileExists(atPath: destination.path) { try data.write(to: destination, options: .atomic) }
         return Stored(file: file, pixelSize: pixelSize)
     }
 
@@ -145,6 +148,28 @@ public enum ImageFiles {
         // EXIF orientations 5–8 turn the picture a quarter.
         let turned = (properties[kCGImagePropertyOrientation] as? Int).map { (5...8).contains($0) } ?? false
         return turned ? CGSize(width: height, height: width) : CGSize(width: width, height: height)
+    }
+
+    /// Where a board keeps the small preview of a picture still on its way (`BoardEvent.image`).
+    public static func previewURL(of file: String, in dataFolder: URL) -> URL {
+        url(of: file + ".preview", in: dataFolder)
+    }
+
+    /// The longer side of a pushed picture's preview.
+    public static let previewSide = 384
+
+    /// A JPEG of the picture at most `previewSide` on its longer side, a few tens of KB; nil for
+    /// a video or a file that is gone or unreadable.
+    public static func preview(of file: String, in dataFolder: URL) -> Data? {
+        let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                        kCGImageSourceCreateThumbnailWithTransform: true,
+                                        kCGImageSourceThumbnailMaxPixelSize: previewSide]
+        guard let image = CGImageSourceCreateWithURL(url(of: file, in: dataFolder) as CFURL, nil)
+            .flatMap({ CGImageSourceCreateThumbnailAtIndex($0, 0, options as CFDictionary) }) else { return nil }
+        let encoded = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(encoded, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.7] as CFDictionary)
+        return CGImageDestinationFinalize(destination) ? encoded as Data : nil
     }
 
     public static func remove(_ file: String, in dataFolder: URL) {

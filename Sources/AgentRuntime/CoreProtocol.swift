@@ -52,6 +52,7 @@ public enum CoreProtocol {
     ///     liveness and resuming (docs/bus.md step 4): `status` pings, `sequenced` events, `hello`'s `resume`, `terminalResume`.
     /// 13: lines and lanes (docs/bus.md step 3): after a welcome with `lineKey` both sides speak bus frames; a background
     ///     line opens with `join` and carries everything on `bulk`, with credit.
+    ///     also content-addressed media pushed to boards that ask (`wantMedia`, `image` with preview and BlurHash, `mediaFile`); `worktrees` and `git` watched.
     public static let version = 13
     public static let oldest = 2
     public static let versions = Versions(version: version, oldest: oldest)

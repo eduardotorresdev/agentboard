@@ -3836,8 +3836,6 @@ extension BoardView {
                 // The marker's footer is always under the picture.
                 card.footed = true
             }
-            // A picture kept on another host is brought here the first time its card shows.
-            if visible { store.fetchMedia(record) }
             card.update(frame: record.frame, record: record, dataFolder: store.dataFolder, focused: highlighted(record.id),
                         closeHovered: hoveredClose == record.id, renaming: renamingCard == record.id, scale: scale,
                         visible: visible, note: store.mediaNotes[record.file], sending: store.sendingMedia.contains(record.file))
