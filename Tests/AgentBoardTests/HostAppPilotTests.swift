@@ -371,7 +371,7 @@ import Testing
         localGit("-C", twin.path, "remote", "add", "origin", "https://github.com/octocat/Spoon-Knife.git")
         localGit("-C", twin.path, "fetch", "origin")
         let twinPath = twin.path
-        let apart = try await Task.detached { try Git.createWorktree(branch: "twin-work", in: twinPath, on: git) }.value
+        let apart = try await projects.createWorktree(branch: "twin-work", in: twinPath, on: host.id)
         print("pilot: the same name from another origin went to \(apart.path)")
         #expect(apart.path.contains("/\(name)-\(Git.shortHash(of: "github.com/octocat/Spoon-Knife"))-worktrees/"), "\(apart.path)")
         #expect(await files.output("git", ["-C", worktree.path, "remote", "get-url", "origin"])?.contains("Hello-World") == true)
