@@ -2,6 +2,8 @@
 # Builds the phone app signed for the App Store and uploads it to TestFlight.
 # Usage: scripts/phone-release [--install]   (--install also puts this build on the paired iPhone)
 # Signs with the Xcode account's team; the build number is the current UTC time, so every upload is new.
+# Exports with the local Apple Distribution identity, by hash: Xcode's cloud signing writes a designated
+# requirement App Store Connect refuses when the certificate's name has an accent (José).
 set -euo pipefail
 
 root=${0:A:h:h}
@@ -20,6 +22,9 @@ xcodebuild -project AgentBoardPhone.xcodeproj -scheme AgentBoardPhone -configura
   -allowProvisioningUpdates CODE_SIGN_STYLE=Automatic DEVELOPMENT_TEAM=$team CODE_SIGN_IDENTITY="Apple Development" \
   CURRENT_PROJECT_VERSION=$build archive >$log 2>&1 || { grep -E "error:" $log | head -20; echo "Archive failed; see $log"; exit 1; }
 
+distribution=$(security find-identity -v -p codesigning | grep '"Apple Distribution: ' | head -1 | awk '{print $2}')
+[[ -n $distribution ]] || { echo "No Apple Distribution identity in the keychain"; exit 1; }
+
 cat >$out/export.plist <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -28,6 +33,7 @@ cat >$out/export.plist <<EOF
   <key>destination</key><string>upload</string>
   <key>teamID</key><string>$team</string>
   <key>signingStyle</key><string>automatic</string>
+  <key>signingCertificate</key><string>$distribution</string>
   <key>manageAppVersionAndBuildNumber</key><false/>
 </dict></plist>
 EOF

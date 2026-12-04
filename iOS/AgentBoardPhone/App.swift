@@ -272,6 +272,9 @@ struct BrowseView: View {
     @State private var loads = 0
     @State private var banner: (card: Card, link: HostLink, more: Int)?
     @State private var makingWorkspace = false
+    /// The organization being named: a new one (nil id) or one being renamed.
+    @State private var naming: (id: UUID?, name: String)?
+    @State private var organizationError: String?
     @State private var workspaceError: String?
     @Environment(\.scenePhase) private var scenePhase
 
@@ -291,7 +294,23 @@ struct BrowseView: View {
         NavigationStack(path: $path) {
             VStack(spacing: 0) {
                 // As the Mac's bar: every organization's avatar, even when there is only one.
-                if !groups.isEmpty { chips }
+                if !groups.isEmpty {
+                    chips
+                        .alert(naming?.id == nil ? "New organization" : "Rename organization",
+                               isPresented: Binding(get: { naming != nil }, set: { if !$0 { naming = nil } })) {
+                            TextField("Name", text: Binding(get: { naming?.name ?? "" }, set: { naming?.name = $0 }))
+                            Button("Cancel", role: .cancel) { naming = nil }
+                            Button(naming?.id == nil ? "Create" : "Save") {
+                                guard let naming, OrganizationEdit.clean(naming.name) != nil else { return }
+                                Task { await saveOrganization(naming.id, name: naming.name) }
+                            }
+                        } message: {
+                            Text(naming?.id == nil ? "Its agents get their own sign-ins, apart from your other organizations." : "")
+                        }
+                    if let organizationError {
+                        Text(organizationError).font(Theme.Font.caption).foregroundStyle(Theme.danger).padding(.horizontal, 16)
+                    }
+                }
                 if let error = hosts.error {
                     Text(error).font(Theme.Font.caption).foregroundStyle(Theme.danger).padding(.horizontal, 16).frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -396,6 +415,27 @@ struct BrowseView: View {
         }
     }
 
+    /// A connected Mac: where organizations are made and renamed.
+    private var organizationMaker: HostLink? {
+        hosts.list.lazy.filter { $0.online && Caffeinate.isMac($0) }.compactMap { hosts.link(id: $0.id) }.first { $0.phase == .connected }
+    }
+
+    private func saveOrganization(_ id: UUID?, name: String) async {
+        guard let link = organizationMaker else { return }
+        let id = id ?? UUID()
+        // A new one takes the next palette color, as on the Mac.
+        let color = groups.first { $0.organization.id == id }?.organization.color ?? groups.count % Avatar.palette.count
+        guard await OrganizationEdit.save(id, name: name, color: color, on: link) else {
+            withAnimation(.smooth) { organizationError = "Couldn't save the organization on \(link.host.name)." }
+            return
+        }
+        organizationError = nil
+        // The Mac writes its catalog after it reloads: look again once it has.
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        await browse()
+        if groups.contains(where: { $0.organization.id == id }) { withAnimation(.snappy) { selected = id.uuidString } }
+    }
+
     private var chips: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
@@ -422,7 +462,21 @@ struct BrowseView: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityAddTraits(on ? .isSelected : [])
+                        .contextMenu {
+                            if organizationMaker != nil, let id = group.organization.id {
+                                Button { naming = (id, group.organization.name) } label: { Label("Rename", systemImage: "pencil") }
+                            }
+                        }
                         .id(group.id)
+                    }
+                    if organizationMaker != nil {
+                        Button { naming = (nil, "") } label: {
+                            Image(systemName: "plus").font(Theme.Font.label).foregroundStyle(Theme.ink)
+                                .frame(width: 40, height: 40)
+                                .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("New organization")
                     }
                 }
                 .padding(.horizontal, 16)
