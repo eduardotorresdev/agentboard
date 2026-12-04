@@ -1,0 +1,26 @@
+# Tests the Rust core and builds the macOS host program, so a Mac only builds the Swift app.
+# scripts/build-app downloads the `core-<tree hash of core/>` artifact instead of running cargo.
+name: core
+on:
+  push:
+    paths: ["core/**", ".github/workflows/core.yml"]
+  workflow_dispatch:
+jobs:
+  core:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: core }
+      - run: cargo test --workspace
+        working-directory: core
+      - run: cargo build --release -p agentboard
+        working-directory: core
+      # Named by core/'s tree, so every commit with the same core finds it.
+      - id: tree
+        run: echo "hash=$(git rev-parse HEAD:core)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core-${{ steps.tree.outputs.hash }}
+          path: core/target/release/agentboard
+          retention-days: 30

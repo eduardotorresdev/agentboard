@@ -10,9 +10,20 @@ BUNDLE_ID="dev.agentboard.AgentBoard"
 swift build -c release
 BIN=$(swift build -c release --show-bin-path)
 # The host program ("This Mac as host" runs `agentboard relay`), next to the app's executable.
-cargo build --release -p agentboard --manifest-path core/Cargo.toml
+# CI builds it for every pushed commit that touches core/ (.github/workflows/core.yml); take that one
+# when core/ has no uncommitted change and CI built that same tree, else build here.
+CORE=core/target/release/agentboard
+CORE_SHA=$(git rev-parse HEAD:core)
+FETCHED=$(mktemp -d)
+if git diff --quiet HEAD -- core && [ -z "$(git status --porcelain core)" ] && gh run download -n "core-$CORE_SHA" -D "$FETCHED" >/dev/null 2>&1; then
+    CORE=$FETCHED/agentboard
+    chmod +x "$CORE"
+    echo "Core from CI ($CORE_SHA)"
+else
+    cargo build --release -p agentboard --manifest-path core/Cargo.toml
+fi
 
-scripts/assemble-app "$BIN" core/target/release/agentboard "$APP"
+scripts/assemble-app "$BIN" "$CORE" "$APP"
 # Xcode 27's SwiftPM stamps the deployment target as the SDK version, and AppKit then gives the
 # app the behavior of that old SDK (broken top bar, no popovers). Stamp the SDK it was built with.
 vtool -set-build-version macos 14.0 "$(xcrun --show-sdk-version)" -replace -output "$APP/Contents/MacOS/AgentBoard.new" "$APP/Contents/MacOS/AgentBoard"
