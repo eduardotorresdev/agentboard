@@ -3,8 +3,11 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex, Once};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once};
 
+use bus::{flags, Frame, Lane, LaneCodec, Reassembler, Scheduler};
 use serde::Serialize;
 
 use crate::core_protocol::{FrameKind, MAXIMUM_FRAME};
@@ -71,7 +74,13 @@ struct Inner {
     stream: UnixStream,
     outbox: Mutex<Outbox>,
     pending: Condvar,
+    /// What the reader parses: `OLD` frames, or bus frames of an `INTERACTIVE` or `BACKGROUND` line.
+    mode: AtomicU8,
 }
+
+const OLD: u8 = 0;
+const INTERACTIVE: u8 = 1;
+const BACKGROUND: u8 = 2;
 
 #[derive(Default)]
 struct Outbox {
@@ -79,6 +88,150 @@ struct Outbox {
     /// The writer thread took bytes it hasn't finished writing: nothing may overtake them.
     writing: bool,
     closed: bool,
+    /// From protocol 13: frames go out as bus frames (docs/bus.md "Framing").
+    bus: Option<BusWriter>,
+}
+
+/// The lane a frame kind travels on, on an interactive line.
+fn lane(kind: FrameKind) -> Lane {
+    match kind {
+        FrameKind::Data | FrameKind::Snapshot => Lane::Terminal,
+        FrameKind::Status => Lane::Status,
+        FrameKind::Control | FrameKind::Service | FrameKind::Sequenced => Lane::Control,
+    }
+}
+
+/// Sends a connection's messages as bus frames; a message is its kind byte, then its payload. On an
+/// interactive line it goes on its kind's lane in frames of at most 64 KiB, the last flagged, in the order
+/// sent: no reordering across lanes, since a `terminalOffset` must stay before its snapshot. On a
+/// background line each message is a stream on `bulk`, sent within the credit its receiver grants.
+struct BusWriter {
+    background: bool,
+    codec: LaneCodec,
+    scheduler: Scheduler,
+    next_stream: u32,
+}
+
+impl BusWriter {
+    fn new(background: bool) -> Self {
+        Self { background, codec: LaneCodec::default(), scheduler: Scheduler::default(), next_stream: 0 }
+    }
+
+    fn message(&mut self, kind: FrameKind, prefix: &[u8], payload: &[u8], out: &mut Vec<u8>) {
+        let mut message = Vec::with_capacity(1 + prefix.len() + payload.len());
+        message.push(kind as u8);
+        message.extend_from_slice(prefix);
+        message.extend_from_slice(payload);
+        if self.background {
+            self.next_stream = self.next_stream.wrapping_add(1);
+            for frame in bus::chunk_stream(Lane::Bulk, self.next_stream, &message, bus::chunk::MAX_CHUNK) {
+                self.scheduler.push(frame);
+            }
+            return self.pump(out);
+        }
+        let pieces: Vec<&[u8]> = message.chunks(bus::MAX_PAYLOAD).collect();
+        let count = pieces.len();
+        for (index, piece) in pieces.into_iter().enumerate() {
+            let last = if index + 1 == count { flags::LAST_CHUNK } else { 0 };
+            bus::encode(&self.codec.seal(Frame::new(lane(kind), last, piece.to_vec()), None), out);
+        }
+    }
+
+    /// A bus-level message on `control` (a credit grant), as it is.
+    fn control(&mut self, json: &serde_json::Value, out: &mut Vec<u8>) {
+        bus::encode(&self.codec.seal(Frame::new(Lane::Control, flags::LAST_CHUNK, json.to_string().into_bytes()), None), out);
+    }
+
+    /// Writes out what the credit allows.
+    fn pump(&mut self, out: &mut Vec<u8>) {
+        while let Some(frame) = self.scheduler.next_frame() {
+            bus::encode(&self.codec.seal(frame, None), out);
+        }
+    }
+}
+
+/// Reads bus frames back into messages (the counterpart of `BusWriter`).
+struct BusReader {
+    background: bool,
+    inbox: Vec<u8>,
+    codec: LaneCodec,
+    partial: HashMap<Lane, Vec<u8>>,
+    streams: Reassembler,
+}
+
+impl BusReader {
+    fn new(background: bool) -> Self {
+        Self { background, inbox: Vec::new(), codec: LaneCodec::default(), partial: HashMap::new(), streams: Reassembler::new(MAXIMUM_FRAME as u64) }
+    }
+
+    fn push(&mut self, bytes: &[u8], socket: &CoreSocket, on_frame: &mut dyn FnMut(FrameKind, &[u8])) -> Result<(), BadFrame> {
+        self.inbox.extend_from_slice(bytes);
+        let mut start = 0;
+        let result = loop {
+            match bus::decode(&self.inbox[start..]) {
+                Err(_) => break Err(BadFrame),
+                Ok(None) => break Ok(()),
+                Ok(Some((frame, length))) => {
+                    start += length;
+                    let Some(frame) = frame else { continue };
+                    let Ok(frame) = self.codec.open(frame) else { break Err(BadFrame) };
+                    if let Err(error) = self.frame(frame, socket, on_frame) {
+                        break Err(error);
+                    }
+                }
+            }
+        };
+        self.inbox.drain(..start);
+        result
+    }
+
+    fn frame(&mut self, frame: Frame, socket: &CoreSocket, on_frame: &mut dyn FnMut(FrameKind, &[u8])) -> Result<(), BadFrame> {
+        fn deliver(message: &[u8], on_frame: &mut dyn FnMut(FrameKind, &[u8])) {
+            if let Some(kind) = message.first().and_then(|kind| FrameKind::from_raw(*kind)) {
+                on_frame(kind, &message[1..]);
+            }
+        }
+        if !frame.lane.is_interactive() {
+            let (stream, offset, bytes) = bus::parse_chunk(&frame.payload).ok_or(BadFrame)?;
+            if offset == 0 {
+                self.streams.open(stream, None);
+            }
+            let length = bytes.len() as u64;
+            return match self.streams.push(&frame) {
+                Ok(Some((_, message))) => {
+                    deliver(&message, on_frame);
+                    Ok(())
+                }
+                Ok(None) => {
+                    socket.grant_credit(stream, length);
+                    Ok(())
+                }
+                Err(_) => Err(BadFrame),
+            };
+        }
+        if self.background && frame.lane == Lane::Control {
+            // Bus-level JSON: credit for what this side sends, or the `join` that opens the line.
+            let credit = serde_json::from_slice::<serde_json::Value>(&frame.payload).ok().and_then(|value| {
+                let credit = value.get("credit")?;
+                Some((u32::try_from(credit.get("stream")?.as_u64()?).ok()?, credit.get("bytes")?.as_u64()?))
+            });
+            match credit {
+                Some((stream, bytes)) => socket.credited(stream, bytes),
+                None => on_frame(FrameKind::Control, &frame.payload),
+            }
+            return Ok(());
+        }
+        let message = self.partial.entry(frame.lane).or_default();
+        message.extend_from_slice(&frame.payload);
+        if message.len() > MAXIMUM_FRAME {
+            return Err(BadFrame);
+        }
+        if frame.has(flags::LAST_CHUNK) {
+            let message = self.partial.remove(&frame.lane).unwrap_or_default();
+            deliver(&message, on_frame);
+        }
+        Ok(())
+    }
 }
 
 /// A peer that stops reading is dropped once more than this is waiting for it.
@@ -108,7 +261,41 @@ impl CoreSocket {
         let size: libc::c_int = 256 * 1024;
         // SAFETY: the option's value is a c_int that outlives the call.
         unsafe { libc::setsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, (&size as *const libc::c_int).cast(), 4) };
-        Self { inner: Arc::new(Inner { stream, outbox: Mutex::default(), pending: Condvar::new() }) }
+        Self { inner: Arc::new(Inner { stream, outbox: Mutex::default(), pending: Condvar::new(), mode: AtomicU8::new(OLD) }) }
+    }
+
+    /// From now on this side writes and reads bus frames (docs/bus.md "Framing"): right after a welcome
+    /// with `lineKey`, or on a background line from its first byte.
+    pub fn upgrade(&self, background: bool) {
+        let mut outbox = self.inner.outbox.lock().unwrap();
+        outbox.bus = Some(BusWriter::new(background));
+        self.inner.mode.store(if background { BACKGROUND } else { INTERACTIVE }, Ordering::SeqCst);
+    }
+
+    /// This side consumed `bytes` of the peer's `stream`: let that many more come.
+    fn grant_credit(&self, stream: u32, bytes: u64) {
+        self.with_bus(|bus, out| bus.control(&bus::credit_message(stream, bytes), out));
+    }
+
+    /// The peer granted credit for one of this side's streams.
+    fn credited(&self, stream: u32, bytes: u64) {
+        self.with_bus(|bus, out| {
+            bus.scheduler.credits.grant(stream, bytes);
+            bus.pump(out);
+        });
+    }
+
+    fn with_bus(&self, body: impl FnOnce(&mut BusWriter, &mut Vec<u8>)) {
+        let mut outbox = self.inner.outbox.lock().unwrap();
+        let mut framed = Vec::new();
+        if outbox.closed {
+            return;
+        }
+        let Some(bus) = outbox.bus.as_mut() else { return };
+        body(bus, &mut framed);
+        if !framed.is_empty() {
+            self.queue(outbox, [&framed, &[], &[]]);
+        }
     }
 
     /// Starts reading: `on_frame` is called on the reader thread with each frame, `on_close`
@@ -117,11 +304,28 @@ impl CoreSocket {
         let reader = self.clone();
         std::thread::spawn(move || {
             let mut parser = FrameParser::default();
+            let mut bus: Option<BusReader> = None;
+            let mut first = true;
             let mut buffer = vec![0u8; 256 * 1024];
             loop {
                 match (&reader.inner.stream).read(&mut buffer) {
                     Ok(count) if count > 0 => {
-                        if parser.push(&buffer[..count], &mut on_frame).is_err() {
+                        // An old frame starts with its length's high byte, 0; a background line with a
+                        // `control` frame, its `join`.
+                        if std::mem::take(&mut first) && buffer[0] == Lane::Control as u8 {
+                            reader.upgrade(true);
+                        }
+                        if bus.is_none() {
+                            let mode = reader.inner.mode.load(Ordering::SeqCst);
+                            if mode != OLD {
+                                bus = Some(BusReader::new(mode == BACKGROUND));
+                            }
+                        }
+                        let parsed = match &mut bus {
+                            Some(bus) => bus.push(&buffer[..count], &reader, &mut on_frame),
+                            None => parser.push(&buffer[..count], &mut on_frame),
+                        };
+                        if parsed.is_err() {
                             break;
                         }
                     }
@@ -157,7 +361,6 @@ impl CoreSocket {
         let mut header = [0u8; 5];
         header[..4].copy_from_slice(&length.to_be_bytes());
         header[4] = kind as u8;
-        let parts = [&header[..], prefix, payload];
 
         let mut outbox = self.inner.outbox.lock().unwrap();
         if outbox.closed {
@@ -169,6 +372,16 @@ impl CoreSocket {
             drop(outbox);
             return self.close();
         }
+        if let Some(bus) = outbox.bus.as_mut() {
+            let mut framed = Vec::new();
+            bus.message(kind, prefix, payload, &mut framed);
+            return self.queue(outbox, [&framed, &[], &[]]);
+        }
+        self.queue(outbox, [&header[..], prefix, payload]);
+    }
+
+    /// Writes `parts` now as far as the socket takes them, and queues the rest for the writer thread.
+    fn queue(&self, mut outbox: MutexGuard<'_, Outbox>, parts: [&[u8]; 3]) {
         let mut written = 0;
         if outbox.bytes.is_empty() && !outbox.writing {
             match self.send_now(&parts) {

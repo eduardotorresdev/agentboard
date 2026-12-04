@@ -405,12 +405,12 @@ impl<S: CoreService> CoreServer<S> {
                 client.inner.answers_questions.store(answers, Ordering::Relaxed);
                 let Some(agreed) = self.versions.agreed(Versions { version, oldest: oldest.unwrap_or(version) }) else {
                     // It hangs up on seeing the version; closing here could drop the welcome unsent.
-                    return client.send_raw(&CoreEvent::Welcome { version: self.versions.version, oldest: Some(self.versions.oldest), sessions: Vec::new(), service: None, session: None, resumed: None });
+                    return client.send_raw(&CoreEvent::Welcome { version: self.versions.version, oldest: Some(self.versions.oldest), sessions: Vec::new(), service: None, session: None, resumed: None, line_key: None });
                 };
                 let sessions: Vec<_> = self.sessions.iter().map(|(id, hosted)| (*id, hosted.session.status())).collect();
                 let away = resume.as_ref().filter(|_| agreed >= 12).and_then(|resume| self.clients.iter().find(|(other, board)| **other != key && board.session() == Some(resume.session)).map(|(other, board)| (*other, board.clone())));
                 if let (Some(resume), Some((old_key, away))) = (resume, away) {
-                    let welcome = CoreEvent::Welcome { version: agreed, oldest: Some(self.versions.oldest), sessions: sessions.clone(), service: None, session: Some(resume.session), resumed: Some(true) };
+                    let welcome = CoreEvent::Welcome { version: agreed, oldest: Some(self.versions.oldest), sessions: sessions.clone(), service: None, session: Some(resume.session), resumed: Some(true), line_key: None };
                     if let Some(socket) = client.socket().filter(|_| away.version() == Some(agreed)) {
                         if away.resume(socket, resume.seq, &welcome) {
                             // The board's frames come under this connection's key from now on.
@@ -430,7 +430,7 @@ impl<S: CoreService> CoreServer<S> {
                 (self.on_log)(&format!("board {} connected, protocol {agreed}", client.number()));
                 let state = self.with_service(|service, server| service.board_connected(server, client));
                 let session = (agreed >= 12).then(Uuid::new);
-                client.welcome(&CoreEvent::Welcome { version: agreed, oldest: Some(self.versions.oldest), sessions, service: state.map(Data), session, resumed: None }, session);
+                client.welcome(&CoreEvent::Welcome { version: agreed, oldest: Some(self.versions.oldest), sessions, service: state.map(Data), session, resumed: None, line_key: None }, session);
             }
             CoreRequest::Start { id, spec, cols, rows } => {
                 let (cols, rows) = (size(cols), size(rows));
@@ -515,6 +515,8 @@ impl<S: CoreService> CoreServer<S> {
             // shortcut: no handoff to a newer core (CoreHandoff, `adopt`): one asking is turned
             // away. Port it when a running Rust core must be replaced without ending its programs.
             CoreRequest::TakeOver {} => client.close(),
+            // shortcut: the core hands out no lineKey yet, so no join can be proven and it is refused; verify with bus::verify_join_proof once it does.
+            CoreRequest::Join { .. } => client.close(),
             CoreRequest::Leave {} => client.leave(),
             CoreRequest::Run { call, executable, arguments, directory, input } => {
                 match self.answered.lock().unwrap().begin(call) {
