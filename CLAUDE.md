@@ -31,3 +31,9 @@ All animations must be spring-based (e.g. `.spring`, `.snappy`, `.smooth`, `.bou
 ## Tests
 
 No tests that drive the UI: don't open a window, render views, send clicks or keys to them, or boot a simulator or browser to check behavior. They are slow, flaky and catch little. Test the logic beneath the views (stores, layout math, parsers, protocol) instead; check the UI by hand in the running app.
+
+## Builds and releases
+
+- Rust core (`core/`): GitHub tests and builds it (`.github/workflows/core.yml`) on every push that touches `core/`. Don't run `cargo test` or release builds of the core on this Mac; push and read the CI run (`gh run list`, `gh run view`). Build it locally only for a quick check while changing the core.
+- Mac app (Swift): built and tested on this Mac (`swift build`, `scripts/test-safe`).
+- Release: `scripts/release <x.y.z>` runs on this Mac (it signs with the local Developer ID and notarizes), builds only the Swift app, and takes the core binary CI built for the same `core/` tree (`scripts/build-app` falls back to building it here when CI has none). It publishes the DMG as a GitHub release.
