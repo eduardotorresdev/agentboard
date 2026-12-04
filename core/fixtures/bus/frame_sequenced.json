@@ -1,0 +1,10 @@
+{
+  "description": "A control event carrying sequence 7 (flag bit 2)",
+  "frames": [
+    {
+      "lane": "control",
+      "flags": 4,
+      "payloadHex": "00000000000000077b2278223a317d"
+    }
+  ]
+}

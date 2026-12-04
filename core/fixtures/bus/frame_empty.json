@@ -1,0 +1,10 @@
+{
+  "description": "An empty status payload",
+  "frames": [
+    {
+      "lane": "status",
+      "flags": 0,
+      "payloadHex": ""
+    }
+  ]
+}

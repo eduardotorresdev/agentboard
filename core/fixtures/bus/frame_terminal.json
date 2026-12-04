@@ -1,0 +1,10 @@
+{
+  "description": "Terminal bytes, no flags",
+  "frames": [
+    {
+      "lane": "terminal",
+      "flags": 0,
+      "payloadHex": "6c730d"
+    }
+  ]
+}

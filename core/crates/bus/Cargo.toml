@@ -1,0 +1,13 @@
+[package]
+name = "bus"
+edition.workspace = true
+version.workspace = true
+
+# Bus framing (docs/bus.md): frames, lanes, chunked streams, credit, scheduling, zstd, session proof.
+[dependencies]
+serde_json.workspace = true
+base64 = "0.22"
+hkdf = "0.12"
+hmac = "0.12"
+sha2 = "0.10"
+zstd = "0.13"

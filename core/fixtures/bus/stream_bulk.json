@@ -1,0 +1,10 @@
+{
+  "description": "A two-byte bulk stream in one last chunk",
+  "frames": [
+    {
+      "lane": "bulk",
+      "flags": 2,
+      "payloadHex": "0000000100000000000000006869"
+    }
+  ]
+}
