@@ -51,6 +51,8 @@ final class ImageMarks {
     var zoom: CGFloat = 1
     /// The agent the user picked, over the recommended one.
     var agent: UUID?
+    /// Agents connected to the image only by a one-off send: they don't count toward the recommendation.
+    var oneOff: Set<UUID> = []
     /// What the footer says for a moment after sending.
     var sent: String?
     var failure: String?
@@ -105,7 +107,8 @@ final class ImageMarks {
 
     /// The agent Send goes to unless the user picks another: one connected to the image (the one
     /// last sent to, when several), else the one last sent to, else the first on the board.
-    nonisolated static func recommended(connected: [UUID], last: UUID?, all: [UUID]) -> UUID? {
+    nonisolated static func recommended(connected: [UUID], last: UUID?, all: [UUID], oneOff: Set<UUID> = []) -> UUID? {
+        let connected = connected.filter { !oneOff.contains($0) }
         if let last, connected.contains(last) { return last }
         return connected.first ?? last.flatMap { all.contains($0) ? $0 : nil } ?? all.first
     }
@@ -472,7 +475,7 @@ struct ImageMarksView: View {
     private func footer(_ record: ImageRecord, _ layout: ImageMarksLayout) -> some View {
         let agents = store.agents(in: record.worktree).filter { $0.runner == nil }
         let connected = store.connections.compactMap { $0.other(than: id) }.filter { peer in agents.contains { $0.id == peer } }
-        let recommended = ImageMarks.recommended(connected: connected, last: store.lastMarkedAgent, all: agents.map(\.id))
+        let recommended = ImageMarks.recommended(connected: connected, last: store.lastMarkedAgent, all: agents.map(\.id), oneOff: state.oneOff)
         let target = agents.first { $0.id == state.agent } ?? agents.first { $0.id == recommended }
         let count = state.kept.count
         return VStack(alignment: .leading, spacing: 5) {
@@ -528,7 +531,7 @@ struct ImageMarksView: View {
                     }
                     if state.footerOpen {
                         Button(L("Send")) {
-                            if let target { Task { await store.sendMarks(of: id, to: target.id) } }
+                            if let target { Task { await store.sendMarks(of: id, to: target.id, remember: target.id == recommended) } }
                         }
                         .buttonStyle(MarkButtonStyle(kind: .prominent))
                         .disabled(target == nil || state.sending)

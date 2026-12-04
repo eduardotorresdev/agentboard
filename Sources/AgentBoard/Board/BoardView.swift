@@ -3096,7 +3096,7 @@ extension BoardView {
                 interaction = Interaction(id: record.id, kind: .move, start: start, frame: frame)
             }
         case nil:
-            // The title bar and the paper around the text move the card.
+            // The paper around the text moves the card.
             endPostItEditing()
             interaction = Interaction(id: record.id, kind: .move, start: start, frame: frame)
         }

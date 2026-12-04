@@ -13,6 +13,11 @@ struct ImageMarksTests {
         #expect(ImageMarks.recommended(connected: [], last: c, all: [a, b, c]) == c)
         #expect(ImageMarks.recommended(connected: [], last: UUID(), all: [a, b]) == a)
         #expect(ImageMarks.recommended(connected: [], last: nil, all: []) == nil)
+        // A one-off send to c connects it after b but isn't remembered: b stays recommended.
+        #expect(ImageMarks.recommended(connected: [b, c], last: nil, all: [a, b, c]) == b)
+        #expect(ImageMarks.recommended(connected: [b, c], last: b, all: [a, b, c]) == b)
+        // No connection before: the one-off c is connected now but the board's pick (a) stays.
+        #expect(ImageMarks.recommended(connected: [c], last: nil, all: [a, b, c], oneOff: [c]) == a)
     }
 
     @Test func writesTheMessage() {
