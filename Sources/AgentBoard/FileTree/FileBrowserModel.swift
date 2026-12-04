@@ -1,4 +1,5 @@
 import Foundation
+import Orchestration
 import Observation
 
 /// One entry in a folder.
@@ -27,7 +28,7 @@ final class FileBrowserModel {
     let root: String
     /// The worktree's host, when its files aren't on this Mac's disk: folders and files are then
     /// read there, a moment after they are asked for, and again each time a folder opens.
-    @ObservationIgnored private let files: HostFiles?
+    @ObservationIgnored private let host: (() -> AgentStore?)?
     /// Every file of the host's worktree, as git lists them, for search; read once per reload.
     @ObservationIgnored private var index: Task<[String], Never>?
     private(set) var expanded: Set<String> = []
@@ -48,9 +49,10 @@ final class FileBrowserModel {
     /// Folders search doesn't walk into.
     nonisolated private static let skipped: Set<String> = [".git", "node_modules", ".build", "DerivedData"]
 
-    init(root: String, files: HostFiles? = nil) {
+    /// `host` gives the store connected to the worktree's host at the time; nil reads this Mac's disk.
+    init(root: String, host: (() -> AgentStore?)? = nil) {
         self.root = root
-        self.files = files
+        self.host = host
         list("")
         refreshStatus()
     }
@@ -71,7 +73,7 @@ final class FileBrowserModel {
     func toggle(_ folder: String) {
         if expanded.remove(folder) == nil {
             expanded.insert(folder)
-            if files != nil || children[folder] == nil { list(folder) }
+            if host != nil || children[folder] == nil { list(folder) }
         }
     }
 
@@ -85,13 +87,14 @@ final class FileBrowserModel {
 
     func open(_ path: String) {
         openFile = path
-        guard let files else { return show(Self.read(URL(fileURLWithPath: root).appendingPathComponent(path)), of: path) }
+        guard let host else { return show(Self.read(URL(fileURLWithPath: root).appendingPathComponent(path)), of: path) }
         // Nothing of the file before shows under this one's name while it is on its way.
         content = nil
         highlighted = []
         let file = root + "/" + path
         Task {
-            let data = await files.read(file, limit: Self.maxFileSize)
+            let read = try? await host()?.ask("fs.read", IntentArgs(path: file, range: IntentRange(offset: 0, length: Self.maxFileSize + 1)))
+            let data = read.map { $0.data ?? Data() }
             guard openFile == path else { return }
             show(data.map { $0.count > Self.maxFileSize ? .tooLarge : Self.content(of: $0) } ?? .unreadable, of: path)
         }
@@ -115,11 +118,11 @@ final class FileBrowserModel {
     /// Reads a folder's entries: at once from this Mac's disk, in a moment from another host
     /// (which keeps what was listed before when it can't be reached).
     private func list(_ path: String) {
-        guard let files else { return children[path] = Self.list(path, in: root) }
+        guard let host else { return children[path] = Self.list(path, in: root) }
         let folder = path.isEmpty ? root : root + "/" + path
         Task {
-            guard let named = await files.list(folder) else { return }
-            children[path] = Self.entries(named, in: path)
+            guard let listed = try? await host()?.ask("fs.list", IntentArgs(path: folder, depth: 1)).entries else { return }
+            children[path] = Self.entries(listed.filter { $0.kind != "missing" }.map { ($0.name, $0.kind == "folder") }, in: path)
         }
     }
 
@@ -148,6 +151,12 @@ final class FileBrowserModel {
         return content(of: data)
     }
 
+    /// What git printed on the host; empty when it failed. No intent lists per-file status yet, so `run`.
+    private static func output(_ store: AgentStore?, _ arguments: [String]) async -> String {
+        guard let ran = await store?.run("git", arguments), ran.status == 0 else { return "" }
+        return String(decoding: ran.output, as: UTF8.self)
+    }
+
     private static func content(of data: Data) -> Content {
         if data.prefix(8000).contains(0) { return .binary }
         let text = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
@@ -157,10 +166,10 @@ final class FileBrowserModel {
     }
 
     private func refreshStatus() {
-        let root = root, files = files
+        let root = root, host = host
         Task {
             let arguments = ["-C", root, "status", "--porcelain", "-uall"]
-            let output = if let files { await files.output("git", arguments) ?? "" } else { await Task.detached { Self.git(arguments) }.value }
+            let output = if let host { await Self.output(host(), arguments) } else { await Task.detached { Self.git(arguments) }.value }
             var status: [String: Character] = [:]
             for line in output.split(separator: "\n") where line.count > 3 {
                 let code = line.prefix(2)
@@ -188,10 +197,11 @@ final class FileBrowserModel {
             return
         }
         let root = root
-        if let files, index == nil {
+        if let host, index == nil {
             // One listing for every search until the next reload, however large the repository.
-            index = Task.detached {
-                (await files.output("git", ["-C", root, "ls-files", "-co", "--exclude-standard"]) ?? "").split(separator: "\n").map(String.init)
+            let store = host()
+            index = Task {
+                await Self.output(store, ["-C", root, "ls-files", "-co", "--exclude-standard"]).split(separator: "\n").map(String.init)
             }
         }
         let index = index

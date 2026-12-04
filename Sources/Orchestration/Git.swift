@@ -24,83 +24,9 @@ package struct GitError: LocalizedError {
     package var errorDescription: String? { message }
 }
 
-/// Another host git runs on, through its core (see `Git.host` and docs/hosts.md).
-package struct GitHost: Sendable {
-    package let name: String
-    /// The home folder of the host's user.
-    package let home: String
-    /// Runs a program on the host and waits for it; nil when the host can't be reached. It
-    /// blocks: never call it on the main thread.
-    package let run: @Sendable (_ executable: String, _ arguments: [String]) -> (status: Int32, output: Data, error: Data)?
-
-    /// The clones `clone(of:)` found, by repository.
-    private let clones = Clones()
-
-    private final class Clones: @unchecked Sendable {
-        let lock = NSLock()
-        var found: [String: String] = [:]
-    }
-
-    package init(name: String, home: String, run: @escaping @Sendable (_ executable: String, _ arguments: [String]) -> (status: Int32, output: Data, error: Data)?) {
-        self.name = name
-        self.home = home
-        self.run = run
-    }
-
-    /// Where the host keeps its clone of the project that is at `repository` on this Mac: a
-    /// folder named as the project's. When that folder holds something else (a project of the
-    /// same name from another origin), one with a short hash of this origin after the name.
-    /// It asks the host, once: never call it on the main thread.
-    package func clone(of repository: String) -> String {
-        if let found = clones.lock.withLock({ clones.found[repository] }) { return found }
-        let usual = usualClone(of: repository)
-        // Read here, whatever host git is routed to.
-        guard let origin = Git.$host.withValue(nil, operation: { Git.originURL(of: repository) }) else { return usual }
-        let other = usual + "-" + Git.shortHash(of: Git.normalized(origin))
-        // Per folder: "missing", or its origin (nothing when it isn't a clone).
-        let script = #"for c in "$1" "$2"; do if [ -e "$c" ]; then git -C "$c" remote get-url origin 2>/dev/null || echo; else echo missing; fi; done"#
-        guard let ran = run("sh", ["-c", script, "sh", usual, other]) else { return usual }
-        let origins = String(decoding: ran.output, as: UTF8.self).components(separatedBy: "\n")
-        guard origins.count >= 2 else { return usual }
-        let same = { (index: Int) in origins[index] != "missing" && Git.normalized(origins[index]) == Git.normalized(origin) }
-        let clone = same(0) ? usual : same(1) ? other : origins[0] == "missing" ? usual : other
-        clones.lock.withLock { clones.found[repository] = clone }
-        return clone
-    }
-
-    /// `clone(of:)` without asking the host: what it last found, else the usual folder.
-    package func knownClone(of repository: String) -> String {
-        clones.lock.withLock { clones.found[repository] } ?? usualClone(of: repository)
-    }
-
-    private func usualClone(of repository: String) -> String {
-        home + "/agentboard/projects/" + URL(fileURLWithPath: repository).lastPathComponent
-    }
-
-    /// What the program printed; throws what it said when it failed.
-    @discardableResult
-    package func output(_ executable: String, _ arguments: [String]) throws -> String {
-        guard let ran = run(executable, arguments) else { throw GitError(message: L("Couldn't reach \(name). It may be offline.")) }
-        guard ran.status == 0 else {
-            let message = String(decoding: ran.error, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            // What git says when the host has no way to sign in to the repository's server.
-            if ["Permission denied (publickey", "could not read Username", "Host key verification failed"].contains(where: message.contains) {
-                throw GitError(message: L("\(name) can't sign in to this repository's server. Set up git credentials on that host (an SSH key or a credential helper), then try again.") + "\n" + message)
-            }
-            throw GitError(message: message.isEmpty ? "\((executable as NSString).lastPathComponent) \(arguments.joined(separator: " ")) failed." : message)
-        }
-        return String(decoding: ran.output, as: UTF8.self)
-    }
-}
-
 package enum Git {
-    /// Set for the task that is to run git on another host instead of this Mac: every call
-    /// below then goes there, with paths that are the host's.
-    @TaskLocal package static var host: GitHost?
-
-    /// Runs `body` on a thread of its own, for git that may go to a host: `GitHost` blocks its
-    /// caller until a task answers, so blocking Swift's cooperative pool with it deadlocks once
-    /// every pool thread is waiting (one listing per project is enough). Cancelling the calling
+    /// Runs `body` on a thread of its own, so blocking git never ties up Swift's cooperative
+    /// pool. Cancelling the calling
     /// task stops `body`'s git as `run` does on a task.
     package static func blocking<T: Sendable>(_ body: @escaping @Sendable () throws -> T) async throws -> T {
         let stop = Stop()
@@ -123,11 +49,8 @@ package enum Git {
 
     private static var isCancelled: Bool { Task.isCancelled || stop?.isCancelled == true }
 
-    /// Whether `path` exists where git runs.
-    package static func exists(_ path: String) -> Bool {
-        guard let host else { return FileManager.default.fileExists(atPath: path) }
-        return (try? host.output("sh", ["-c", "test -e \"$1\"", "sh", path])) != nil
-    }
+    /// Whether `path` exists.
+    package static func exists(_ path: String) -> Bool { FileManager.default.fileExists(atPath: path) }
 
     /// A repository URL as one text for every way of writing it: `git@host:path`, `ssh://` and
     /// `https://` forms of the same host and path, with or without `.git` or a last slash.
@@ -281,11 +204,7 @@ package enum Git {
         defer { lock.unlock() }
 
         let location = worktreeLocation(for: branch, in: repository)
-        if let host {
-            try host.output("sh", ["-c", "mkdir -p \"$1\"", "sh", location.deletingLastPathComponent().path])
-        } else {
-            try FileManager.default.createDirectory(at: location.deletingLastPathComponent(), withIntermediateDirectories: true)
-        }
+        try FileManager.default.createDirectory(at: location.deletingLastPathComponent(), withIntermediateDirectories: true)
         let start = given ?? worktreeStart(for: branch, in: repository)
         let resolved = location.resolvingSymlinksInPath().path
         func isRegistered() -> Bool? {
@@ -311,7 +230,7 @@ package enum Git {
                     .trimmingCharacters(in: .whitespacesAndNewlines))
                 _ = try? run(["-C", repository, "branch", "--set-upstream-to=\(remote)", branch])
             case .newBranch(let base):
-                guard host != nil || fromOrigin else {
+                guard fromOrigin else {
                     // The default branch as this Mac has it, else HEAD (a base with no local branch yet).
                     guard let head = base.flatMap({ commit("refs/heads/\($0)", in: repository) }) ?? headCommit(in: repository) else {
                         throw GitError(message: L("The repository has no commits yet. Make a first commit, then add workspaces."))
@@ -341,7 +260,7 @@ package enum Git {
                 leftovers.append(location.path)
             } else if !madeHere, !registeredBefore, exists(location.path) {
                 // rmdir only removes an empty folder: anyone's files in it stay.
-                let removed = host.map { (try? $0.output("sh", ["-c", "rmdir \"$1\"", "sh", location.path])) != nil } ?? (rmdir(location.path) == 0)
+                let removed = rmdir(location.path) == 0
                 if !removed { leftovers.append(location.path) }
             }
             // Only a branch this call created, and only if nothing has moved it since.
@@ -470,8 +389,6 @@ package enum Git {
     @discardableResult
     package static func run(_ arguments: [String], cancellable: Bool = true, timeout: TimeInterval = 600) throws -> String {
         if cancellable && isCancelled { throw CancellationError() }
-        // By name: a host's git may be anywhere in its PATH (~/.local/bin).
-        if let host { return try host.output("git", arguments) }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
         process.environment = environment

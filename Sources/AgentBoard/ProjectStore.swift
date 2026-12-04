@@ -347,11 +347,7 @@ final class ProjectStore {
         Task {
             do {
                 if let host = worktree.host {
-                    if let core = await intentCore(host) {
-                        _ = try await core.ask("git.pull", IntentArgs(worktree: worktree.path))
-                    } else {
-                        try await onHost(host) { _ in try Git.pull(at: worktree.path) }
-                    }
+                    _ = try await hostCore(host).ask("git.pull", IntentArgs(worktree: worktree.path))
                 } else if let core = localIntents {
                     _ = try await core.ask("git.pull", IntentArgs(worktree: worktree.path))
                 } else {
@@ -365,15 +361,12 @@ final class ProjectStore {
 
     /// Saves the worktree's work to the remote, then removes it; stops at the first failure.
     func commitPushAndRemove(_ worktree: Worktree, from project: Project) {
-        if let host = worktree.host {
+        let message = "Save work before removing the worktree"
+        if worktree.host != nil || localIntents != nil {
             Task {
                 do {
-                    let message = "Save work before removing the worktree"
-                    if let core = await intentCore(host) {
-                        _ = try await core.ask("git.commitAndPush", IntentArgs(worktree: worktree.path, message: message))
-                    } else {
-                        try await onHost(host) { _ in try Git.commitAndPush(at: worktree.path, message: message) }
-                    }
+                    let core: AgentStore? = if let host = worktree.host { try await hostCore(host) } else { localIntents }
+                    _ = try await core?.ask("git.commitAndPush", IntentArgs(worktree: worktree.path, message: message))
                     removeWorktree(worktree, from: project, force: false)
                 } catch {
                     errorMessage = error.localizedDescription
@@ -382,7 +375,7 @@ final class ProjectStore {
             return
         }
         do {
-            try Git.commitAndPush(at: worktree.path, message: "Save work before removing the worktree")
+            try Git.commitAndPush(at: worktree.path, message: message)
         } catch {
             errorMessage = error.localizedDescription
             return
@@ -428,8 +421,7 @@ final class ProjectStore {
     }
 
     /// `host`'s core when it takes intents (docs/bus.md), so the work is done there in one
-    /// round trip; nil for one that predates them, which gets git through `run` (`onHost`).
-    /// Hears the worktrees that core says changed.
+    /// round trip; nil for one that predates them. Hears the worktrees that core says changed.
     func intentCore(_ host: UUID?) async -> AgentStore? {
         guard let hosts else { return nil }
         let store = hosts.store(for: host)
@@ -458,20 +450,21 @@ final class ProjectStore {
     }
 
     private func removeOnHost(_ worktree: Worktree, from repository: String, on host: UUID, force: Bool) async throws {
-        if let core = await intentCore(host) {
-            _ = try await core.ask("worktree.remove", await intentArgs(repository, on: host, worktree: worktree.path, force: force))
-        } else {
-            try await onHost(host) { try Git.removeWorktree(at: worktree.path, from: $0.clone(of: repository), force: force) }
-        }
+        _ = try await hostCore(host).ask("worktree.remove", await intentArgs(repository, on: host, worktree: worktree.path, force: force))
+    }
+
+    /// `host`'s core, or why it can't do the work: offline, or too old to take intents.
+    func hostCore(_ host: UUID) async throws -> AgentStore {
+        if let core = await intentCore(host) { return core }
+        let name = hosts?.account.hosts.first { $0.id == host }?.name ?? L("the host")
+        if hosts?.store(for: host).core != nil { throw GitError(message: L("\(name) runs an older version. Update it to use its workspaces.")) }
+        throw GitError(message: L("Couldn't reach \(name). It may be offline."))
     }
 
     /// Makes a worktree on `branch` in `host`'s clone of the project at `repository`, made from
     /// origin on first use; a new branch starts where it would on this Mac, as origin has it.
     func createWorktree(branch: String, in repository: String, on host: UUID) async throws -> Git.CreatedWorktree {
-        guard let core = await intentCore(host) else {
-            let git = try await gitHost(host)
-            return try await Git.blocking { try Git.createWorktree(branch: branch, in: repository, on: git) }
-        }
+        let core = try await hostCore(host)
         var args = await intentArgs(repository, on: host)
         guard args.origin != nil else {
             throw GitError(message: L("This project has no origin remote, so its workspaces can only be on this Mac."))
@@ -489,23 +482,8 @@ final class ProjectStore {
             guard let answer = try? await core.ask("worktree.pendingWork", IntentArgs(worktree: worktree.path)) else { return nil }
             return Git.PendingWork(changedFiles: answer.changedFiles ?? 0, unpushedCommits: answer.unpushedCommits ?? 0)
         }
-        guard let host = worktree.host else { return await Task.detached { Git.pendingWork(at: worktree.path) }.value }
-        return try? await onHost(host) { _ in Git.pendingWork(at: worktree.path) }
-    }
-
-    /// Git on `host`, or why it can't be reached.
-    func gitHost(_ host: UUID) async throws -> GitHost {
-        guard let git = await hosts?.git(on: host) else {
-            let name = hosts?.account.hosts.first { $0.id == host }?.name ?? L("the host")
-            throw GitError(message: L("Couldn't reach \(name). It may be offline."))
-        }
-        return git
-    }
-
-    /// Runs `body` off the main thread with git routed to `host` (see `Git.host`).
-    func onHost<T: Sendable>(_ host: UUID, _ body: @escaping @Sendable (GitHost) throws -> T) async throws -> T {
-        let git = try await gitHost(host)
-        return try await Git.blocking { try Git.$host.withValue(git) { try body(git) } }
+        guard worktree.host == nil else { return nil }
+        return await Task.detached { Git.pendingWork(at: worktree.path) }.value
     }
 
     /// Reads what `host`'s clone of the project at `repository` holds, and keeps it. A host
@@ -513,14 +491,8 @@ final class ProjectStore {
     private func listHostWorktrees(of repository: String, on host: UUID) async {
         if let core = await intentCore(host) {
             guard let listed = try? await core.ask("worktree.list", await intentArgs(repository, on: host)).worktrees else { return }
-            return keep(listed.map { Worktree(path: $0.path, branch: $0.branch, host: host) }, of: repository, on: host)
+            keep(listed.map { Worktree(path: $0.path, branch: $0.branch, host: host) }, of: repository, on: host)
         }
-        let answer = try? await onHost(host) { git -> [Worktree]? in
-            let clone = git.clone(of: repository)
-            return Git.worktrees(at: clone, cancellable: false) ?? (Git.exists(git.home) && !Git.exists(clone) ? [] : nil)
-        }
-        guard let listed = answer ?? nil else { return }
-        keep(listed.map { Worktree(path: $0.path, branch: $0.branch, host: host) }, of: repository, on: host)
     }
 
     /// What `host`'s clone of the project at `repository` holds now; an empty list forgets it.

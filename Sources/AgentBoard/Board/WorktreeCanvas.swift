@@ -118,7 +118,7 @@ struct WorktreeCanvas: View {
             }
         }
         .sheet(isPresented: Binding(get: { board.addingRunner }, set: { board.addingRunner = $0 })) {
-            RunnerDialog(worktree: worktree.path, files: agents.files) { command, name, directory in
+            RunnerDialog(worktree: worktree.path, host: agents.host == nil ? nil : agents) { command, name, directory in
                 board.addRunner(command: command, name: name, directory: directory)
             }
         }

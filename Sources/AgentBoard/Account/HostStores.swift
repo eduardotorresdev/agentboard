@@ -19,8 +19,6 @@ final class HostStores {
     private(set) var remote: [UUID: AgentStore] = [:]
     /// Gives a new host's store what the app gave this Mac's (its tools).
     @ObservationIgnored var prepare: ((AgentStore) -> Void)?
-    /// Each host's home folder, asked once (tests give their own).
-    @ObservationIgnored var homes: [UUID: String] = [:]
     /// The home whose skills and MCP servers go to each host the first time it answers after
     /// launch (see `HostSync`); nil copies nothing unasked.
     @ObservationIgnored var syncHome: URL?
@@ -234,7 +232,6 @@ final class HostStores {
             self?.knocked = [:]
             self?.boards = [:]
             self?.remote = [:]
-            self?.homes = [:]
             self?.synced = []
             self?.syncNotes = [:]
             self?.syncStates = [:]
@@ -479,7 +476,6 @@ final class HostStores {
     func forget(_ host: UUID) async -> Bool {
         guard await account.forgetHost(host) else { return false }
         remote.removeValue(forKey: host)?.quit()
-        homes[host] = nil
         synced.remove(host)
         syncNotes[host] = nil
         syncStates[host] = nil
@@ -541,49 +537,6 @@ final class HostStores {
         return stores.count == 1 ? local.attention : stores.flatMap(\.attention).sorted { $0.since < $1.since }
     }
 
-    /// Git on `host`, through its core; nil when the host doesn't answer within a few seconds.
-    func git(on host: UUID) async -> GitHost? {
-        let store = store(for: host)
-        let deadline = Date().addingTimeInterval(8)
-        while store.core == nil, Date() < deadline { try? await Task.sleep(for: .milliseconds(50)) }
-        guard let client = store.core, let name = store.host?.name else { return nil }
-        if homes[host] == nil, let ran = await client.run("sh", ["-c", "printf %s \"$HOME\""]), ran.status == 0 {
-            let home = String(decoding: ran.output, as: UTF8.self)
-            if home.hasPrefix("/") { homes[host] = home }
-        }
-        return homes[host].map { GitHost(name: name, home: $0, store: store) }
-    }
-}
-
-extension GitHost {
-    /// Git on the machine `store` mirrors, through whatever connection the store has when asked:
-    /// one made before the store reconnected (onto the direct path, say) keeps working.
-    init(name: String, home: String, store: AgentStore) {
-        self.init(name: name, home: home) { [weak store] executable, arguments in
-            // Callers are synchronous and off the main thread; the core answers on its own queue.
-            let done = DispatchSemaphore(value: 0)
-            let result = Answer()
-            Task.detached {
-                // Git's own programs take as long as they take (a clone): given up on below, after `GitHost.patience`, not by size.
-                let ran = await store?.run(executable, arguments, patience: GitHost.patience * 2)
-                result.lock.withLock { result.value = ran }
-                done.signal()
-            }
-            // The host stops a program after 15 minutes; an answer that takes longer isn't coming.
-            guard done.wait(timeout: .now() + GitHost.patience) == .success else {
-                return (1, Data(), Data(L("\(name) took too long to answer and was given up on.").utf8))
-            }
-            return result.lock.withLock { result.value }.map { ($0.status, $0.output, $0.error) }
-        }
-    }
-
-    /// How long a program on a host is waited for, in seconds.
-    nonisolated(unsafe) static var patience: Double = 16 * 60
-
-    private final class Answer: @unchecked Sendable {
-        let lock = NSLock()
-        var value: CoreClient.Ran?
-    }
 }
 
 extension HostStores {

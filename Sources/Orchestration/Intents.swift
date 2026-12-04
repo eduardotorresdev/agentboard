@@ -87,7 +87,7 @@ package enum Intents {
     package static let readLimit = 16 * 1024 * 1024
 
     /// The project on this machine: its own folder when no `origin` is given (the board's own
-    /// machine); else this machine's clone of `origin`, as `GitHost` kept it (made when `making`;
+    /// machine); else this machine's clone of `origin` (made when `making`;
     /// nil when missing).
     package static func repository(_ args: IntentArgs, home: String, making: Bool,
                                    progress: (IntentProgress) -> Void = { _ in }) throws -> String? {

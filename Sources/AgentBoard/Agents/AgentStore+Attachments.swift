@@ -1,6 +1,7 @@
 import AppKit
 import CryptoKit
 import Foundation
+import Orchestration
 
 /// Files the user pastes or drops into a terminal, handed to its program as paths it can open
 /// (agents attach a pasted picture's path as an image).
@@ -39,19 +40,19 @@ extension AgentStore {
             }
             let file: String = if case .file(let url) = source { url.lastPathComponent } else { "pasted.png" }
             let name = digest + "-" + file
-            if let files {
+            if host != nil {
                 guard let folder = await askHostDataFolder() else {
                     missed.append(shown)
                     continue
                 }
                 let path = folder + "/attachments/" + name
-                if await files.exists(path) {
+                if (try? await ask("fs.stat", IntentArgs(paths: [path])))?.entries?.first?.kind == "file" {
                     paths.append(path)
                     continue
                 }
                 let upload = Upload(name: shown)
                 uploads[agent, default: []].append(upload)
-                let sent = await files.write(data, to: path, piece: Self.attachmentPiece) { [weak self] share in
+                let sent = await write(data, to: path, piece: Self.attachmentPiece) { [weak self] share in
                     guard let self, let index = uploads[agent]?.firstIndex(where: { $0.id == upload.id }) else { return }
                     uploads[agent]?[index].progress = share
                 }
@@ -69,6 +70,25 @@ extension AgentStore {
             }
         }
         return paths
+    }
+
+    /// Writes `data` to `path` on the store's host in pieces no larger than `piece` bytes, so a
+    /// large file never rides one `run` and its progress moves; it shows at `path` only once whole.
+    /// shortcut: pieces through `run`, until `bulk` streams `fs.write` with progress (docs/bus.md, step 3).
+    func write(_ data: Data, to path: String, piece: Int, progress: (Double) -> Void = { _ in }) async -> Bool {
+        let partial = path + ".part"
+        var offset = 0
+        repeat {
+            let end = min(offset + piece, data.count)
+            let script = offset == 0 ? "mkdir -p \"$(dirname \"$1\")\" && cat > \"$1\"" : "cat >> \"$1\""
+            guard await run("sh", ["-c", script, "sh", partial], input: data.subdata(in: offset..<end), bulk: true)?.status == 0 else {
+                _ = await run("rm", ["-f", "--", partial])
+                return false
+            }
+            offset = end
+            progress(Double(offset) / Double(max(data.count, 1)))
+        } while offset < data.count
+        return await run("mv", ["-f", "--", partial, path])?.status == 0
     }
 
     /// Pieces a file goes to a host in: small enough for its progress to move, large enough

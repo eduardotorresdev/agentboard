@@ -242,37 +242,51 @@ final class AgentStore {
 
     /// Runs a program on the store's machine through its core, giving a core that is still
     /// connecting a few seconds; nil when it can't be reached.
-    /// On another host: what sends more than `HostFiles.bulkBytes`, or is `bulk` (a lot comes
+    /// On another host: what sends more than `Self.bulkBytes`, or is `bulk` (a lot comes
     /// back), goes over `bulkRun`'s connection, so keys and screens never wait behind it; and an
     /// answer is waited for `patience` seconds (nil: by what is sent), then given up on as
-    /// `HostFiles.unanswered`.
+    /// `Self.unanswered`.
     func run(_ executable: String, _ arguments: [String], input: Data? = nil, bulk: Bool = false, patience: Double? = nil) async -> CoreClient.Ran? {
         let deadline = Date().addingTimeInterval(8)
         while core == nil, Date() < deadline { try? await Task.sleep(for: .milliseconds(50)) }
         guard host != nil else { return await core?.run(executable, arguments, input: input) }
         let size = input?.count ?? 0
-        let apart = bulk || size > HostFiles.bulkBytes ? bulkRun : nil
-        let answered = await HostFiles.within(patience ?? HostFiles.patience(sending: size)) { [weak self] () -> CoreClient.Ran? in
+        let apart = bulk || size > Self.bulkBytes ? bulkRun : nil
+        let answered = await Self.within(patience ?? Self.patience(sending: size)) { [weak self] () -> CoreClient.Ran? in
             // No connection of its own to be had: the one there is.
             if let apart, let ran = await apart(executable, arguments, input) { return ran }
             return await self?.core?.run(executable, arguments, input: input)
         }
-        return answered ?? HostFiles.unanswered
+        return answered ?? Self.unanswered
     }
 
     /// Runs a program on the store's host over a connection apart from the store's own, opened
     /// when needed; the outer nil when there is none to be had.
     @ObservationIgnored var bulkRun: (@Sendable (String, [String], Data?) async -> CoreClient.Ran??)?
 
-    /// The host's files, for what reads a worktree's folder; nil on this Mac, whose disk is
-    /// read as it always was.
-    var files: HostFiles? {
-        guard host != nil else { return nil }
-        return HostFiles(run: { [weak self] executable, arguments, input in await self?.run(executable, arguments, input: input) },
-                         carry: { [weak self] executable, arguments, input, bulk, patience in
-                             await self?.run(executable, arguments, input: input, bulk: bulk, patience: patience)
-                         },
-                         intent: { [weak self] intent, args in await self?.intent(intent, args) })
+    /// Past this, bytes travel on a connection of their own.
+    nonisolated static let bulkBytes = 256 * 1024
+
+    /// How long a program on a host is waited for, by what it is sent (or is to send back):
+    /// 30 seconds and one more for every 50 KB, never past 16 minutes (a host stops a program after 15).
+    nonisolated static func patience(sending bytes: Int) -> Double { min(30 + Double(bytes) / 50_000, 16 * 60) }
+
+    /// What a call that wasn't answered in time gives: as a program that failed, saying so.
+    nonisolated static var unanswered: CoreClient.Ran { CoreClient.Ran(status: 124, error: Data(L("The host didn't answer in time.").utf8)) }
+
+    /// `work`'s result, or nil when it takes longer than `seconds` (it is then left to end by itself).
+    nonisolated static func within<Value: Sendable>(_ seconds: Double, _ work: @escaping @Sendable () async -> Value) async -> Value? {
+        let once = Once()
+        return await withCheckedContinuation { (answer: CheckedContinuation<Value?, Never>) in
+            Task {
+                let value = await work()
+                if once.take() { answer.resume(returning: value) }
+            }
+            Task {
+                try? await Task.sleep(for: .seconds(seconds))
+                if once.take() { answer.resume(returning: nil) }
+            }
+        }
     }
 
     /// The core next to this executable, launched if it isn't running. `AGENTBOARD_LOCAL=1`
@@ -834,5 +848,17 @@ final class AgentStore {
     /// Starts an agent that ended again.
     func restart(_ record: AgentRecord) {
         send(.restart(id: record.id, command: nil))
+    }
+}
+
+/// Answers true once.
+private final class Once: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    func take() -> Bool {
+        lock.withLock {
+            defer { done = true }
+            return !done
+        }
     }
 }

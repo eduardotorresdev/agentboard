@@ -41,30 +41,9 @@ private func write(_ text: String, to url: URL) throws {
     try Data(text.utf8).write(to: url)
 }
 
-/// A host that is this machine with `home` as its home: what the board would run there runs
-/// here, so nothing touches the home of whoever runs the tests.
-private func machine(home: URL) -> HostFiles {
-    HostFiles { executable, arguments, input in
-        await Task.detached {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            process.arguments = [executable] + arguments
-            process.environment = ["HOME": home.path, "PATH": "/usr/bin:/bin"]
-            let output = Pipe(), errors = Pipe(), typed = Pipe()
-            process.standardOutput = output
-            process.standardError = errors
-            process.standardInput = typed
-            guard (try? process.run()) != nil else { return nil }
-            Thread.detachNewThread {
-                if let input { try? typed.fileHandleForWriting.write(contentsOf: input) }
-                try? typed.fileHandleForWriting.close()
-            }
-            let printed = output.fileHandleForReading.readDataToEndOfFile()
-            let failed = errors.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            return CoreClient.Ran(status: process.terminationStatus, output: printed, error: failed)
-        }.value
-    }
+/// What `fs.stat` says `path` is on the store's machine.
+@MainActor private func kind(_ path: String, on store: AgentStore) async -> String? {
+    (try? await store.ask("fs.stat", IntentArgs(paths: [path])))?.entries?.first?.kind
 }
 
 // MARK: Files
@@ -82,24 +61,15 @@ private func machine(home: URL) -> HostFiles {
     git("init", "-b", "main", root.path)
 
     let store = rig.hosts.store(for: rig.host)
-    let files = try #require(store.files)
-    #expect(rig.hosts.local.files == nil, "this Mac's disk is read as before")
-
-    // One program per folder: names, hidden ones too, and which are folders (links followed).
-    let listed = try #require(await files.list(root.path)).sorted { $0.name < $1.name }
+    // Names, hidden ones too, and which are folders (links followed).
+    let listed = try #require(try await store.ask("fs.list", IntentArgs(path: root.path, depth: 1)).entries).sorted { $0.name < $1.name }
     #expect(listed.map(\.name) == [".env", ".git", "Sources", "a file.txt", "big.txt", "blob.bin", "linked"])
-    #expect(listed.filter(\.isFolder).map(\.name) == [".git", "Sources", "linked"])
-    #expect(await files.list(root.appendingPathComponent("missing").path) == nil)
-
-    // Bytes as they are, and no more than asked for plus the one that says there is more.
-    #expect(await files.read(root.appendingPathComponent("blob.bin").path, limit: 100) == Data([0x89, 0x50, 0x00, 0x01]))
-    #expect(await files.read(root.appendingPathComponent("big.txt").path, limit: 100)?.count == 101)
-    #expect(await files.read(root.appendingPathComponent("missing").path, limit: 100) == nil)
-    #expect(await files.isFolder(root.appendingPathComponent("Sources").path))
-    #expect(await !files.isFolder(root.appendingPathComponent("a file.txt").path))
+    #expect(listed.filter { $0.kind == "folder" }.map(\.name) == [".git", "Sources", "linked"])
+    #expect(await kind(root.appendingPathComponent("Sources").path, on: store) == "folder")
+    #expect(await kind(root.appendingPathComponent("a file.txt").path, on: store) == "file")
 
     // The card's model over the same seam: folders first, a file's lines, git's status, search.
-    let model = FileBrowserModel(root: root.path, files: files)
+    let model = FileBrowserModel(root: root.path, host: { store })
     try await waitUntil { !model.rows.isEmpty && !model.status.isEmpty }
     #expect(model.rows.map(\.entry.name) == ["linked", "Sources", ".env", "a file.txt", "big.txt", "blob.bin"])
     #expect(model.status["Sources/main.swift"] == "U" && model.status["Sources"] == "U")
@@ -127,10 +97,11 @@ private func machine(home: URL) -> HostFiles {
 }
 
 @MainActor @Test func aFileLargerThanTheCardShowsIsNotBroughtWhole() async throws {
-    let home = try temporaryFolder("large")
-    defer { try? FileManager.default.removeItem(at: home) }
+    let rig = try await Rig()
+    defer { rig.cleanUp() }
+    let home = rig.home, store = rig.hosts.store(for: rig.host)
     try Data(repeating: 0x61, count: FileBrowserModel.maxFileSize + 10).write(to: home.appendingPathComponent("huge.txt"))
-    let model = FileBrowserModel(root: home.path, files: machine(home: home))
+    let model = FileBrowserModel(root: home.path, host: { store })
     model.open("huge.txt")
     try await waitUntil { model.content != nil }
     #expect(model.content == .tooLarge)
@@ -253,21 +224,14 @@ private let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfF
     try FileManager.default.createDirectory(at: root.appendingPathComponent(".git"), withIntermediateDirectories: true)
     try write(#"{"scripts":{"start":"node ."}}"#, to: rig.home.appendingPathComponent("plain/package.json"))
     try FileManager.default.createDirectory(at: rig.home.appendingPathComponent("plain/.git"), withIntermediateDirectories: true)
-    let files = try #require(rig.hosts.store(for: rig.host).files)
-
-    #expect(await files.isFolder(root.appendingPathComponent("apps/web").path))
-    #expect(await !files.isFolder(root.appendingPathComponent("apps/api").path))
-    #expect(await !files.isFolder(root.appendingPathComponent("apps/web/package.json").path))
-    // A path with a quote and a space is an argument, never part of a script.
-    #expect(await !files.isFolder(root.path + "/a\" && touch \"" + rig.home.path + "/made"))
-    #expect(!FileManager.default.fileExists(atPath: rig.home.path + "/made"))
+    let store = rig.hosts.store(for: rig.host)
 
     // The same scripts and package manager the dialog finds for a folder on this Mac.
-    let remote = await PackageScript.read(in: root.appendingPathComponent("apps/web").path, files: files)
+    let remote = await PackageScript.read(in: root.appendingPathComponent("apps/web").path, on: store)
     #expect(remote == PackageScript.read(in: root.appendingPathComponent("apps/web").path))
     #expect(remote.map(\.command) == ["pnpm build", "pnpm dev"])
-    #expect(await PackageScript.read(in: rig.home.appendingPathComponent("plain").path, files: files).map(\.command) == ["npm run start"])
-    #expect(await PackageScript.read(in: root.path, files: files).isEmpty)
+    #expect(await PackageScript.read(in: rig.home.appendingPathComponent("plain").path, on: store).map(\.command) == ["npm run start"])
+    #expect(await PackageScript.read(in: root.path, on: store).isEmpty)
 }
 
 // MARK: Pull and the tools
@@ -694,34 +658,25 @@ func aRealPageReachesWhatOnlyTheHostServes() throws {
 }
 
 @Test func aCallToAHostIsWaitedForByWhatItSendsAndNoLonger() async {
-    #expect(HostFiles.patience(sending: 0) == 30 && HostFiles.patience(sending: 5_000_000) == 130)
-    #expect(HostFiles.patience(sending: 1 << 40) == GitHost.patience)
+    #expect(AgentStore.patience(sending: 0) == 30 && AgentStore.patience(sending: 5_000_000) == 130)
+    #expect(AgentStore.patience(sending: 1 << 40) == 16 * 60)
     let started = Date()
-    let late = await HostFiles.within(0.2) { try? await Task.sleep(for: .seconds(5)); return 1 }
+    let late = await AgentStore.within(0.2) { try? await Task.sleep(for: .seconds(5)); return 1 }
     #expect(late == nil && Date().timeIntervalSince(started) < 4.5, "gave up before the work ended")
-    #expect(await HostFiles.within(5) { 2 } == 2)
-    #expect(HostFiles.unanswered.status != 0 && !HostFiles.unanswered.error.isEmpty)
+    #expect(await AgentStore.within(5) { 2 } == 2)
+    #expect(AgentStore.unanswered.status != 0 && !AgentStore.unanswered.error.isEmpty)
 }
 
-@Test func aLargeFileReachesTheHostInPiecesAndShowsOnlyWhole() async throws {
-    let home = FileManager.default.temporaryDirectory.appendingPathComponent("pieces-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: home) }
+@MainActor @Test func aLargeFileReachesTheHostInPiecesAndShowsOnlyWhole() async throws {
+    let rig = try await Rig()
+    defer { rig.cleanUp() }
+    let store = rig.hosts.store(for: rig.host)
     let data = Data((0..<1000).map { UInt8($0 % 251) })
-    let path = home.appendingPathComponent("attachments/file.bin").path
+    let path = rig.home.appendingPathComponent("attachments/file.bin").path
     var shares: [Double] = []
-    #expect(await machine(home: home).write(data, to: path, piece: 300) { shares.append($0) })
+    #expect(await store.write(data, to: path, piece: 300) { shares.append($0) })
     #expect(shares == [0.3, 0.6, 0.9, 1])
-    #expect(await machine(home: home).exists(path))
     #expect(AgentStore.digest(of: data) == AgentStore.digest(of: Data(data)) && AgentStore.digest(of: data).count == 16)
     #expect(try Data(contentsOf: URL(fileURLWithPath: path)) == data)
     #expect(!FileManager.default.fileExists(atPath: path + ".part"))
-
-    // A core that speaks intents gets pieces too, so the upload's progress moves.
-    var speaking = machine(home: home)
-    speaking.intent = { intent, args in Result { try Intents.perform(intent, args, home: home.path, dataFolder: home) }.mapError(Intents.wire) }
-    shares = []
-    let other = home.appendingPathComponent("attachments/other.bin").path
-    #expect(await speaking.write(data, to: other, piece: 300) { shares.append($0) })
-    #expect(shares == [0.3, 0.6, 0.9, 1])
-    #expect(try Data(contentsOf: URL(fileURLWithPath: other)) == data)
 }

@@ -53,32 +53,4 @@ extension Git {
         }
     }
 
-    /// `createWorktree` on another host: in its clone of the repository, made from `origin` on
-    /// first use and fetched after that. The branch is the one the host has (its own, or
-    /// origin's); a new one starts where it would here, as origin has it. Call it without
-    /// `Git.host` set: the repository is read on this Mac.
-    package static func createWorktree(branch: String, in repository: String, on host: GitHost) throws -> CreatedWorktree {
-        guard let origin = originURL(of: repository) else {
-            throw GitError(message: L("This project has no origin remote, so its workspaces can only be on this Mac."))
-        }
-        let local = worktreeStart(for: branch, in: repository)
-        return try $host.withValue(host) {
-            let clone = host.clone(of: repository)
-            if exists(clone + "/.git") {
-                try run(["-C", clone, "fetch", "origin"])
-            } else {
-                try host.output("sh", ["-c", "mkdir -p \"$1\"", "sh", (clone as NSString).deletingLastPathComponent])
-                try run(["clone", "--", origin, clone])
-            }
-            var start = worktreeStart(for: branch, in: clone)
-            if case .newBranch = start {
-                guard case .newBranch(let base) = local else {
-                    throw GitError(message: L("The branch \(branch) isn't on origin. Push it, then try again."))
-                }
-                start = .newBranch(from: base)
-            }
-            return try createWorktree(branch: branch, in: clone, start: start)
-        }
-    }
-
 }
