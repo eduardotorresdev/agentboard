@@ -83,13 +83,13 @@ package enum Intents {
     /// The most `fs.read` answers with at once, until `bulk` streams it (docs/bus.md, step 3).
     package static let readLimit = 16 * 1024 * 1024
 
-    /// The project on this machine: its own folder when that is a repository here with the same
-    /// origin, else this machine's clone of `origin` (made when `making`; nil when missing).
+    /// The project on this machine: its own folder when no `origin` is given (the board's own
+    /// machine); else this machine's clone of `origin`, as `GitHost` kept it (made when `making`;
+    /// nil when missing).
     package static func repository(_ args: IntentArgs, making: Bool) throws -> String? {
         let project = try required(args.project, "project")
         let isHere = FileManager.default.fileExists(atPath: project + "/.git")
         guard let origin = args.origin else { return isHere ? project : nil }
-        if isHere, Git.originURL(of: project).map(Git.normalized) == Git.normalized(origin) { return project }
         let usual = usualClone(of: project), other = usual + "-" + Git.shortHash(of: Git.normalized(origin))
         for folder in [usual, other] where FileManager.default.fileExists(atPath: folder) {
             if Git.originURL(of: folder).map(Git.normalized) == Git.normalized(origin) { return folder }

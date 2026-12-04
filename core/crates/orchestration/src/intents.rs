@@ -142,8 +142,8 @@ pub fn perform(intent: &str, args: &IntentArgs, home: &Path, data_folder: &Path)
     }
 }
 
-/// The project on this machine: its own folder when that is a repository here with the same
-/// origin, else this machine's clone of `origin` (made when `making`; none when missing).
+/// The project on this machine: its own folder when no `origin` is given (the board's own
+/// machine); else this machine's clone of `origin` (made when `making`; none when missing).
 pub fn repository(args: &IntentArgs, home: &Path, making: bool) -> Result<Option<PathBuf>, IntentError> {
     let project = required(&args.project, "project")?;
     let here = Path::new(project);
@@ -153,9 +153,6 @@ pub fn repository(args: &IntentArgs, home: &Path, making: bool) -> Result<Option
     };
     let wanted = normalized(origin);
     let same = |folder: &Path| origin_url(folder).map(|url| normalized(&url)) == Some(wanted.clone());
-    if is_here && same(here) {
-        return Ok(Some(here.to_path_buf()));
-    }
     let usual = usual_clone(project, home);
     let other = PathBuf::from(format!("{}-{}", text(&usual), short_hash(&wanted)));
     for folder in [&usual, &other] {
