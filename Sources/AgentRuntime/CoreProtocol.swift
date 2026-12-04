@@ -50,7 +50,9 @@ public enum CoreProtocol {
     /// 12: list events as deltas after the first full one (`BoardDeltas`), `runners` stats at most once a second
     /// and only for the runners a board watches (`watchRunners`), terminal output in frames of a few milliseconds;
     ///     liveness and resuming (docs/bus.md step 4): `status` pings, `sequenced` events, `hello`'s `resume`, `terminalResume`.
-    public static let version = 12
+    /// 13: lines and lanes (docs/bus.md step 3): after a welcome with `lineKey` both sides speak bus frames; a background
+    ///     line opens with `join` and carries everything on `bulk`, with credit.
+    public static let version = 13
     public static let oldest = 2
     public static let versions = Versions(version: version, oldest: oldest)
 
@@ -138,6 +140,9 @@ enum CoreRequest: Codable {
     /// `attach` for a board that has session `session`'s output up to `offset`: what came
     /// after, or `terminalOffset` and a snapshot when that is no longer kept. Since 12.
     case terminalResume(session: UUID, offset: UInt64)
+    /// Since 13, a background line's first message: it joins the board whose welcome gave `session`, `proof`
+    /// being `BusSession.proof` of the session id with the key derived from its `lineKey`.
+    case join(session: String, proof: String)
 }
 
 enum CoreEvent: Codable {
@@ -147,7 +152,8 @@ enum CoreEvent: Codable {
     /// follows then, and the board hangs up). `oldest`: since 3.
     /// `session`: since 12, what the board names to resume; `resumed`: it did, and only the
     /// events it missed follow (`service` is then nil).
-    case welcome(version: Int, oldest: Int?, sessions: [UUID: SessionStatus], service: Data?, session: UUID? = nil, resumed: Bool? = nil)
+    /// `lineKey`: since 13, base64 of 32 random bytes a background line's join proof derives from; bus frames follow.
+    case welcome(version: Int, oldest: Int?, sessions: [UUID: SessionStatus], service: Data?, session: UUID? = nil, resumed: Bool? = nil, lineKey: String? = nil)
     case status(id: UUID, status: SessionStatus)
     /// The answer to `run`: `status` is the exit code, or -1 when the program couldn't start
     /// (`error` then says why).

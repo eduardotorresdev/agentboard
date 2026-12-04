@@ -68,7 +68,13 @@ final class HostStores {
         bulkClosing[host]?.cancel()
         if bulk[host]?.client.isConnected != true {
             bulk[host] = nil
-            let connect = apart(host)
+            let fallback = apart(host), open = self.open, interactive = remote[host]?.core
+            // Protocol 13: a background line joined to the board's session; an older core gets its own connection.
+            let connect: @Sendable () -> Result<CoreClient, CoreClient.Failure> = {
+                if let interactive, interactive.version >= 13, let channel = open(host, .core).channel,
+                   let line = interactive.background(on: channel) { return .success(line) }
+                return fallback()
+            }
             guard let client = try? await Task.detached(operation: { connect() }).value.get() else { return nil }
             // Two asked at once: one connection is enough.
             if bulk[host] == nil { bulk[host] = (client, 0) } else { client.disconnect() }

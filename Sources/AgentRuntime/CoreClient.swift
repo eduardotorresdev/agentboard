@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -25,6 +26,8 @@ public final class CoreClient: @unchecked Sendable {
     /// event applied, whether the last welcome resumed it, each mirrored session's output offset,
     /// and the `run`s to send again after resuming.
     private var session: UUID?
+    /// From protocol 13: the welcome's `lineKey`, which a background line's join proof derives from.
+    private var lineKey: Data?
     private var lastSeq: UInt64 = 0
     private var _resumed = false
     private var offsets: [UUID: UInt64] = [:]
@@ -331,9 +334,12 @@ public final class CoreClient: @unchecked Sendable {
         case .control:
             guard let event = try? JSONDecoder().decode(CoreEvent.self, from: Data(payload)) else { return }
             switch event {
-            case .welcome(let version, let oldest, let sessions, let service, let session, let resumed):
+            case .welcome(let version, let oldest, let sessions, let service, let session, let resumed, let lineKey):
+                // Bus frames follow this welcome, both ways; switched before anything else is read or sent.
+                if lineKey != nil { socket.upgrade(background: false) }
                 let failed = lock.withLock { () -> [CheckedContinuation<Ran?, Never>] in
                     welcome = CoreProtocol.Versions(version: version, oldest: oldest ?? version)
+                    self.lineKey = lineKey.flatMap { Data(base64Encoded: $0) }
                     _known = sessions
                     _resumed = resumed == true
                     if _resumed { return [] }
@@ -399,6 +405,27 @@ public final class CoreClient: @unchecked Sendable {
         waiting.forEach { $0.resume(returning: nil) }
         welcomed.signal()
         DispatchQueue.main.async { [weak self] in self?.onDisconnect?() }
+    }
+
+    /// Since 13: a second connection over `fd` (which it owns from here on) that joins this board's session
+    /// and carries everything on `bulk`, within credit, so big payloads (a `run`'s output) never hold up this
+    /// line. Nil when the core is older or gave no session.
+    public func background(on fd: Int32) -> CoreClient? {
+        let joining = lock.withLock { () -> (CoreProtocol.Versions, UUID, Data)? in
+            guard let welcome, welcome.version >= 13, let session, let lineKey else { return nil }
+            return (welcome, session, lineKey)
+        }
+        guard let (versions, session, lineKey) = joining else {
+            Darwin.close(fd)
+            return nil
+        }
+        let line = CoreClient(fd: fd)
+        line.lock.withLock { line.welcome = versions }
+        line.socket.upgrade(background: true)
+        line.socket.start()
+        let key = BusSession.key(channelKey: SymmetricKey(data: lineKey))
+        line.socket.sendLineControl(BusSession.joinMessage(sessionKey: key, session: session.uuidString))
+        return line
     }
 
     /// Hangs up but keeps the session, to resume it on a new connection.

@@ -58,7 +58,9 @@ impl Versions {
 /// 12: list events as deltas after the first full one (`orchestration::BoardDeltas`), `runners` stats at most once a second and only
 /// for the runners a board watches (`watchRunners`), terminal output in frames of a few milliseconds;
 ///     liveness and resuming (docs/bus.md step 4): `status` pings, `sequenced` events, `hello`'s `resume`, `terminalResume`.
-pub const VERSION: i64 = 12;
+/// 13: lines and lanes (docs/bus.md step 3): after a welcome with `lineKey` both sides speak bus frames; a background line opens
+///     with `join` and carries everything on `bulk`, with credit.
+pub const VERSION: i64 = 13;
 pub const OLDEST: i64 = 2;
 pub const VERSIONS: Versions = Versions { version: VERSION, oldest: OLDEST };
 
@@ -175,6 +177,9 @@ pub enum CoreRequest {
     Shutdown {},
     /// From a newer core: hand it every session without ending them. Not in this core.
     TakeOver {},
+    /// Since 13, a background line's first message: it joins the board whose welcome gave `session`,
+    /// `proof` being `bus::join_proof` of the session id with the key from its `lineKey`.
+    Join { session: String, proof: String },
     /// From a board going for good (since 12): the core forgets it when its connection ends,
     /// instead of keeping it away to resume.
     Leave {},
@@ -226,6 +231,10 @@ pub enum CoreEvent {
         /// Since 12: it resumed, and only the events it missed follow.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resumed: Option<bool>,
+        /// Since 13: base64 of 32 random bytes, the key a background line's join proof derives from; the
+        /// line speaks bus frames right after this welcome.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line_key: Option<String>,
     },
     Status { id: Uuid, status: SessionStatus },
     /// The answer to `run`: `status` is the exit code, or -1 when the program couldn't start

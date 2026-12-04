@@ -65,7 +65,7 @@ fn what_only_a_peer_writes_still_decodes() {
     assert!(decode("not json".into()).is_err());
     // The build before this one welcomed with an empty dictionary and no `oldest`.
     let old: CoreEvent = serde_json::from_str(r#"{"welcome":{"version":2,"sessions":[]}}"#).unwrap();
-    assert_eq!(old, CoreEvent::Welcome { version: 2, oldest: None, sessions: vec![], service: None, session: None, resumed: None });
+    assert_eq!(old, CoreEvent::Welcome { version: 2, oldest: None, sessions: vec![], service: None, session: None, resumed: None, line_key: None });
     // Ids go out uppercase, as Swift's do.
     assert_eq!(serde_json::to_string(&CoreRequest::Attach { id: Uuid::parse(id).unwrap() }).unwrap(), format!(r#"{{"attach":{{"id":"{}"}}}}"#, id.to_uppercase()));
 }
@@ -73,10 +73,10 @@ fn what_only_a_peer_writes_still_decodes() {
 #[test]
 fn builds_agree_on_the_newest_version_both_speak() {
     let this = core_protocol::VERSIONS;
-    assert_eq!((this.version, this.oldest), (12, 2));
+    assert_eq!((this.version, this.oldest), (13, 2));
     assert_eq!(this.agreed(Versions { version: 8, oldest: 2 }), Some(8));
     assert_eq!(this.agreed(Versions { version: 2, oldest: 2 }), Some(2));
-    assert_eq!(this.agreed(Versions { version: 13, oldest: 7 }), Some(12));
-    assert_eq!(this.agreed(Versions { version: 14, oldest: 13 }), None);
+    assert_eq!(this.agreed(Versions { version: 14, oldest: 7 }), Some(13));
+    assert_eq!(this.agreed(Versions { version: 15, oldest: 14 }), None);
     assert_eq!(this.agreed(Versions { version: 1, oldest: 1 }), None);
 }
