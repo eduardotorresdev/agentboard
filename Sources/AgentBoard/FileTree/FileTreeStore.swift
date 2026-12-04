@@ -109,7 +109,8 @@ final class FileTreeStore {
             HostFiles(run: { [weak self] executable, arguments, input in await self?.agents(host)?.run(executable, arguments, input: input) },
                       carry: { [weak self] executable, arguments, input, bulk, patience in
                           await self?.agents(host)?.run(executable, arguments, input: input, bulk: bulk, patience: patience)
-                      })
+                      },
+                      intent: { [weak self] intent, args in await self?.agents(host)?.intent(intent, args) })
         }
         let model = FileBrowserModel(root: record.worktree, files: files)
         browsers[record.id] = model

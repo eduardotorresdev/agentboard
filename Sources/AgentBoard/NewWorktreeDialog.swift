@@ -71,7 +71,7 @@ struct NewWorktreeDialog: View {
                 }
                 .buttonStyle(DialogButtonStyle(prominent: true))
                 .keyboardShortcut(.defaultAction)
-                .disabled(draft.trimmedName.isEmpty || draft.problem != nil || draft.isCreating || (hostID != nil && draft.host == nil))
+                .disabled(draft.trimmedName.isEmpty || draft.problem != nil || draft.isCreating || (hostID != nil && draft.host == nil && draft.core == nil))
             }
         }
         .task(id: hostID) { await reach(hostID) }
@@ -139,9 +139,19 @@ struct NewWorktreeDialog: View {
         }
     }
 
-    /// Connects to the picked host, so the name is checked and the worktree made there.
+    /// Connects to the picked host, so the name is checked and the worktree made there: by its
+    /// core when it takes intents, else by git through `run`.
     private func reach(_ host: UUID?) async {
         if draft.host != nil { draft.host = nil }
+        if draft.core != nil { draft.core = nil }
+        if let core = await store.intentCore(host) {
+            let args = await store.intentArgs(project.path, on: host)
+            guard !Task.isCancelled else { return }
+            if host != nil, args.origin == nil { return }
+            draft.args = args
+            draft.core = core
+            return
+        }
         guard let host else { return }
         do {
             let git = try await store.gitHost(host)
@@ -178,7 +188,7 @@ struct NewWorktreeDialog: View {
     }
 
     private func abbreviated(_ path: String) -> String {
-        DisplayPath.short(path, base: draft.host?.knownClone(of: project.path) ?? project.path)
+        DisplayPath.short(path, base: draft.host?.knownClone(of: project.path) ?? draft.check.map { WorktreeDraft.home(of: $0) } ?? project.path)
     }
 }
 
@@ -210,7 +220,8 @@ final class WorktreeDraft {
     }
 
     let repository: String
-    /// The host the worktree is made on; nil is this Mac. Checks made for another don't count.
+    /// The host the worktree is made on, through `run`, for a core that predates intents; nil
+    /// is this Mac. Checks made for another don't count.
     var host: GitHost? {
         didSet {
             check = nil
@@ -218,6 +229,16 @@ final class WorktreeDraft {
             revision += 1
         }
     }
+    /// The core that checks names and makes the worktree, this Mac's or a host's, when it takes
+    /// intents (docs/bus.md); `args` find the project there.
+    var core: AgentStore? {
+        didSet {
+            check = nil
+            error = nil
+            revision += 1
+        }
+    }
+    var args = IntentArgs()
     var name = "" {
         didSet {
             // Return rewrites the binding with the same text; that isn't an edit.
@@ -252,7 +273,16 @@ final class WorktreeDraft {
         try? await Task.sleep(for: .milliseconds(120))
         guard !Task.isCancelled, !isCreating else { return }
         // Never throws: the body doesn't, and cancelling only stops its git.
-        guard let result = try? await Git.blocking({ Self.inspect(name, in: repository, on: host) }), !Task.isCancelled, !isCreating, result.name == trimmedName else { return }
+        let result: Check?
+        if let core {
+            var args = args
+            (args.name, args.branch) = (name, Self.slug(name))
+            result = (try? await core.ask("worktree.check", args)).map { Self.check(name, from: $0) }
+        } else {
+            // Never throws: the body doesn't, and cancelling only stops its git.
+            result = try? await Git.blocking({ Self.inspect(name, in: repository, on: host) })
+        }
+        guard let result, !Task.isCancelled, !isCreating, result.name == trimmedName else { return }
         check = result
         if wantsSubmit {
             wantsSubmit = false
@@ -270,9 +300,16 @@ final class WorktreeDraft {
         guard check.problem == nil else { return }
         isCreating = true
         error = nil
-        let branch = check.branch, repository = repository, host = host
+        let branch = check.branch, repository = repository, host = host, core = core
+        var args = args
+        args.branch = branch
+        if case .newBranch(let base) = check.start { args.base = base }
         let work = Task.detached {
-            try await Git.blocking { try host.map { try Git.createWorktree(branch: branch, in: repository, on: $0) } ?? Git.createWorktree(branch: branch, in: repository) }
+            if let core {
+                let made = try await core.ask("worktree.create", args, patience: 600)
+                return Git.CreatedWorktree(path: made.path ?? "", warning: made.warning)
+            }
+            return try await Git.blocking { try host.map { try Git.createWorktree(branch: branch, in: repository, on: $0) } ?? Git.createWorktree(branch: branch, in: repository) }
         }
         do {
             let result = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
@@ -342,16 +379,36 @@ final class WorktreeDraft {
 
     /// "Fix the Login redirect!" → "fix-the-login-redirect"; other scripts are transliterated
     /// ("Исправить вход" → "ispravit-vhod"). Empty when nothing usable is left (emoji only).
-    nonisolated static func slug(_ name: String) -> String {
-        let latin = name.applyingTransform(StringTransform("Any-Latin; Latin-ASCII; Lower"), reverse: false) ?? name.lowercased()
-        var slug = ""
-        // Whole words only, up to 60 characters.
-        for word in latin.split(whereSeparator: { !($0.isASCII && ($0.isLetter || $0.isNumber)) }) {
-            let next = slug.isEmpty ? String(word) : slug + "-" + word
-            if next.count > 60 { return slug.isEmpty ? String(word.prefix(60)) : slug }
-            slug = next
+    /// Sent with `worktree.check`, so every core numbers the same slug.
+    nonisolated static func slug(_ name: String) -> String { Intents.slug(name) }
+
+    /// The repository a worktree folder is made beside: `<repository>-worktrees/<branch>`.
+    nonisolated static func home(of check: Check) -> String {
+        let parent = check.location.deletingLastPathComponent().path
+        return parent.hasSuffix("-worktrees") ? String(parent.dropLast("-worktrees".count)) : parent
+    }
+
+    /// A core's `worktree.check` answer, worded as `inspect`'s.
+    nonisolated static func check(_ name: String, from answer: IntentResult) -> Check {
+        let branch = answer.branch ?? name
+        let location = URL(fileURLWithPath: answer.folder ?? "")
+        let start: Git.WorktreeStart = switch answer.start {
+        case "existing": .existingBranch
+        case "remote": .remoteBranch(answer.result ?? "origin/\(branch)")
+        default: .newBranch(from: answer.result)
         }
-        return slug
+        let draft = Check(name: name, branch: branch, location: location, start: start)
+        let home = home(of: draft)
+        let problem: String? = switch answer.problem {
+        case nil: nil
+        case "open": L("\(name) is already open in \(DisplayPath.short(answer.path ?? "", base: home)).")
+        case "exists": L("\(DisplayPath.short(location.path, base: home)) already exists. Pick another name.")
+        case "noCommits": L("The repository has no commits yet. Make a first commit, then add workspaces.")
+        case "tooMany": L("Too many workspaces already use this name. Pick another name.")
+        case let other?: other
+        }
+        return Check(name: name, branch: branch, location: location, problem: problem, start: start,
+                     fullPath: answer.problem == "open" ? answer.path : nil)
     }
 
     /// git's message without its progress chatter ("Preparing worktree…", "HEAD is now at…").

@@ -101,6 +101,12 @@ final class AgentStore {
     /// the agents' tools, so they outlive this one (see `CoreServer`). It reconnects by itself
     /// when that process goes away.
     @ObservationIgnored let link: CoreLink
+    /// Intents asked of the core, waiting for its answer (see AgentStore+Intents.swift).
+    @ObservationIgnored var pendingIntents: [UUID: CheckedContinuation<Result<IntentResult, IntentError>, Never>] = [:]
+    /// The core says a project's worktrees changed: its folder (on the Mac) and all of them.
+    @ObservationIgnored var onWorktrees: ((String, [IntentWorktree]) -> Void)?
+    /// The core says a worktree's git moved.
+    @ObservationIgnored var onGitStatus: ((String, IntentResult) -> Void)?
     /// A core in this process, when the real one couldn't be reached: programs then end with
     /// the board.
     @ObservationIgnored private var local: InProcessCore?
@@ -260,7 +266,8 @@ final class AgentStore {
         return HostFiles(run: { [weak self] executable, arguments, input in await self?.run(executable, arguments, input: input) },
                          carry: { [weak self] executable, arguments, input, bulk, patience in
                              await self?.run(executable, arguments, input: input, bulk: bulk, patience: patience)
-                         })
+                         },
+                         intent: { [weak self] intent, args in await self?.intent(intent, args) })
     }
 
     /// The core next to this executable, launched if it isn't running. `AGENTBOARD_LOCAL=1`
@@ -361,6 +368,7 @@ final class AgentStore {
 
     /// The core has been gone a while: say so on every card until it is back.
     private func coreDown() {
+        dropIntents()
         guard let host else {
             NSLog("AgentBoard: the core stopped; reconnecting")
             for session in sessions.values { session.fail(L("Lost the process that runs the agents. Reconnecting…")) }
@@ -402,6 +410,17 @@ final class AgentStore {
             return
         case .created:
             // The answer to a phone's createProject or createWorktree; this board makes its own.
+            return
+        case .progress:
+            return
+        case .answer(let id, let ok, let error):
+            settle(id, error.map { .failure($0) } ?? .success(ok ?? IntentResult()))
+            return
+        case .worktrees(let project, let worktrees):
+            onWorktrees?(project, worktrees)
+            return
+        case .git(let worktree, let status):
+            onGitStatus?(worktree, status)
             return
         case .cardAdded(let record):
             guard self.record(record.id) == nil else { return }
