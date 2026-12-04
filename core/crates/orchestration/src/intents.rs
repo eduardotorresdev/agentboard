@@ -32,6 +32,7 @@ pub fn perform(intent: &str, args: &IntentArgs, home: &Path, data_folder: &Path)
                 None => {
                     // No clone yet: what `worktree.create` will make, judged by the name alone.
                     let branch = args.branch.clone().unwrap_or_else(|| slug(name));
+                    let branch = if branch.is_empty() { "worktree".to_string() } else { branch };
                     let folder = usual_clone(required(&args.project, "project")?, home);
                     Ok(IntentResult { folder: Some(text(&worktree_location(&folder, &branch))), branch: Some(branch), start: Some("new".into()), ..Default::default() })
                 }
@@ -47,8 +48,8 @@ pub fn perform(intent: &str, args: &IntentArgs, home: &Path, data_folder: &Path)
             if is_clone {
                 git(Some(&repository), &["fetch", "origin"]).map_err(failed)?;
             }
-            let path = make_worktree(&repository, branch, args.base.as_deref(), is_clone).map_err(failed)?;
-            Ok(IntentResult { path: Some(text(&path)), branch: Some(branch.clone()), ..Default::default() })
+            let (path, warning) = make_worktree(&repository, branch, args.base.as_deref(), is_clone).map_err(failed)?;
+            Ok(IntentResult { path: Some(text(&path)), branch: Some(branch.clone()), warning, ..Default::default() })
         }
         "worktree.remove" => {
             let worktree = required(&args.worktree, "worktree")?;
@@ -119,9 +120,16 @@ pub fn perform(intent: &str, args: &IntentArgs, home: &Path, data_folder: &Path)
                 std::fs::create_dir_all(parent).map_err(|error| failed(error.to_string()))?;
             }
             // Whole or not at all: written beside it, then renamed over it.
-            let part = path.with_file_name(format!(".{}.part", path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default()));
-            std::fs::write(&part, args.data.as_ref().map(|data| data.0.as_slice()).unwrap_or_default()).map_err(|error| failed(error.to_string()))?;
-            std::fs::rename(&part, path).map_err(|error| failed(error.to_string()))?;
+            // A name of its own per write, so two writes to one file never share a temp file.
+            static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let number = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let name = path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
+            let part = path.with_file_name(format!(".{name}.{}-{number}.part", std::process::id()));
+            let written = std::fs::write(&part, args.data.as_ref().map(|data| data.0.as_slice()).unwrap_or_default()).and_then(|_| std::fs::rename(&part, path));
+            if let Err(error) = written {
+                let _ = std::fs::remove_file(&part);
+                return Err(failed(error.to_string()));
+            }
             Ok(IntentResult::default())
         }
         "media.get" => {
@@ -413,6 +421,41 @@ mod tests {
         assert_eq!(stat.entries.unwrap().iter().map(|entry| (entry.kind.as_str(), entry.size)).collect::<Vec<_>>(), [("file", Some(11)), ("missing", None)]);
         assert_eq!(perform("media.get", &IntentArgs { hash: Some("../a.txt".into()), ..Default::default() }, &root, &root).unwrap_err().code, "invalid");
         assert_eq!(perform("nope", &IntentArgs::default(), &root, &root).unwrap_err().code, "unknown");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn keeps_a_worktree_a_hook_failed_in_and_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, repository) = repository();
+        let hook = repository.join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\necho hook broke >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let made = perform("worktree.create", &IntentArgs { branch: Some("hooked".into()), ..args(&repository) }, &root, &root).unwrap();
+        assert!(Path::new(&made.path.unwrap()).join(".git").exists());
+        assert!(made.warning.is_some_and(|warning| warning.contains("hook broke")));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn checks_a_name_with_nothing_to_slug_before_the_clone() {
+        let root = std::env::temp_dir();
+        let args = IntentArgs { project: Some("/nowhere/shop".into()), origin: Some("https://example.com/me/shop.git".into()), name: Some("🎉".into()), ..Default::default() };
+        let checked = perform("worktree.check", &args, &root, &root).unwrap();
+        assert_eq!(checked.branch.as_deref(), Some("worktree"));
+        assert!(checked.folder.is_some_and(|folder| folder.ends_with("/worktree")));
+    }
+
+    #[test]
+    fn a_write_that_fails_leaves_no_temp_file() {
+        let (root, _) = repository();
+        // A folder in the way: the rename over it fails.
+        let target = root.join("taken");
+        std::fs::create_dir_all(target.join("inside")).unwrap();
+        assert!(perform("fs.write", &IntentArgs { path: Some(text(&target)), data: Some(Data(b"x".to_vec())), ..Default::default() }, &root, &root).is_err());
+        let left: Vec<_> = std::fs::read_dir(&root).unwrap().filter_map(|entry| entry.ok()).map(|entry| entry.file_name().to_string_lossy().into_owned()).filter(|name| name.ends_with(".part")).collect();
+        assert!(left.is_empty(), "{left:?}");
         let _ = std::fs::remove_dir_all(root);
     }
 

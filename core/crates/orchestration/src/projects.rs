@@ -161,12 +161,13 @@ pub fn create_worktree(projects: &Path, repository: &Path, branch: &str) -> Crea
         return Err(format!("“{branch}” isn't a valid branch name."));
     }
     inside(projects, &worktree_location(&repository, branch))?;
-    make_worktree(&repository, branch, None, false)
+    make_worktree(&repository, branch, None, false).map(|(path, _)| path)
 }
 
 /// `create_worktree` in any repository: a new branch starts from `base` (else HEAD), as origin
-/// has it when `from_origin` (a clone that is fetched, never pulled).
-pub fn make_worktree(repository: &Path, branch: &str, base: Option<&str>, from_origin: bool) -> Created {
+/// has it when `from_origin` (a clone that is fetched, never pulled). With the path comes a
+/// warning when the worktree was made but a later step (a post-checkout hook) failed.
+pub fn make_worktree(repository: &Path, branch: &str, base: Option<&str>, from_origin: bool) -> Result<(PathBuf, Option<String>), String> {
     let repository = repository.to_path_buf();
     let location = worktree_location(&repository, branch);
     if location.exists() {
@@ -209,10 +210,11 @@ pub fn make_worktree(repository: &Path, branch: &str, base: Option<&str>, from_o
         git(Some(&repository), &["worktree", "add", "--lock", "--reason", "kept by the board; remove it from the sidebar", "--", &location.to_string_lossy(), branch])
     })();
     // A worktree in place when a later step failed (a post-checkout hook) is usable: kept, as Swift does.
-    if result.is_ok() || location.join(".git").exists() {
-        return Ok(location);
-    }
-    let Err(error) = result else { unreachable!() };
+    let error = match result {
+        Ok(_) => return Ok((location, None)),
+        Err(error) if location.join(".git").exists() => return Ok((location, Some(error))),
+        Err(error) => error,
+    };
     let mut left = Vec::new();
     // rmdir only removes an empty folder: anyone's files in it stay.
     if location.exists() && std::fs::remove_dir(&location).is_err() {
