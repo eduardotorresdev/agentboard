@@ -9,7 +9,7 @@ const HOST_PATH = new RegExp(`^/v1/hosts/(${UUID})(?:/(listen|connect|ticket|acc
 const ADDRESS = /^(?:\d{1,3}(?:\.\d{1,3}){3}|\[[0-9a-fA-F:]{2,39}\]):\d{1,5}$/;
 const SHORT = /^[\x20-\x7e]{1,64}$/;
 const PUBLIC_KEY = /^[A-Za-z0-9+/]{43}=$/; // base64 of exactly 32 bytes
-const HOST_COLUMNS = "id, name, platform, version, public_key, online, last_seen, addresses";
+const HOST_COLUMNS = "id, name, platform, version, public_key, online, last_seen, addresses, paths";
 const CHUNK_ID = /^[0-9a-f]{64}$/;
 const VAULT_CHUNK_PATH = /^\/v1\/vault\/chunks\/([^/]+)$/;
 const MAX_CHUNK = 1_100_000;
@@ -448,6 +448,13 @@ async function putHost(request: Request, env: Env, account: Account, id: string)
   if (!Array.isArray(addresses) || addresses.length > 8 || !addresses.every((a) => typeof a === "string" && ADDRESS.test(a))) {
     return fail(400, "invalid_addresses");
   }
+  // Opaque to the server: an object of objects, by transport id; each transport checks its own entry.
+  const paths = body?.paths ?? {};
+  const isObject = (value: unknown) => typeof value === "object" && value !== null && !Array.isArray(value);
+  const storedPaths = JSON.stringify(paths);
+  if (!isObject(paths) || !Object.values(paths).every(isObject) || new TextEncoder().encode(storedPaths).length > 4096) {
+    return fail(400, "invalid_paths");
+  }
 
   // Where the host's connection comes from, at its port: a host with a public address of its
   // own (or a forwarded port) is then reached directly from anywhere.
@@ -466,12 +473,12 @@ async function putHost(request: Request, env: Env, account: Account, id: string)
   }
   // The WHERE keeps a host registered by someone else in between from being taken over.
   const host = await env.DB.prepare(
-    `INSERT INTO hosts (id, account_id, name, platform, version, public_key, addresses) VALUES (?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET name = excluded.name, platform = excluded.platform, version = excluded.version, public_key = excluded.public_key, addresses = excluded.addresses
+    `INSERT INTO hosts (id, account_id, name, platform, version, public_key, addresses, paths) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET name = excluded.name, platform = excluded.platform, version = excluded.version, public_key = excluded.public_key, addresses = excluded.addresses, paths = excluded.paths
      WHERE hosts.account_id = excluded.account_id
      RETURNING ${HOST_COLUMNS}`,
   )
-    .bind(id, account.id, name, platform, version, public_key, JSON.stringify(addresses))
+    .bind(id, account.id, name, platform, version, public_key, JSON.stringify(addresses), storedPaths)
     .first();
   return host ? json(hostJSON(host)) : fail(404, "not_found");
 }
@@ -483,6 +490,7 @@ const hostJSON = (row: Record<string, unknown>) => ({
   ...row,
   online: row.online === 1 && Date.now() / 1000 - (row.last_seen as number) < STALE_SECONDS,
   addresses: JSON.parse(row.addresses as string),
+  paths: JSON.parse(row.paths as string),
 });
 
 /** A 429 when this IP has made too many login calls this minute. */

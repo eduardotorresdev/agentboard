@@ -198,7 +198,7 @@ it("registers, lists, updates and forgets a host", async () => {
   const id = crypto.randomUUID();
   const hostToken = await signIn(2, "two", id.toUpperCase());
   const created = await call("PUT", `/v1/hosts/${id.toUpperCase()}`, { token: hostToken, body: HOST });
-  const host = { id, ...HOST, online: false, last_seen: null, addresses: [] };
+  const host = { id, ...HOST, online: false, last_seen: null, addresses: [], paths: {} };
   expect(await created.json()).toEqual(host);
   expect(await hosts(token)).toEqual([host]);
 
@@ -408,6 +408,28 @@ it("drops a forgotten host's sockets", async () => {
   expect((await call("DELETE", `/v1/hosts/${id}`, { token })).status).toBe(200);
   expect(await listen.closed).toBe(4404);
   expect(await board.closed).toBe(4404);
+});
+
+it("keeps what each transport registered in paths, as it came, and refuses what isn't an object of objects", async () => {
+  const token = await signIn(78, "paths-owner");
+  const id = crypto.randomUUID();
+  const hostToken = await signIn(78, "paths-owner", id);
+  const paths = { tailscale: { addresses: ["100.101.102.103:47470", "[fd7a:115c:a1e0::1]:47470"], dns_name: "home.tail1234.ts.net" } };
+  const put = (body: object) => call("PUT", `/v1/hosts/${id}`, { token: hostToken, body: { ...HOST, ...body } });
+  const answered = await put({ paths });
+  expect(answered.status).toBe(200);
+  expect(((await answered.json()) as { paths: unknown }).paths).toEqual(paths);
+  const listed = (await (await call("GET", "/v1/hosts", { token })).json()) as { paths: unknown }[];
+  expect(listed[0].paths).toEqual(paths);
+  // Nothing added to it from where the host came from.
+  expect(Object.keys(listed[0].paths as object)).toEqual(["tailscale"]);
+
+  for (const bad of [[], "tailscale", { tailscale: "100.64.0.1:1" }, { tailscale: [] }, { tailscale: null }, { big: { blob: "x".repeat(4096) } }]) {
+    expect((await put({ paths: bad })).status, JSON.stringify(bad).slice(0, 40)).toBe(400);
+  }
+  // An older host sends none: its paths are emptied with the rest of its registration.
+  expect((await put({})).status).toBe(200);
+  expect(((await (await call("GET", "/v1/hosts", { token })).json()) as { paths: unknown }[])[0].paths).toEqual({});
 });
 
 it("hands a board a ticket the host hears on its line, and keeps the host's addresses", async () => {
