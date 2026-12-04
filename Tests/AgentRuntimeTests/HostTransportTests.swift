@@ -138,7 +138,8 @@ struct HostTransportTests {
     }
 
     @Test func eachAttemptThatNeedsATicketGetsItsOwn() throws {
-        let first = FakeHost(verdict: "trusted", delay: 0.3), second = FakeHost(verdict: "trusted"), keyless = FakeHost(verdict: "trusted", delay: 0.3, expectsTicket: false)
+        // Every host thinks it over for a second, so each has read its ticket before one wins and the others are closed.
+        let first = FakeHost(verdict: "trusted", delay: 1), second = FakeHost(verdict: "trusted", delay: 1), keyless = FakeHost(verdict: "trusted", delay: 1, expectsTicket: false)
         let tickets = Count()
         let opened = open([Fake(id: "a", host: first), Fake(id: "b", host: second), Fake(id: "c", needsTicket: false, host: keyless)], key: FakeHost.identity, tickets: tickets)
         if let fd = opened.channel { close(fd) }
