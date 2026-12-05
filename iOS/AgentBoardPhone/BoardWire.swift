@@ -358,10 +358,10 @@ enum BoardSay {
 
     /// An agent card (`command` nil) or a runner card, as `AgentRecord` encodes.
     static func addCard(_ id: UUID, worktree: String, providerID: String, name: String, frame: CGRect,
-                        command: String? = nil, organization: String?) -> Data {
+                        command: String? = nil, directory: String? = nil, organization: String?) -> Data {
         var card: [String: Any] = ["id": id.uuidString, "worktree": worktree, "providerID": providerID, "name": name,
                                    "frame": rect(frame)]
-        if let command { card["runner"] = ["command": command, "directory": worktree] }
+        if let command { card["runner"] = ["command": command, "directory": directory ?? worktree] }
         if let organization { card["organization"] = organization }
         return json(["addCard": ["_0": card]])
     }
@@ -457,6 +457,11 @@ enum BoardSay {
     static func updateFileTree(_ tree: FileTreeRecord) -> Data { json(["updateFileTree": ["_0": object(tree)]]) }
 
     static func removeFileTree(_ id: UUID) -> Data { json(["removeFileTree": ["_0": id.uuidString]]) }
+
+    /// Adds a sketch item or replaces the one with its id; every field the core reads is in the record.
+    static func setSketch(_ item: SketchItem) -> Data { json(["setSketch": ["_0": object(item)]]) }
+
+    static func removeSketches(_ ids: [UUID]) -> Data { json(["removeSketches": ["_0": ids.map(\.uuidString)]]) }
 
     static func connect(_ line: Line) -> Data { json(["connect": ["_0": object(line)]]) }
 

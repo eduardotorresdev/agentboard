@@ -11,6 +11,12 @@ struct CanvasTemplate: Identifiable, Decodable, Hashable {
         var provider: String?
         var command: String?
         var text: String?
+
+        /// A runner's folder as the Mac's template keeps it: empty is the worktree, a relative path is inside it.
+        static func resolve(_ directory: String, in worktree: String) -> String {
+            if directory.isEmpty { return worktree }
+            return directory.hasPrefix("/") ? directory : worktree + "/" + directory
+        }
     }
     struct Line: Decodable, Hashable {
         var a: Int

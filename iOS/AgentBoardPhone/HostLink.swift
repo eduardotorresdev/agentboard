@@ -330,13 +330,13 @@ import UIKit
         send(BoardSay.open(id, cols: 80, rows: 24, start: true))
     }
 
-    func addRunner(_ command: String, to worktree: String) {
+    func addRunner(_ command: String, to worktree: String, named name: String = "", in directory: String? = nil) {
         let words = command.split(separator: " ").filter { !$0.contains("=") }
-        let base = words.first.map { ($0 as NSString).lastPathComponent } ?? "terminal"
+        let base = name.isEmpty ? words.first.map { ($0 as NSString).lastPathComponent } ?? "terminal" : name
         let id = UUID()
         add(BoardSay.addCard(id, worktree: worktree, providerID: "runner", name: Self.unique(base, among: cards(in: worktree).map(\.name)),
                               frame: CGRect(origin: freeSpot(in: worktree), size: CGSize(width: 600, height: 340)),
-                              command: command, organization: organization(in: worktree)), as: "cardAdded")
+                              command: command, directory: directory, organization: organization(in: worktree)), as: "cardAdded")
         send(BoardSay.open(id, cols: 75, rows: 20, start: true))
     }
 

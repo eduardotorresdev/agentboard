@@ -37,7 +37,15 @@ struct CanvasView: View {
     @State private var chatting: Element?
     @State private var browsing: FileTreeRecord?
     @State private var listening: EventSourceRecord?
-    @State private var adding: Adding?
+    /// Drawing on the board: the tool in hand and what a touch is doing with it.
+    @State private var sketch = SketchSession()
+    /// The board's frame when drawing began, so a stroke past its edge doesn't move the view.
+    @State private var frozenBoard: CGRect?
+    /// A label being written: a new one or one being changed.
+    @State private var labeling: SketchItem?
+    @State private var label = ""
+    @State private var addingPostIt = false
+    @State private var addingRunner = false
     @State private var draft = ""
     @State private var editing: PostIt?
     @State private var text = ""
@@ -78,7 +86,7 @@ struct CanvasView: View {
         return path.strokedPath(StrokeStyle(lineWidth: width, lineCap: .round))
     }
 
-    @ViewBuilder private func boardLayer(cards: [Card], notes: [PostIt], media: [Media], streamed: [Element], sketches: [SketchItem], board: CGRect, scale: CGFloat,
+    @ViewBuilder private func boardLayer(cards: [Card], notes: [PostIt], media: [Media], streamed: [Element], sketches: [SketchItem], picked: [CGRect], board: CGRect, scale: CGFloat,
                             visible: CGRect, frame: @escaping (Card) -> CGRect, frameOf: @escaping (UUID) -> CGRect?,
                             place: @escaping (CGRect) -> CGRect) -> some View {
         let current: (UUID, CGRect) -> CGRect = { id, rect in
@@ -89,6 +97,15 @@ struct CanvasView: View {
             // Under everything, in board points; only read.
             SketchLayer(items: sketches, frames: { id in frameOf(id) ?? sketches.first { $0.id == id }.map { item in SketchRenderer.outerFrame(of: item) { _ in nil } } })
                 .offset(x: -board.minX, y: -board.minY)
+            // What is picked among the drawings: the accent ring the canvas gives a held element.
+            ForEach(Array(picked.enumerated()), id: \.offset) { _, box in
+                let ring: CGRect = place(box.insetBy(dx: -6, dy: -6))
+                RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
+                    .strokeBorder(Theme.accent, lineWidth: 2 / scale)
+                    .frame(width: ring.width, height: ring.height)
+                    .offset(x: ring.minX, y: ring.minY)
+                    .allowsHitTesting(false)
+            }
             groupPanels(media: media, current: current, place: place)
             let hung = link.lines.compactMap { line -> (line: Line, points: [CGPoint])? in
                 guard let a = frameOf(line.a), let b = frameOf(line.b) else { return nil }
@@ -153,14 +170,235 @@ struct CanvasView: View {
         }
     }
 
+    /// The board laid out in its own points, then scaled and moved to the view; touches reach it only while not drawing.
+    @ViewBuilder private func boardStack(cards: [Card], notes: [PostIt], media: [Media], streamed: [Element], sketches: [SketchItem], picked: [CGRect],
+                                         board: CGRect, scale: CGFloat, origin: CGPoint, visible: CGRect, frame: @escaping (Card) -> CGRect,
+                                         frameOf: @escaping (UUID) -> CGRect?, place: @escaping (CGRect) -> CGRect) -> some View {
+        let layer = boardLayer(cards: cards, notes: notes, media: media, streamed: streamed, sketches: sketches, picked: picked, board: board,
+                               scale: scale, visible: visible, frame: frame, frameOf: frameOf, place: place)
+        layer
+            .allowsHitTesting(sketch.tool == nil)
+            .frame(width: board.width, height: board.height, alignment: .topLeading)
+            .scaleEffect(scale, anchor: .topLeading)
+            .offset(x: board.minX * scale - origin.x, y: board.minY * scale - origin.y)
+    }
+
+    /// A finger held at a screen point: lifts the movable element under it, if any.
+    private func liftAt(_ point: CGPoint, origin: CGPoint, scale: CGFloat, cards: [Card], notes: [PostIt], media: [Media], streamed: [Element]) -> Bool {
+        let atX: CGFloat = (point.x + origin.x) / scale
+        let atY: CGFloat = (point.y + origin.y) / scale
+        let at = CGPoint(x: atX, y: atY)
+        // Drawn bottom to top; the Mac's browsers, simulators and chats stay where the Mac puts them.
+        var layers: [(id: UUID, frame: CGRect, movable: Bool)] = []
+        for n in notes { layers.append((id: n.id, frame: n.frame, movable: true)) }
+        for m in media { layers.append((id: m.id, frame: m.frame, movable: true)) }
+        for e in streamed { layers.append((id: e.id, frame: e.frame, movable: e.kind == "filetree")) }
+        for c in cards { layers.append((id: c.id, frame: c.frame, movable: true)) }
+        guard connecting == nil else { return false }
+        let hit = layers.last { (layer: (id: UUID, frame: CGRect, movable: Bool)) -> Bool in layer.frame.contains(at) }
+        guard let top = hit, top.movable else { return false }
+        let grab = CGPoint(x: at.x - top.frame.minX, y: at.y - top.frame.minY)
+        lifted = (top.id, grab, top.frame)
+        dragging = (top.id, top.frame)
+        return true
+    }
+
+    /// Pan and pinch with the fingers on the board, and carry the lifted element with the held one. Read live:
+    /// several touches arrive between renders.
+    private func navigate(_ previous: [CGPoint], _ current: [CGPoint], _ held: CGPoint?, fit: CGFloat, focus: CGRect, size: CGSize) {
+        // Read live: several touches arrive between renders, so the values captured
+        // by this body are already stale.
+        let scale: CGFloat = zoom == 0 ? fit : zoom
+        let originX: CGFloat = focus.midX * scale - size.width / 2 - offset.width
+        let originY: CGFloat = focus.midY * scale - size.height / 2 - offset.height
+        let origin = CGPoint(x: originX, y: originY)
+        // Zoom around the fingers' centroid and pan with it: the board point under the
+        // fingers stays under them.
+        var next = scale
+        if current.count >= 2 {
+            let spread = { (points: [CGPoint]) -> CGFloat in
+                let c = Self.centroid(points)
+                var sum: CGFloat = 0
+                for p in points { sum += hypot(p.x - c.x, p.y - c.y) }
+                return sum
+            }
+            let before = spread(previous)
+            if before > 1 { next = min(3, max(0.1, scale * spread(current) / before)) }
+        }
+        var newOrigin = origin
+        if !current.isEmpty {
+            let c0 = Self.centroid(previous), c1 = Self.centroid(current)
+            let nx: CGFloat = (c0.x + origin.x) / scale * next - c1.x
+            let ny: CGFloat = (c0.y + origin.y) / scale * next - c1.y
+            newOrigin = CGPoint(x: nx, y: ny)
+            zoom = next
+            let w: CGFloat = focus.midX * next - size.width / 2 - newOrigin.x
+            let h: CGFloat = focus.midY * next - size.height / 2 - newOrigin.y
+            offset = CGSize(width: w, height: h)
+        }
+        if let held, let lifted, var moved = dragging?.frame {
+            let mx: CGFloat = (held.x + newOrigin.x) / next - lifted.grab.x
+            let my: CGFloat = (held.y + newOrigin.y) / next - lifted.grab.y
+            moved.origin = CGPoint(x: mx, y: my)
+            dragging = (lifted.id, moved)
+        }
+    }
+
+    /// The touches the board takes: its own (pan, pinch, lift) and the drawing finger's.
+    fileprivate func touching<V: View>(_ view: V, board: CGRect, fitted: CGRect, origin: CGPoint, scale: CGFloat, fit: CGFloat, focus: CGRect, size: CGSize,
+                                       context: SketchContext, cards: [Card], notes: [PostIt], media: [Media], streamed: [Element]) -> some View {
+        view
+        .onChange(of: sketch.tool == nil) { _, off in
+            if !off { frozenBoard = board; return }
+            // Back to the fitted board without the view jumping: keep what is on screen where it is.
+            guard let frozen = frozenBoard else { return }
+            frozenBoard = nil
+            guard fitted != frozen else { return }
+            let live: CGFloat = zoom == 0 ? fit : zoom
+            zoom = live
+            offset.width += (fitted.midX - frozen.midX) * live
+            offset.height += (fitted.midY - frozen.midY) * live
+        }
+        .gesture(BoardTouches(
+            sketching: sketch.tool != nil,
+            sketch: { phase, point in touchSketch(phase, point, origin: origin, scale: scale, context) },
+            lift: { point in liftAt(point, origin: origin, scale: scale, cards: cards, notes: notes, media: media, streamed: streamed) },
+            move: { previous, current, held in navigate(previous, current, held, fit: fit, focus: focus, size: size) },
+            end: {
+                if let dragging, let lifted {
+                    // Let go where it was lifted: its actions, as the Mac's right click.
+                    let dx: CGFloat = dragging.frame.minX - lifted.from.minX
+                    let dy: CGFloat = dragging.frame.minY - lifted.from.minY
+                    let live: CGFloat = zoom == 0 ? fit : zoom
+                    let shift: CGFloat = hypot(dx, dy) * live
+                    if shift < 8 { acting = .init(id: lifted.id) } else { link.place(dragging.id, at: dragging.frame) }
+                }
+                dragging = nil
+                withAnimation(.spring) { lifted = nil }
+                // Glyphs are drawn again for the new size once the fingers lift, never during it.
+                if zoom != 0 { rasterZoom = zoom }
+            }))
+    }
+
+    /// One finger's touch while drawing, from screen points to board points.
+    private func touchSketch(_ phase: SketchPhase, _ point: CGPoint, origin: CGPoint, scale: CGFloat, _ context: SketchContext) {
+        let at = CGPoint(x: (point.x + origin.x) / scale, y: (point.y + origin.y) / scale)
+        switch phase {
+        case .began: sketch.began(at: at, context)
+        case .moved: sketch.dragged(to: at, context)
+        case .ended: sketch.ended(at: at, context)
+        case .cancelled: sketch.cancel()
+        }
+    }
+
+    /// What a touch needs to know of the board while drawing, and the boxes of what is picked.
+    private func sketchState(stored: [SketchItem], shown: [SketchItem], cards: [Card], others: [UUID: CGRect], frameOf: @escaping (UUID) -> CGRect?,
+                             current: (UUID, CGRect) -> CGRect, scale: CGFloat) -> (SketchContext, [CGRect]) {
+        let frames: SketchRenderer.Frames = { id in
+            if let rect = frameOf(id) { return rect }
+            guard let item = shown.first(where: { $0.id == id }) else { return nil }
+            return SketchRenderer.outerFrame(of: item) { _ in nil }
+        }
+        var elements: [(id: UUID, frame: CGRect)] = cards.map { (id: $0.id, frame: current($0.id, $0.frame)) }
+        for (id, rect) in others { elements.append((id: id, frame: current(id, rect))) }
+        let picked: [CGRect] = shown.filter { sketch.selection.contains($0.id) }.map { SketchRenderer.outerFrame(of: $0, frames: frames) }
+        return (SketchContext(items: stored, frames: frames, elements: elements, zoom: scale), picked)
+    }
+
+    /// Wires what a finished touch does to the board: save through the link, ask for a label's text.
+    private func wireSketch() {
+        sketch.worktree = worktree.path
+        sketch.organization = worktree.organization
+        sketch.commit = { [link] before, after in link.commitSketches(before: before, after: after) }
+        sketch.askText = { item in
+            label = item.text
+            labeling = item
+        }
+    }
+
+    private func saveLabel() {
+        guard let item = labeling else { return }
+        var edited = item
+        edited.text = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        labeling = nil
+        let stored = link.sketches.first { $0.id == item.id }
+        if edited.text.isEmpty { if let stored { link.commitSketches(before: [stored], after: []) } } else { link.commitSketches(before: stored.map { [$0] } ?? [], after: [edited]) }
+    }
+
+    /// The drawing tools, at the bottom while drawing is on: each tool, the colors, and what to do with what is picked.
+    @ViewBuilder private var sketchBar: some View {
+        if let tool = sketch.tool {
+            VStack(spacing: 8) {
+                HStack {
+                    Text(tool.hint).font(Theme.Font.caption).foregroundStyle(Theme.inkMuted)
+                    Spacer(minLength: 8)
+                    Button { withAnimation(.snappy) { sketch.tool = nil; sketch.select([]) } } label: { Text("Done").padding(.horizontal, 6) }
+                        .buttonStyle(SolidButton(fill: Theme.surfaceDeep, text: Theme.ink))
+                        .accessibilityHint("Closes the drawing tools.")
+                }
+                HStack(spacing: 6) {
+                    ForEach(SketchTool.allCases) { option in
+                        let on = option == tool
+                        Button { withAnimation(.snappy) { sketch.tool = option; if option != .select { sketch.select([]) } } } label: {
+                            Image(systemName: option.symbol).frame(width: 22, height: 22)
+                        }
+                        .buttonStyle(SolidButton(fill: on ? Theme.accent : Theme.surfaceDeep, text: on ? Theme.onAccent : Theme.ink))
+                        .accessibilityLabel(option.title)
+                        .accessibilityAddTraits(on ? .isSelected : [])
+                    }
+                }
+                HStack(spacing: 6) {
+                    ForEach(SketchRenderer.palette, id: \.self) { name in
+                        let on = name == sketch.color
+                        Button {
+                            let items = link.sketches.filter { $0.worktree == worktree.path }
+                            withAnimation(.snappy) { sketch.setColor(name, SketchContext(items: items, frames: { _ in nil }, elements: [], zoom: 1)) }
+                        } label: {
+                            ZStack {
+                                Circle().fill(Theme.color(SketchRenderer.hex(name))).frame(width: 18, height: 18)
+                                // The picked color: a ring set apart from the swatch, so it reads on any color.
+                                if on { Circle().strokeBorder(Theme.ink, lineWidth: 2).frame(width: 26, height: 26) }
+                            }
+                            .frame(width: 26, height: 26)
+                        }
+                        .buttonStyle(SolidButton(fill: Theme.surfaceDeep, text: Theme.ink))
+                        .accessibilityLabel(name.capitalized)
+                        .accessibilityAddTraits(on ? .isSelected : [])
+                    }
+                    if !sketch.selection.isEmpty {
+                        Button {
+                            let items = link.sketches.filter { $0.worktree == worktree.path }
+                            withAnimation(.snappy) { sketch.deleteSelection(SketchContext(items: items, frames: { _ in nil }, elements: [], zoom: 1)) }
+                        } label: { Image(systemName: "trash").frame(width: 22, height: 22) }
+                            .buttonStyle(SolidButton(fill: Theme.surfaceDeep, text: Theme.ink))
+                            .accessibilityLabel("Delete")
+                            .accessibilityHint("Takes what is picked off the board.")
+                        if let text = link.sketches.first(where: { sketch.selection.contains($0.id) && $0.kind == .text }) {
+                            Button { label = text.text; labeling = text } label: { Image(systemName: "pencil").frame(width: 22, height: 22) }
+                                .buttonStyle(SolidButton(fill: Theme.surfaceDeep, text: Theme.ink))
+                                .accessibilityLabel("Edit label")
+                        }
+                    }
+                }
+            }
+            .padding(12)
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
+            .padding(16)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+
     /// A tap on a tile: a chat opens its page, an event source its page (a channel's element is its source's card), a file tree its folder, a browser or simulator its stream; the rest only show.
     private func open(_ element: Element) {
         if element.kind == "chat" { chatting = element } else if element.kind == "eventchannel" { listening = link.eventSources.first { $0.id == element.id || ($0.channels ?? []).contains { $0.id == element.id } } } else if element.kind == "filetree" { browsing = link.fileTrees.first { $0.id == element.id } } else if element.streams { watching = element }
     }
 
-    enum Adding: Identifiable { case postIt, runner; var id: Self { self } }
-
     var body: some View {
+        dialogs(chrome(canvas))
+    }
+
+    /// The board itself: its layers, and the touches that move, lift and draw on it.
+    @ViewBuilder private var canvas: some View {
         #if DEBUG
         let _ = DebugPerf.count("canvas")
         #endif
@@ -168,17 +406,20 @@ struct CanvasView: View {
         let notes = link.postIts.filter { $0.worktree == worktree.path }
         let media = link.media.filter { $0.worktree == worktree.path }
         let streamed = link.tiles(in: worktree.path, organization: worktree.organization)
-        let sketches = link.sketches.filter { $0.worktree == worktree.path && $0.organizationID == (worktree.organization ?? OrganizationHome.defaultID) }
+        let stored = link.sketches.filter { $0.worktree == worktree.path && $0.organizationID == (worktree.organization ?? OrganizationHome.defaultID) }
+            .sorted { $0.z < $1.z }
+        let sketches = sketch.shown(stored)
         let others = Dictionary(notes.map { ($0.id, $0.frame) } + media.map { ($0.id, $0.frame) } + streamed.map { ($0.id, $0.frame) },
                                 uniquingKeysWith: { a, _ in a })
         GeometryReader { geometry in
-            let drawn: [CGRect] = sketches.map { item in SketchRenderer.outerFrame(of: item) { _ in nil } }
+            let drawn: [CGRect] = stored.map { item in SketchRenderer.outerFrame(of: item) { _ in nil } }
             let bounds = (cards.map(\.frame) + Array(others.values) + drawn).reduce(CGRect.null) { $0.union($1) }
-            let board = bounds.isNull ? CGRect(x: 0, y: 0, width: 1, height: 1) : bounds.insetBy(dx: -40, dy: -40)
+            let fitted = bounds.isNull ? CGRect(x: 0, y: 0, width: 1, height: 1) : bounds.insetBy(dx: -40, dy: -40)
+            let board: CGRect = frozenBoard ?? fitted
             // Starts with every element in view, as the Mac frames a board.
             let focus = board
-            let fit = min(1, geometry.size.width / focus.width, geometry.size.height / focus.height)
-            let scale = zoom == 0 ? fit : zoom
+            let fit: CGFloat = min(1, geometry.size.width / focus.width, geometry.size.height / focus.height)
+            let scale: CGFloat = zoom == 0 ? fit : zoom
             let originX: CGFloat = focus.midX * scale - geometry.size.width / 2 - offset.width
             let originY: CGFloat = focus.midY * scale - geometry.size.height / 2 - offset.height
             let origin = CGPoint(x: originX, y: originY)
@@ -194,96 +435,26 @@ struct CanvasView: View {
             }
             let frame: (Card) -> CGRect = { card in current(card.id, card.frame) }
             let frameOf: (UUID) -> CGRect? = { id in
-                guard let rect = cards.first(where: { $0.id == id })?.frame ?? others[id] else { return nil }
+                let ofCard: CGRect? = cards.first(where: { $0.id == id })?.frame
+                guard let rect: CGRect = ofCard ?? others[id] else { return nil }
                 return current(id, rect)
             }
             let place: (CGRect) -> CGRect = { rect in rect.offsetBy(dx: -board.minX, dy: -board.minY) }
+            let (context, picked) = sketchState(stored: stored, shown: sketches, cards: cards, others: others, frameOf: frameOf, current: current, scale: scale)
 
             ZStack(alignment: .topLeading) {
                 Theme.canvas
                 DotGrid(origin: origin, scale: scale)
                 // The board, laid out once in its own points; panning and zooming only move and
                 // scale it as a whole.
-                boardLayer(cards: cards, notes: notes, media: media, streamed: streamed, sketches: sketches, board: board, scale: scale,
-                           visible: visible, frame: frame, frameOf: frameOf, place: place)
-                .frame(width: board.width, height: board.height, alignment: .topLeading)
-                .scaleEffect(scale, anchor: .topLeading)
-                .offset(x: board.minX * scale - origin.x, y: board.minY * scale - origin.y)
+                boardStack(cards: cards, notes: notes, media: media, streamed: streamed, sketches: sketches, picked: picked, board: board,
+                           scale: scale, origin: origin, visible: visible, frame: frame, frameOf: frameOf, place: place)
             }
             .clipped()  // nothing of the board under the top bar
             .background(Theme.canvas.ignoresSafeArea())
             .contentShape(Rectangle())
-            .gesture(BoardTouches(
-                lift: { point in
-                    let atX: CGFloat = (point.x + origin.x) / scale
-                    let atY: CGFloat = (point.y + origin.y) / scale
-                    let at = CGPoint(x: atX, y: atY)
-                    // Drawn bottom to top; the Mac's browsers, simulators and chats stay where the Mac puts them.
-                    var layers: [(id: UUID, frame: CGRect, movable: Bool)] = []
-                    for n in notes { layers.append((id: n.id, frame: n.frame, movable: true)) }
-                    for m in media { layers.append((id: m.id, frame: m.frame, movable: true)) }
-                    for e in streamed { layers.append((id: e.id, frame: e.frame, movable: e.kind == "filetree")) }
-                    for c in cards { layers.append((id: c.id, frame: c.frame, movable: true)) }
-                    guard connecting == nil else { return false }
-                    let hit = layers.last { (layer: (id: UUID, frame: CGRect, movable: Bool)) -> Bool in layer.frame.contains(at) }
-                    guard let top = hit, top.movable else { return false }
-                    let grab = CGPoint(x: at.x - top.frame.minX, y: at.y - top.frame.minY)
-                    lifted = (top.id, grab, top.frame)
-                    dragging = (top.id, top.frame)
-                    return true
-                },
-                move: { previous, current, held in
-                    // Read live: several touches arrive between renders, so the values captured
-                    // by this body are already stale.
-                    let scale = zoom == 0 ? fit : zoom
-                    let originX: CGFloat = focus.midX * scale - geometry.size.width / 2 - offset.width
-                    let originY: CGFloat = focus.midY * scale - geometry.size.height / 2 - offset.height
-                    let origin = CGPoint(x: originX, y: originY)
-                    // Zoom around the fingers' centroid and pan with it: the board point under the
-                    // fingers stays under them.
-                    var next = scale
-                    if current.count >= 2 {
-                        let spread = { (points: [CGPoint]) -> CGFloat in
-                            let c = Self.centroid(points)
-                            var sum: CGFloat = 0
-                            for p in points { sum += hypot(p.x - c.x, p.y - c.y) }
-                            return sum
-                        }
-                        let before = spread(previous)
-                        if before > 1 { next = min(3, max(0.1, scale * spread(current) / before)) }
-                    }
-                    var newOrigin = origin
-                    if !current.isEmpty {
-                        let c0 = Self.centroid(previous), c1 = Self.centroid(current)
-                        let nx: CGFloat = (c0.x + origin.x) / scale * next - c1.x
-                        let ny: CGFloat = (c0.y + origin.y) / scale * next - c1.y
-                        newOrigin = CGPoint(x: nx, y: ny)
-                        zoom = next
-                        let w: CGFloat = focus.midX * next - geometry.size.width / 2 - newOrigin.x
-                        let h: CGFloat = focus.midY * next - geometry.size.height / 2 - newOrigin.y
-                        offset = CGSize(width: w, height: h)
-                    }
-                    if let held, let lifted, var moved = dragging?.frame {
-                        let mx: CGFloat = (held.x + newOrigin.x) / next - lifted.grab.x
-                        let my: CGFloat = (held.y + newOrigin.y) / next - lifted.grab.y
-                        moved.origin = CGPoint(x: mx, y: my)
-                        dragging = (lifted.id, moved)
-                    }
-                },
-                end: {
-                    if let dragging, let lifted {
-                        // Let go where it was lifted: its actions, as the Mac's right click.
-                        let dx: CGFloat = dragging.frame.minX - lifted.from.minX
-                        let dy: CGFloat = dragging.frame.minY - lifted.from.minY
-                        let live: CGFloat = zoom == 0 ? fit : zoom
-                        let shift: CGFloat = hypot(dx, dy) * live
-                        if shift < 8 { acting = .init(id: lifted.id) } else { link.place(dragging.id, at: dragging.frame) }
-                    }
-                    dragging = nil
-                    withAnimation(.spring) { lifted = nil }
-                    // Glyphs are drawn again for the new size once the fingers lift, never during it.
-                    if zoom != 0 { rasterZoom = zoom }
-                }))
+            .modifier(Touching(canvas: self, board: board, fitted: fitted, origin: origin, scale: scale, fit: fit, focus: focus, size: geometry.size, context: context,
+                               cards: cards, notes: notes, media: media, streamed: streamed))
             .sensoryFeedback(.impact(weight: .medium), trigger: lifted?.id) { _, now in now != nil }
             .onAppear { if rasterZoom == nil { rasterZoom = scale } }
             .overlay {
@@ -292,7 +463,14 @@ struct CanvasView: View {
                 }
             }
         }
+    }
+
+    /// What sits over the board and how the page behaves around it.
+    private func chrome<V: View>(_ view: V) -> some View {
+        view
         .overlay(alignment: .bottom) { connectBar }
+        .overlay(alignment: .bottom) { sketchBar }
+        .onAppear { wireSketch() }
         .overlay(alignment: .topTrailing) { zenTools }
         .toolbar(zen ? .hidden : .visible, for: .navigationBar)
         .statusBarHidden(zen)
@@ -371,6 +549,11 @@ struct CanvasView: View {
             }
         }
         #endif
+    }
+
+    /// The prompts and sheets the board opens.
+    private func dialogs<V: View>(_ view: V) -> some View {
+        view
         .sheet(item: $editing) { note in
             NavigationStack {
                 TextEditor(text: $text)
@@ -413,14 +596,20 @@ struct CanvasView: View {
         } message: {
             Text("They stop reaching each other along this line.")
         }
-        .alert(adding == .runner ? "New runner" : "New post-it", isPresented: Binding(get: { adding != nil }, set: { if !$0 { adding = nil } })) {
-            TextField(adding == .runner ? "Command, e.g. npm run dev" : "Text", text: $draft)
-            Button("Add") {
-                if adding == .runner { link.addRunner(draft, to: worktree.path) } else { link.addPostIt(draft, to: worktree.path) }
-            }
+        .alert("New post-it", isPresented: $addingPostIt) {
+            TextField("Text", text: $draft)
+            Button("Add") { link.addPostIt(draft, to: worktree.path) }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text(adding == .runner ? "Runs in the worktree's folder. Leave empty for a shell." : "Shows on this worktree's board.")
+            Text("Shows on this worktree's board.")
+        }
+        .sheet(isPresented: $addingRunner) { RunnerSheet(link: link, worktree: worktree.path) }
+        .alert("Label", isPresented: Binding(get: { labeling != nil }, set: { if !$0 { labeling = nil } })) {
+            TextField("Text", text: $label)
+            Button("Save") { saveLabel() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Shows on the board for everyone. Leave it empty to remove a label.")
         }
     }
 
@@ -460,6 +649,12 @@ struct CanvasView: View {
             Button { withAnimation(.smooth) { zen = true } } label: { Image(systemName: "figure.mind.and.body") }
                 .accessibilityLabel("Zen mode")
                 .accessibilityHint("Hides everything but the canvas, its tools, and Needs you.")
+        }
+        ToolbarItem(placement: .topBarTrailing) {
+            Button { withAnimation(.snappy) { sketch.tool = sketch.tool == nil ? .pen : nil; sketch.select([]) } } label: { Image(systemName: "pencil.tip.crop.circle") }
+                .accessibilityLabel("Draw")
+                .accessibilityHint("Shows the drawing tools: draw, mark and write on the board with a finger.")
+                .accessibilityAddTraits(sketch.tool != nil ? .isSelected : [])
         }
         ToolbarItem(placement: .topBarTrailing) { addMenu }
     }
@@ -527,11 +722,11 @@ struct CanvasView: View {
                     }
                 }
             }
-            Button { draft = ""; adding = .runner } label: {
+            Button { addingRunner = true } label: {
                 Text("Runner")
                 Text("Keeps a command running, like a dev server.")
             }
-            Button { draft = ""; adding = .postIt } label: {
+            Button { draft = ""; addingPostIt = true } label: {
                 Text("Post-it")
                 Text("A note every connected agent can read.")
             }
@@ -1034,7 +1229,26 @@ extension CanvasView {
 /// Every finger on the board, one by one: SwiftUI's drag and pinch can't tell a finger holding a
 /// card from the ones navigating. `move` gets the navigating fingers before and after, and where
 /// the holding finger is.
+/// What one finger does while drawing is on: it begins, moves, ends, or is dropped when a second finger joins.
+enum SketchPhase { case began, moved, ended, cancelled }
+
+/// `CanvasView.touching` as a modifier, so the canvas body stays small enough to type-check.
+private struct Touching: ViewModifier {
+    let canvas: CanvasView
+    let board: CGRect, fitted: CGRect, origin: CGPoint, scale: CGFloat, fit: CGFloat, focus: CGRect, size: CGSize
+    let context: SketchContext
+    let cards: [Card], notes: [PostIt], media: [Media], streamed: [Element]
+
+    func body(content: Content) -> some View {
+        canvas.touching(content, board: board, fitted: fitted, origin: origin, scale: scale, fit: fit, focus: focus, size: size, context: context,
+                        cards: cards, notes: notes, media: media, streamed: streamed)
+    }
+}
+
 struct BoardTouches: UIGestureRecognizerRepresentable {
+    /// Drawing is on: one finger goes to `sketch`; two or more still pan and zoom.
+    var sketching = false
+    var sketch: (SketchPhase, CGPoint) -> Void = { _, _ in }
     let lift: (CGPoint) -> Bool
     let move: ([CGPoint], [CGPoint], CGPoint?) -> Void
     let end: () -> Void
@@ -1043,12 +1257,17 @@ struct BoardTouches: UIGestureRecognizerRepresentable {
 
     func updateUIGestureRecognizer(_ recognizer: Recognizer, context: Context) {
         recognizer.lift = lift; recognizer.move = move; recognizer.end = end
+        recognizer.sketching = sketching; recognizer.sketch = sketch
     }
 
     final class Recognizer: UIGestureRecognizer {
         var lift: (CGPoint) -> Bool = { _ in false }
         var move: ([CGPoint], [CGPoint], CGPoint?) -> Void = { _, _, _ in }
         var end: () -> Void = {}
+        var sketching = false
+        var sketch: (SketchPhase, CGPoint) -> Void = { _, _ in }
+        /// The one finger drawing, until a second joins or it lifts.
+        private var drawing: UITouch?
         private var held: UITouch?
         private var start: CGPoint?
         private var timer: Timer?
@@ -1063,6 +1282,18 @@ struct BoardTouches: UIGestureRecognizerRepresentable {
 
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
             active.formUnion(touches)
+            if sketching {
+                if active.count == 1, let touch = touches.first {
+                    drawing = touch
+                    state = .began
+                    sketch(.began, touch.location(in: view))
+                } else if let drawing {
+                    // A second finger: the first was heading for a pinch, not a stroke.
+                    self.drawing = nil
+                    sketch(.cancelled, drawing.location(in: view))
+                }
+                return
+            }
             if active.count == 1, held == nil, let touch = touches.first {
                 start = touch.location(in: view)
                 timer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: false) { [weak self] _ in
@@ -1077,6 +1308,11 @@ struct BoardTouches: UIGestureRecognizerRepresentable {
         }
 
         override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+            if let drawing, touches.contains(drawing) {
+                state = .changed
+                sketch(.moved, drawing.location(in: view))
+                return
+            }
             if state == .possible {
                 guard let start, let touch = touches.first,
                       active.count > 1 || hypot(touch.location(in: view).x - start.x, touch.location(in: view).y - start.y) > 8 else { return }
@@ -1090,10 +1326,15 @@ struct BoardTouches: UIGestureRecognizerRepresentable {
         }
 
         override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) { lose(touches) }
-        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { lose(touches) }
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { lose(touches, cancelled: true) }
 
-        private func lose(_ touches: Set<UITouch>) {
+        private func lose(_ touches: Set<UITouch>, cancelled: Bool = false) {
             active.subtract(touches)
+            if let drawing, touches.contains(drawing) {
+                self.drawing = nil
+                // The system took the touch away: nothing was meant to be saved.
+                sketch(cancelled ? .cancelled : .ended, drawing.location(in: view))
+            }
             // The holding finger let go: drop the card, the others keep navigating.
             if let held, touches.contains(held), !active.isEmpty { self.held = nil; end() }
             guard active.isEmpty else { return }
@@ -1101,6 +1342,6 @@ struct BoardTouches: UIGestureRecognizerRepresentable {
             if state == .possible { state = .failed } else { end(); state = .ended }
         }
 
-        override func reset() { active = []; held = nil; start = nil; timer?.invalidate() }
+        override func reset() { active = []; held = nil; drawing = nil; start = nil; timer?.invalidate() }
     }
 }

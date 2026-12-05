@@ -52,6 +52,16 @@ extension HostLink {
         }
     }
 
+    /// Saves a change to the board's drawings: `before` is how the items it touched were, `after` how they are
+    /// now; one in `before` missing from `after` is removed. Shown at once, as the core doesn't echo it here.
+    func commitSketches(before: [SketchItem], after: [SketchItem]) {
+        let kept = Set(after.map(\.id))
+        let removed = before.map(\.id).filter { !kept.contains($0) }
+        if !removed.isEmpty { shown(BoardSay.removeSketches(removed), as: "sketchesRemoved") }
+        let old = Dictionary(before.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        for item in after where old[item.id] != item { shown(BoardSay.setSketch(item), as: "sketch") }
+    }
+
     /// The core answers every board, this one too, with the lines it keeps (none across organizations).
     func drawLine(from a: UUID, to b: UUID) {
         guard a != b, !lines.contains(where: { $0.joins(a, b) }) else { return }
