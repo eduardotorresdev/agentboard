@@ -36,6 +36,11 @@ import UIKit
     @ObservationIgnored var echoLinger: UInt64 = 8_000_000_000
     static let undoSeconds = 5
     private(set) var elements: [Element] = []
+    private(set) var sketches: [SketchItem] = []
+    private(set) var imageGroups: [ImageGroup] = []
+    /// The file tree cards, as the core sends them (never among `elements`); `tiles(in:organization:)` draws them.
+    private(set) var fileTrees: [FileTreeRecord] = []
+    private(set) var eventSources: [EventSourceRecord] = []
     /// What the running runners serve and cost; its stats change every second, so only runner cards read it.
     private(set) var runners = RunnerReport()
     /// Each card's last session status as the core reported it, as the Mac's `AgentStore.statuses`.
@@ -74,11 +79,15 @@ import UIKit
         self.host = host
         if let cached = BoardCache.load(host: host.id) {
             (cards, lines, postIts, media, elements, statuses) = (cached.cards, cached.lines, cached.postIts, cached.media, cached.elements, cached.statuses)
+            (sketches, imageGroups, fileTrees, eventSources) = (cached.sketches, cached.imageGroups, cached.fileTrees, cached.eventSources)
         }
     }
 
     /// What the board shows now, as the next launch draws it before the welcome.
-    var cache: BoardCache { BoardCache(cards: cards, lines: lines, postIts: postIts, media: media, elements: elements, statuses: statuses) }
+    var cache: BoardCache {
+        BoardCache(cards: cards, lines: lines, postIts: postIts, media: media, elements: elements, statuses: statuses,
+                   sketches: sketches, imageGroups: imageGroups, fileTrees: fileTrees, eventSources: eventSources)
+    }
 
     /// Saved a moment after the last change, so a burst of updates writes once.
     private func saveSoon() {
@@ -139,7 +148,7 @@ import UIKit
                 try? await Task.sleep(nanoseconds: UInt64(LinkLifecycle.grace * 1_000_000_000))
                 guard !Task.isCancelled, let self else { return }
                 self.grace = nil
-                if self.client == nil, !self.lifecycle.asleep, self.lifecycle.check(at: Date()) == .showFailure { self.showFailure("The host didn't answer.") }
+                if self.client == nil, !self.lifecycle.asleep, self.lifecycle.check(at: Date()) == .showFailure { self.showFailure(self.whyUnreachable) }
             }
         }
         guard delay > 0 else { return connect(account: account) }
@@ -158,7 +167,7 @@ import UIKit
             phase = .pending(trusted: trusted)
         case .failed:
             opening = false
-            dropped("The host didn't answer.")
+            dropped(whyUnreachable)
         case .channel(let fd):
             if self.path != path { self.path = path }
             let result = await Task.detached { CoreClient.open(on: fd) }.value
@@ -219,6 +228,10 @@ import UIKit
         return stream
     }
 
+    /// What the last try said of why no transport reached the host (HostChannel's `failure`: a transport
+    /// that isn't ready, or one that found nothing), else the plain words.
+    var whyUnreachable: String { host.uuid.flatMap(HostChannel.failure(for:)) ?? "The host didn't answer." }
+
     private func dropped(_ why: String) {
         client = nil
         for waiting in tickets.values { waiting.values.forEach { $0.resume(returning: nil) } }
@@ -260,6 +273,24 @@ import UIKit
     }
 
     func cards(in worktree: String) -> [Card] { cards.filter { $0.worktree == worktree } }
+
+    /// What the canvas draws a tile for in `worktree`'s board of `organization` (nil: the default one): the Mac's
+    /// browsers, chats and the like, and the file trees and event sources the core keeps.
+    func tiles(in worktree: String, organization: UUID?) -> [Element] {
+        Self.tiles(elements: elements, fileTrees: fileTrees, eventSources: eventSources, in: worktree, organization: organization)
+    }
+
+    nonisolated static func tiles(elements: [Element], fileTrees: [FileTreeRecord], eventSources: [EventSourceRecord], in worktree: String,
+                      organization: UUID?) -> [Element] {
+        // A record wins over an element of the same id: its frame and name are the newer ones. An event
+        // source's elements are its own id and its channels'.
+        let recorded = Set(fileTrees.map(\.id) + eventSources.flatMap { [$0.id] + ($0.channels ?? []).map(\.id) })
+        let listed = elements.filter { $0.worktree == worktree && $0.tiled && $0.isOn(organization: organization) && !(["filetree", "eventchannel"].contains($0.kind) && recorded.contains($0.id)) }
+        let board = organization ?? OrganizationHome.defaultID
+        let trees = fileTrees.filter { $0.worktree == worktree && $0.organizationID == board }
+        let sources = eventSources.filter { $0.worktree == worktree && $0.organizationID == board }
+        return listed + trees.map(\.tile) + sources.map(\.tile)
+    }
 
     func move(_ id: UUID, to frame: CGRect) {
         guard let index = cards.firstIndex(where: { $0.id == id }), let raw = rawCards[id] else { return }
@@ -599,6 +630,10 @@ import UIKit
         decisions = state.decisions ?? []
         settleDecisions()
         elements = state.elements ?? []
+        sketches = state.sketches ?? []
+        imageGroups = state.imageGroups ?? []
+        fileTrees = state.fileTrees ?? []
+        eventSources = state.eventSources ?? []
         runners = state.runners ?? RunnerReport()
         live = true
         BoardCache.save(cache, host: host.id)
@@ -606,6 +641,7 @@ import UIKit
 
     /// One service frame from the core (internal for the tests).
     func serviced(_ data: Data) {
+        if intentAnswered(data) { return }
         guard let update = try? JSONDecoder().decode(BoardUpdate.self, from: data) else { return }
         defer { saveSoon() }
         let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -645,6 +681,11 @@ import UIKit
         case .imageAdded(let item), .imageUpdated(let item): upsert(item, in: &media)
         case .imageRemoved(let id): media.removeAll { $0.id == id }
         case .elements(let list): elements = list
+        case .imageGroups(let list): imageGroups = list
+        case .sketch(let item): upsert(item, in: &sketches)
+        case .sketchesRemoved(let ids): sketches.removeAll { ids.contains($0.id) }
+        case .fileTreeAdded(let tree), .fileTreeUpdated(let tree): upsert(tree, in: &fileTrees)
+        case .fileTreeRemoved(let id): fileTrees.removeAll { $0.id == id }
         case .runners(let report): runners = report
         case .streamTicket(let card, let port, let token):
             let answer = port.flatMap { port in token.map { (port: port, token: $0) } }
@@ -719,6 +760,23 @@ struct LinkLifecycle: Equatable {
     }
 }
 
+extension BoardCache {
+    /// A cache saved before the newer lists exists without them.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        cards = try c.decode([Card].self, forKey: .cards)
+        lines = try c.decode([Line].self, forKey: .lines)
+        postIts = try c.decode([PostIt].self, forKey: .postIts)
+        media = try c.decode([Media].self, forKey: .media)
+        elements = try c.decode([Element].self, forKey: .elements)
+        statuses = try c.decode([UUID: SessionStatus].self, forKey: .statuses)
+        sketches = try c.decodeIfPresent([SketchItem].self, forKey: .sketches) ?? []
+        imageGroups = try c.decodeIfPresent([ImageGroup].self, forKey: .imageGroups) ?? []
+        fileTrees = try c.decodeIfPresent([FileTreeRecord].self, forKey: .fileTrees) ?? []
+        eventSources = try c.decodeIfPresent([EventSourceRecord].self, forKey: .eventSources) ?? []
+    }
+}
+
 /// A host's board as last seen: cards, lines, post-its, picture and video records (no file
 /// bytes), elements and statuses, in Application Support/Boards/<host>.json.
 struct BoardCache: Codable, Equatable {
@@ -728,6 +786,10 @@ struct BoardCache: Codable, Equatable {
     var media: [Media] = []
     var elements: [Element] = []
     var statuses: [UUID: SessionStatus] = [:]
+    var sketches: [SketchItem] = []
+    var imageGroups: [ImageGroup] = []
+    var fileTrees: [FileTreeRecord] = []
+    var eventSources: [EventSourceRecord] = []
 
     private static func file(_ host: String) -> URL {
         let folder = Stored.url("Boards")

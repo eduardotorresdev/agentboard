@@ -1,3 +1,4 @@
+import AgentRuntime
 import Connections
 import Foundation
 
@@ -18,17 +19,100 @@ struct Card: Codable, Identifiable, Equatable {
     var orchestrates: Bool? = nil
 }
 
-/// An element only a Mac board runs (a browser, a simulator, a file tree), as `ElementInfo` says.
+/// An element only a Mac board runs (a browser, a simulator, a chat...), as `ElementInfo` says.
 struct Element: Codable, Identifiable, Equatable {
     let id: UUID
-    let name: String
-    /// `ElementKind`'s text: `browser`, `simulator`, `filetree`...
+    var name: String
+    /// `ElementKind`'s text: `browser`, `simulator`, `filetree`, `chat`, `eventchannel`...
     let kind: String
     let detail: String?
     let worktree: String
-    let frame: CGRect
+    var frame: CGRect
+    /// The organization it belongs to; nil is on the worktree's board in every organization.
+    var organization: UUID? = nil
+    /// It stands for an agent elsewhere (kind `agent`), reached through the Mac's board.
+    var relay: Bool? = nil
+    var unavailable: String? = nil
     /// Browsers and simulators: what the Mac streams (docs/streams.md).
     var streams: Bool { ["browser", "simulator"].contains(kind) }
+    /// What the canvas shows a tile for: the streamed ones, chats, file trees, event channels and relays.
+    var tiled: Bool { streams || ["chat", "filetree", "eventchannel"].contains(kind) || relay == true }
+    /// On the board of the worktree's organization (nil: the default one), as the Mac filters.
+    func isOn(organization board: UUID?) -> Bool { organization.map { $0 == (board ?? OrganizationHome.defaultID) } ?? true }
+}
+
+/// A group of pictures kept in a column or a row on a light panel (`ImageGroup`,
+/// Sources/Orchestration/ImageGroup.swift); the core lays the members out.
+struct ImageGroup: Codable, Identifiable, Equatable {
+    enum Direction: String, Codable { case vertical, horizontal }
+    let id: UUID
+    var name: String
+    var direction: Direction
+    /// One of `Theme.Hex.group`'s names.
+    var color: String
+    var origin: CGPoint?
+    var extent: CGFloat?
+    var members: [UUID]
+    /// The panel around the members.
+    static let padding: CGFloat = 16
+}
+
+/// A file tree card (`FileTreeRecord`): the phone keeps and moves it, its contents stay on the Mac.
+struct FileTreeRecord: Codable, Identifiable, Hashable {
+    let id: UUID
+    let worktree: String
+    var name: String
+    var frame: CGRect
+    var organization: UUID? = nil
+
+    /// Its tile on the canvas: the core lists file trees only here, never among the elements.
+    var tile: Element { Element(id: id, name: name, kind: "filetree", detail: nil, worktree: worktree, frame: frame, organization: organization) }
+    /// None is the default organization.
+    var organizationID: UUID { organization ?? OrganizationHome.defaultID }
+}
+
+/// An event source (a local webhook), as the Mac writes it (`EventSourceRecord`,
+/// Sources/Orchestration/EventSource.swift); the lines' rules are left out. Dates are Swift's own
+/// (seconds since the reference date), which `JSONDecoder` reads by default.
+struct EventSourceRecord: Codable, Identifiable, Hashable {
+    let id: UUID
+    let worktree: String
+    var name: String
+    var frame: CGRect
+    var organization: UUID? = nil
+    /// `whsec_` and the base64 of 32 random bytes, which signs the events.
+    var secret: String? = nil
+    /// Where events are posted.
+    var url: String? = nil
+    var channels: [EventChannel]? = nil
+    /// The last events, newest first.
+    var history: [EventLogEntry]? = nil
+    /// Events received on `countDay` (`yyyy-MM-dd`, local).
+    var todayCount: Int? = nil
+    var countDay: String? = nil
+    var lastEvent: Date? = nil
+    var lastError: String? = nil
+    /// None is the default organization.
+    var organizationID: UUID { organization ?? OrganizationHome.defaultID }
+    /// Its tile: the core lists a source only here; a channel's element is the same card.
+    var tile: Element { Element(id: id, name: name, kind: "eventchannel", detail: nil, worktree: worktree, frame: frame, organization: organization) }
+}
+
+/// One channel of an event source.
+struct EventChannel: Codable, Identifiable, Hashable {
+    let id: UUID
+    let key: String
+    var title: String
+}
+
+/// One event in a source's history.
+struct EventLogEntry: Codable, Hashable {
+    var date: Date
+    var channel: String
+    var summary: String
+    /// The agents it went to (or waits for).
+    var deliveredTo: [String]
+    var error: String?
 }
 
 struct Line: Codable, Identifiable, Equatable {
@@ -222,6 +306,10 @@ struct BoardSnapshot: Decodable {
     let decisions: [Decision]?
     let elements: [Element]?
     let runners: RunnerReport?
+    let fileTrees: [FileTreeRecord]?
+    let eventSources: [EventSourceRecord]?
+    let imageGroups: [ImageGroup]?
+    let sketches: [SketchItem]?
 }
 
 enum BoardUpdate: Decodable {
@@ -239,6 +327,12 @@ enum BoardUpdate: Decodable {
     case imageRemoved(UUID)
     case elements([Element])
     case runners(RunnerReport)
+    case imageGroups([ImageGroup])
+    case sketch(SketchItem)
+    case sketchesRemoved([UUID])
+    case fileTreeAdded(FileTreeRecord)
+    case fileTreeUpdated(FileTreeRecord)
+    case fileTreeRemoved(UUID)
     /// How to reach a card's stream; nil while no Mac board serves them.
     case streamTicket(card: UUID, port: Int?, token: String?)
     /// The answer to a createProject or createWorktree: the new folder, or why not.
@@ -359,6 +453,11 @@ enum BoardSay {
 
     static func removeImage(_ id: UUID) -> Data { json(["removeImage": ["_0": id.uuidString]]) }
 
+    /// Its name or frame changed (a file tree has nothing else).
+    static func updateFileTree(_ tree: FileTreeRecord) -> Data { json(["updateFileTree": ["_0": object(tree)]]) }
+
+    static func removeFileTree(_ id: UUID) -> Data { json(["removeFileTree": ["_0": id.uuidString]]) }
+
     static func connect(_ line: Line) -> Data { json(["connect": ["_0": object(line)]]) }
 
     static func disconnect(_ id: UUID) -> Data { json(["disconnect": ["_0": id.uuidString]]) }
@@ -370,4 +469,9 @@ enum BoardSay {
     static func rect(_ r: CGRect) -> [[Double]] { [[r.origin.x, r.origin.y], [r.width, r.height]] }
 
     static func json(_ object: Any) -> Data { (try? JSONSerialization.data(withJSONObject: object)) ?? Data() }
+}
+
+extension SketchItem {
+    /// The organization it was drawn in; none belongs to the default one.
+    var organizationID: UUID { organization ?? OrganizationHome.defaultID }
 }

@@ -34,6 +34,9 @@ struct CanvasView: View {
     @State private var lifted: (id: UUID, grab: CGPoint, from: CGRect)?
     @State private var opened: Card?
     @State private var watching: Element?
+    @State private var chatting: Element?
+    @State private var browsing: FileTreeRecord?
+    @State private var listening: EventSourceRecord?
     @State private var adding: Adding?
     @State private var draft = ""
     @State private var editing: PostIt?
@@ -75,7 +78,7 @@ struct CanvasView: View {
         return path.strokedPath(StrokeStyle(lineWidth: width, lineCap: .round))
     }
 
-    @ViewBuilder private func boardLayer(cards: [Card], notes: [PostIt], media: [Media], streamed: [Element], board: CGRect, scale: CGFloat,
+    @ViewBuilder private func boardLayer(cards: [Card], notes: [PostIt], media: [Media], streamed: [Element], sketches: [SketchItem], board: CGRect, scale: CGFloat,
                             visible: CGRect, frame: @escaping (Card) -> CGRect, frameOf: @escaping (UUID) -> CGRect?,
                             place: @escaping (CGRect) -> CGRect) -> some View {
         let current: (UUID, CGRect) -> CGRect = { id, rect in
@@ -83,6 +86,10 @@ struct CanvasView: View {
             return rect
         }
         ZStack(alignment: .topLeading) {
+            // Under everything, in board points; only read.
+            SketchLayer(items: sketches, frames: { id in frameOf(id) ?? sketches.first { $0.id == id }.map { item in SketchRenderer.outerFrame(of: item) { _ in nil } } })
+                .offset(x: -board.minX, y: -board.minY)
+            groupPanels(media: media, current: current, place: place)
             let hung = link.lines.compactMap { line -> (line: Line, points: [CGPoint])? in
                 guard let a = frameOf(line.a), let b = frameOf(line.b) else { return nil }
                 return (line, Ropes.points(line, place(a), place(b)))
@@ -111,8 +118,8 @@ struct CanvasView: View {
                     .simultaneousGesture(TapGesture().onEnded { tap(item.id, otherwise: {}) })
             }
             ForEach(streamed) { element in
-                held(ElementTile(element: element), element.id, at: place(element.frame))
-                    .onTapGesture { tap(element.id, otherwise: { watching = element }) }
+                held(ElementTile(element: element), element.id, at: place(current(element.id, element.frame)))
+                    .onTapGesture { tap(element.id, otherwise: { open(element) }) }
             }
             ForEach(cards) { card in
                 let cardFrame: CGRect = frame(card)
@@ -130,6 +137,27 @@ struct CanvasView: View {
         }
     }
 
+    /// The light panel of each picture group behind its members, as the Mac's board.
+    @ViewBuilder private func groupPanels(media: [Media], current: @escaping (UUID, CGRect) -> CGRect, place: @escaping (CGRect) -> CGRect) -> some View {
+        ForEach(link.imageGroups) { group in
+            let members: [CGRect] = media.filter { group.members.contains($0.id) }.map { current($0.id, $0.frame) }
+            let area: CGRect = members.reduce(CGRect.null) { $0.union($1) }
+            if !area.isNull {
+                let panel: CGRect = place(area.insetBy(dx: -ImageGroup.padding, dy: -ImageGroup.padding))
+                RoundedRectangle(cornerRadius: Theme.Radius.card + ImageGroup.padding / 2, style: .continuous)
+                    .fill(Theme.color(Theme.Hex.group[group.color] ?? Theme.Hex.deep))
+                    .frame(width: panel.width, height: panel.height)
+                    .offset(x: panel.minX, y: panel.minY)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    /// A tap on a tile: a chat opens its page, an event source its page (a channel's element is its source's card), a file tree its folder, a browser or simulator its stream; the rest only show.
+    private func open(_ element: Element) {
+        if element.kind == "chat" { chatting = element } else if element.kind == "eventchannel" { listening = link.eventSources.first { $0.id == element.id || ($0.channels ?? []).contains { $0.id == element.id } } } else if element.kind == "filetree" { browsing = link.fileTrees.first { $0.id == element.id } } else if element.streams { watching = element }
+    }
+
     enum Adding: Identifiable { case postIt, runner; var id: Self { self } }
 
     var body: some View {
@@ -139,11 +167,13 @@ struct CanvasView: View {
         let cards = link.cards(in: worktree.path)
         let notes = link.postIts.filter { $0.worktree == worktree.path }
         let media = link.media.filter { $0.worktree == worktree.path }
-        let streamed = link.elements.filter { $0.worktree == worktree.path && $0.streams }
+        let streamed = link.tiles(in: worktree.path, organization: worktree.organization)
+        let sketches = link.sketches.filter { $0.worktree == worktree.path && $0.organizationID == (worktree.organization ?? OrganizationHome.defaultID) }
         let others = Dictionary(notes.map { ($0.id, $0.frame) } + media.map { ($0.id, $0.frame) } + streamed.map { ($0.id, $0.frame) },
                                 uniquingKeysWith: { a, _ in a })
         GeometryReader { geometry in
-            let bounds = (cards.map(\.frame) + Array(others.values)).reduce(CGRect.null) { $0.union($1) }
+            let drawn: [CGRect] = sketches.map { item in SketchRenderer.outerFrame(of: item) { _ in nil } }
+            let bounds = (cards.map(\.frame) + Array(others.values) + drawn).reduce(CGRect.null) { $0.union($1) }
             let board = bounds.isNull ? CGRect(x: 0, y: 0, width: 1, height: 1) : bounds.insetBy(dx: -40, dy: -40)
             // Starts with every element in view, as the Mac frames a board.
             let focus = board
@@ -174,7 +204,7 @@ struct CanvasView: View {
                 DotGrid(origin: origin, scale: scale)
                 // The board, laid out once in its own points; panning and zooming only move and
                 // scale it as a whole.
-                boardLayer(cards: cards, notes: notes, media: media, streamed: streamed, board: board, scale: scale,
+                boardLayer(cards: cards, notes: notes, media: media, streamed: streamed, sketches: sketches, board: board, scale: scale,
                            visible: visible, frame: frame, frameOf: frameOf, place: place)
                 .frame(width: board.width, height: board.height, alignment: .topLeading)
                 .scaleEffect(scale, anchor: .topLeading)
@@ -188,11 +218,11 @@ struct CanvasView: View {
                     let atX: CGFloat = (point.x + origin.x) / scale
                     let atY: CGFloat = (point.y + origin.y) / scale
                     let at = CGPoint(x: atX, y: atY)
-                    // Drawn bottom to top; the Mac's browsers and simulators stay where the Mac puts them.
+                    // Drawn bottom to top; the Mac's browsers, simulators and chats stay where the Mac puts them.
                     var layers: [(id: UUID, frame: CGRect, movable: Bool)] = []
                     for n in notes { layers.append((id: n.id, frame: n.frame, movable: true)) }
                     for m in media { layers.append((id: m.id, frame: m.frame, movable: true)) }
-                    for e in streamed { layers.append((id: e.id, frame: e.frame, movable: false)) }
+                    for e in streamed { layers.append((id: e.id, frame: e.frame, movable: e.kind == "filetree")) }
                     for c in cards { layers.append((id: c.id, frame: c.frame, movable: true)) }
                     guard connecting == nil else { return false }
                     let hit = layers.last { (layer: (id: UUID, frame: CGRect, movable: Bool)) -> Bool in layer.frame.contains(at) }
@@ -288,6 +318,9 @@ struct CanvasView: View {
         .navigationBarTitleDisplayMode(.inline)
         .navigationDestination(item: $opened) { card in TerminalPage(link: link, card: card) }
         .navigationDestination(item: $watching) { element in StreamPage(link: link, element: element) }
+        .navigationDestination(item: $chatting) { element in ChatPage(link: link, element: element) }
+        .navigationDestination(item: $listening) { source in EventSourcePage(link: link, id: source.id) }
+        .navigationDestination(item: $browsing) { tree in FileTreePage(link: link, name: tree.name, root: tree.worktree) }
         #if DEBUG
         // `-perf YES` logs fps; `-zoom <scale>` sets the zoom; `-autoPan YES` pans back and forth
         // as a finger would, for measuring without touching the simulator.
@@ -462,6 +495,11 @@ struct CanvasView: View {
         }
     }
 
+    private func addToBoard(_ element: HostLink.NewElement) {
+        // The Mac's board shows the new card; there is nothing to report back here.
+        Task { _ = await link.add(element, to: worktree.path, organization: worktree.organization) }
+    }
+
     private var addMenu: some View {
         Menu {
             Section("Agent") {
@@ -469,6 +507,23 @@ struct CanvasView: View {
                     Button { link.addAgent(provider, to: worktree.path) } label: {
                         Text(provider.title)
                         Text(provider.subtitle.isEmpty ? "Starts a new conversation in this worktree." : provider.subtitle)
+                    }
+                }
+            }
+            // Browsers and simulators run on the Mac, which adds them.
+            if link.host.isMac {
+                Section("Board") {
+                    Button { addToBoard(.browser("desktop")) } label: {
+                        Text("Browser")
+                        Text("A web page you and connected agents can use.")
+                    }
+                    Button { addToBoard(.browser("phone")) } label: {
+                        Text("Phone browser")
+                        Text("The page at a phone's size, with touch.")
+                    }
+                    Button { addToBoard(.simulator("ios")) } label: {
+                        Text("iOS Simulator")
+                        Text("A phone agents can tap and read.")
                     }
                 }
             }

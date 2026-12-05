@@ -289,6 +289,141 @@ final class WireTests: XCTestCase {
 
     private func fixture(_ name: String) throws -> Data { try Data(contentsOf: Self.fixtures.appendingPathComponent(name + ".json")) }
 
+    /// What the core sends of sketches, picture groups and file trees, from its shared fixtures.
+    func testSketchesGroupsAndFileTreesDecodeFromTheCoresFixtures() throws {
+        let state = try JSONDecoder().decode(BoardSnapshot.self, from: fixture("state"))
+        XCTAssertEqual(state.sketches?.map(\.kind), [.pen, .arrow])
+        XCTAssertEqual(state.sketches?.first?.points, [CGPoint(x: 0, y: 0), CGPoint(x: 4.25, y: 2), CGPoint(x: 9, y: 7)])
+        XCTAssertEqual(state.sketches?.last?.dash, "dashed")
+        XCTAssertEqual(state.sketches?.last?.locked, true)
+        XCTAssertEqual(state.sketches?.first?.organizationID, OrganizationHome.defaultID)
+        XCTAssertNotEqual(state.sketches?.last?.organizationID, OrganizationHome.defaultID)
+        XCTAssertEqual(state.imageGroups?.first?.direction, .vertical)
+        XCTAssertEqual(state.imageGroups?.first?.origin, CGPoint(x: 40.5, y: -12))
+        XCTAssertEqual(state.imageGroups?.first?.extent, 320)
+        XCTAssertEqual(state.imageGroups?.first?.members.count, 2)
+        XCTAssertEqual(state.fileTrees?.map(\.name), ["Files", "Files 2"])
+        XCTAssertEqual(state.fileTrees?.first?.frame, CGRect(x: -1100, y: 0.5, width: 1040, height: 680))
+        XCTAssertEqual(state.eventSources, [])
+        // A core that predates them leaves them out.
+        let older = try JSONDecoder().decode(BoardSnapshot.self, from: fixture("state_of_an_older_core"))
+        XCTAssertNil(older.sketches)
+        XCTAssertNil(older.imageGroups)
+        XCTAssertNil(older.fileTrees)
+        XCTAssertNil(older.eventSources)
+    }
+
+    @MainActor func testTheLinkKeepsWhatTheCoreSendsOfSketchesGroupsAndFileTrees() throws {
+        let link = HostLink(host: Host(id: UUID().uuidString, name: "h", platform: nil, public_key: "", online: true, paths: nil))
+        link.serviced(try fixture("event_sketch"))
+        link.serviced(try fixture("event_sketch"))
+        XCTAssertEqual(link.sketches.count, 1, "the same id replaces")
+        link.serviced(try fixture("event_imageGroups"))
+        XCTAssertEqual(link.imageGroups.map(\.name), ["Screens"])
+        link.serviced(try fixture("event_fileTreeAdded"))
+        link.serviced(try fixture("event_fileTreeUpdated"))
+        XCTAssertEqual(link.fileTrees.count, 2)
+        link.serviced(try fixture("event_fileTreeRemoved"))
+        XCTAssertEqual(link.fileTrees.map(\.name), ["Files 2"])
+        XCTAssertEqual(try JSONDecoder().decode(BoardCache.self, from: JSONEncoder().encode(link.cache)), link.cache)
+        XCTAssertEqual(link.cache.sketches, link.sketches)
+        let drawn = try XCTUnwrap(link.sketches.first?.id)
+        link.serviced(try JSONSerialization.data(withJSONObject: ["sketchesRemoved": ["_0": [UUID().uuidString, drawn.uuidString]]]))
+        XCTAssertTrue(link.sketches.isEmpty, "removes by id")
+    }
+
+    /// The core lists file trees only as records, never among the elements: their tiles come from the records.
+    @MainActor func testFileTreesDrawFromTheirRecordsAlone() throws {
+        let link = HostLink(host: Host(id: UUID().uuidString, name: "h", platform: nil, public_key: "", online: true, paths: nil))
+        let org = try XCTUnwrap(UUID(uuidString: "00000008-ABCD-4EF0-8A1B-000000000008"))
+        link.serviced(try fixture("event_fileTreeAdded"))      // "Files", in `org`
+        link.serviced(try fixture("event_fileTreeUpdated"))    // "Files 2", in the default organization
+        XCTAssertTrue(link.elements.isEmpty)
+        XCTAssertEqual(link.tiles(in: "/work/tree", organization: org).map(\.name), ["Files"])
+        XCTAssertEqual(link.tiles(in: "/work/tree", organization: nil).map(\.name), ["Files 2"])
+        XCTAssertTrue(link.tiles(in: "/elsewhere", organization: org).isEmpty)
+        let tile = try XCTUnwrap(link.tiles(in: "/work/tree", organization: nil).first)
+        XCTAssertEqual(tile.kind, "filetree")
+        XCTAssertEqual(tile.frame, CGRect(x: 0, y: 800, width: 1040, height: 680))
+        var moved = try XCTUnwrap(link.fileTrees.first { $0.id == tile.id })
+        moved.name = "Renamed"
+        link.serviced(try JSONSerialization.data(withJSONObject: ["fileTreeUpdated": ["_0": try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(moved)))]]))
+        XCTAssertEqual(link.tiles(in: "/work/tree", organization: nil).map(\.name), ["Renamed"])
+        link.serviced(try fixture("event_fileTreeRemoved"))    // "Files"
+        XCTAssertTrue(link.tiles(in: "/work/tree", organization: org).isEmpty)
+    }
+
+    /// A file tree's record, newer than any element of its id, decides its tile.
+    @MainActor func testAFileTreeRecordWinsOverAnElementOfTheSameId() throws {
+        let link = HostLink(host: Host(id: UUID().uuidString, name: "h", platform: nil, public_key: "", online: true, paths: nil))
+        link.serviced(try fixture("event_fileTreeUpdated"))    // "Files 2" at y 800
+        let id = try XCTUnwrap(link.fileTrees.first?.id)
+        let old = ["elements": ["_0": [["id": id.uuidString, "name": "Old", "kind": "filetree", "worktree": "/work/tree", "frame": [[0, 0], [1, 1]]]]]]
+        link.serviced(try JSONSerialization.data(withJSONObject: old))
+        XCTAssertEqual(link.elements.count, 1)
+        XCTAssertEqual(link.tiles(in: "/work/tree", organization: nil).map(\.name), ["Files 2"])
+    }
+
+    /// An event source as the Mac writes it (dates in Swift's own encoding), and one with nothing but its place.
+    func testEventSourcesDecodeAndDrawFromTheirRecords() throws {
+        let id = UUID(), channel = UUID()
+        let full: [String: Any] = ["id": id.uuidString, "worktree": "/w", "name": "Hooks", "frame": [[0, 0], [380, 340]],
+            "secret": "whsec_x", "url": "http://127.0.0.1:1/e", "channels": [["id": channel.uuidString, "key": "chat", "title": "Chat", "rules": [String: String]()]],
+            "history": [["date": 784111222.5, "channel": "chat", "summary": "hi", "deliveredTo": ["Claude"], "error": "late"]],
+            "todayCount": 3, "countDay": "2026-12-05", "lastEvent": 784111222.5, "lastError": "bad"]
+        let source = try JSONDecoder().decode(EventSourceRecord.self, from: JSONSerialization.data(withJSONObject: full))
+        XCTAssertEqual(source.channels?.map(\.key), ["chat"])
+        XCTAssertEqual(source.history?.first?.date, Date(timeIntervalSinceReferenceDate: 784111222.5))
+        XCTAssertEqual(source.history?.first?.deliveredTo, ["Claude"])
+        XCTAssertEqual(source.history?.first?.error, "late")
+        XCTAssertEqual([source.secret, source.countDay, source.lastError], ["whsec_x", "2026-12-05", "bad"])
+        XCTAssertEqual(source.todayCount, 3)
+        XCTAssertEqual(source.lastEvent, Date(timeIntervalSinceReferenceDate: 784111222.5))
+        let bare = try JSONDecoder().decode(EventSourceRecord.self, from: JSONSerialization.data(withJSONObject:
+            ["id": UUID().uuidString, "worktree": "/w", "name": "Bare", "frame": [[0, 0], [1, 1]]]))
+        XCTAssertNil(bare.secret)
+        XCTAssertNil(bare.channels)
+        XCTAssertNil(bare.history)
+        // The core lists a source only as a record: its tile comes from it, and elements of its id or its channel's give way.
+        let listed = [Element(id: channel, name: "old", kind: "eventchannel", detail: nil, worktree: "/w", frame: .zero),
+                      Element(id: id, name: "older", kind: "eventchannel", detail: nil, worktree: "/w", frame: .zero),
+                      Element(id: UUID(), name: "other", kind: "eventchannel", detail: nil, worktree: "/w", frame: .zero)]
+        let tiles = HostLink.tiles(elements: listed, fileTrees: [], eventSources: [source, bare], in: "/w", organization: nil)
+        XCTAssertEqual(tiles.map(\.name), ["other", "Hooks", "Bare"])
+        XCTAssertEqual(tiles.last?.kind, "eventchannel")
+    }
+
+    func testACacheSavedBeforeSketchesStillLoads() throws {
+        let old = try JSONSerialization.data(withJSONObject: ["cards": [], "lines": [], "postIts": [], "media": [], "elements": [], "statuses": []])
+        let cache = try JSONDecoder().decode(BoardCache.self, from: old)
+        XCTAssertEqual(cache.sketches, [])
+        XCTAssertEqual(cache.fileTrees, [])
+    }
+
+    /// A file tree is changed with the records the core sends; its tile is the element of the same id.
+    func testFileTreeRequestsAsTheCoreWritesThem() throws {
+        let state = try JSONDecoder().decode(BoardSnapshot.self, from: fixture("state"))
+        let tree = try XCTUnwrap(state.fileTrees?.last)
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: BoardSay.updateFileTree(tree)) as? NSDictionary,
+                       try JSONSerialization.jsonObject(with: fixture("request_updateFileTree")) as? NSDictionary)
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: BoardSay.removeFileTree(tree.id)) as? [String: [String: String]],
+                       ["removeFileTree": ["_0": tree.id.uuidString]])
+    }
+
+    func testWhichElementsTheCanvasShowsATileFor() {
+        func element(_ kind: String, relay: Bool? = nil, organization: UUID? = nil) -> Element {
+            Element(id: UUID(), name: "e", kind: kind, detail: nil, worktree: "/w", frame: .zero, organization: organization, relay: relay)
+        }
+        XCTAssertEqual(["browser", "simulator", "chat", "filetree", "eventchannel", "agent", "postit"].map { element($0).tiled },
+                       [true, true, true, true, true, false, false])
+        XCTAssertTrue(element("agent", relay: true).tiled)
+        let org = UUID()
+        XCTAssertTrue(element("chat").isOn(organization: org), "no organization: every board")
+        XCTAssertTrue(element("chat", organization: org).isOn(organization: org))
+        XCTAssertFalse(element("chat", organization: org).isOn(organization: nil))
+        XCTAssertTrue(element("chat", organization: OrganizationHome.defaultID).isOn(organization: nil))
+    }
+
     func testRunnerRequestsAsSwiftEncodesThem() throws {
         let id = try XCTUnwrap(UUID(uuidString: "00000002-ABCD-4EF0-8A1B-000000000002"))
         for (name, sent) in [("startRunner", BoardSay.startRunner(id)), ("stopRunner", BoardSay.stopRunner(id))] {

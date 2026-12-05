@@ -14,7 +14,7 @@ extension HostLink {
     /// Asks the Mac to add `element` to `worktree`'s board right of what is there; false when it couldn't.
     func add(_ element: NewElement, to worktree: String, organization: UUID?) async -> Bool {
         let frames = cards(in: worktree).map(\.frame) + postIts.filter { $0.worktree == worktree }.map(\.frame)
-            + media.filter { $0.worktree == worktree }.map(\.frame) + elements.filter { $0.worktree == worktree }.map(\.frame)
+            + media.filter { $0.worktree == worktree }.map(\.frame) + tiles(in: worktree, organization: organization).map(\.frame)
         let x = frames.map(\.maxX).max().map { $0 + 40 } ?? 0
         let y = frames.map(\.minY).min() ?? 0
         var request: [String: Any] = ["worktree": worktree, "x": x, "y": y]

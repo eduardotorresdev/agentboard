@@ -25,7 +25,7 @@ struct ElementTile: View {
                 Theme.surface
                 VStack(spacing: 8) {
                     Image(systemName: element.symbol).font(Theme.Font.title).foregroundStyle(Theme.inkMuted)
-                    Text("Tap to watch and drive it").font(Theme.Font.label).foregroundStyle(Theme.inkMuted)
+                    if !element.hint.isEmpty { Text(element.hint).font(Theme.Font.label).foregroundStyle(Theme.inkMuted) }
                 }
             }
         }
@@ -34,7 +34,25 @@ struct ElementTile: View {
 }
 
 extension Element {
-    var symbol: String { kind == "browser" ? "globe" : "iphone" }
+    /// The glyphs the Mac's cards carry.
+    var symbol: String {
+        switch kind {
+        case "browser": "globe"
+        case "simulator": "iphone"
+        case "chat": "bubble.left.and.bubble.right"
+        case "filetree": "folder"
+        case "eventchannel": "bolt.fill"
+        default: "arrow.turn.up.right"
+        }
+    }
+    /// What a tap on its tile does.
+    var hint: String {
+        switch kind {
+        case "browser", "simulator": "Tap to watch and drive it"
+        case "chat": "Tap to talk to the agents connected to it"
+        default: ""
+        }
+    }
 }
 
 /// One element's live stream, full screen: the picture as the Mac's card shows it, driven by

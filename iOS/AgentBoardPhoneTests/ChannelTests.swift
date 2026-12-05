@@ -42,6 +42,31 @@ final class ChannelTests: XCTestCase {
         XCTAssertNil(host.name, "no proof goes to a host that didn't prove itself")
     }
 
+    /// A host no transport can reach says why, in the transport's own words; one that answers nothing, its `unreachable`.
+    @MainActor func testAnUnreachableHostShowsTheTransportsReason() throws {
+        struct Fake: HostTransport {
+            let ready: Bool
+            var id: String { "fake" }
+            var title: String { "Fake" }
+            func availability() -> TransportAvailability { ready ? .ready : .unavailable(reason: "Fake isn't connected on this device.") }
+            func dial(_ record: HostRecord, timeout: Double) -> HostChannel.Line? { nil }
+        }
+        let id = UUID()
+        let link = HostLink(host: Host(id: id.uuidString, name: "h", platform: nil, public_key: "", online: true, paths: nil))
+        XCTAssertEqual(link.whyUnreachable, "The host didn't answer.")
+        func open(ready: Bool) -> HostChannel.Opened {
+            HostChannel.open(host: HostRecord(id: id), hostKey: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation,
+                             board: .init(key: Curve25519.Signing.PrivateKey(), name: "Phone"), carrying: .core,
+                             transports: [Fake(ready: ready)], timeout: 2, took: nil) { Data(repeating: 1, count: 32) }
+        }
+        XCTAssertEqual(open(ready: false), .failed)
+        XCTAssertEqual(link.whyUnreachable, "Fake isn't connected on this device.")
+        XCTAssertEqual(open(ready: true), .failed)
+        XCTAssertEqual(link.whyUnreachable, "Not reachable over Fake.")
+        HostChannel.failures.set(id, nil)
+        XCTAssertEqual(link.whyUnreachable, "The host didn't answer.")
+    }
+
     func testBoardIdentityFixture() throws {
         let fixture = try JSONSerialization.jsonObject(with: Data(contentsOf: Self.repo.appendingPathComponent("core/fixtures/board-identity.json"))) as! [String: String]
         func hex(_ key: String) -> Data { Data(stride(from: 0, to: fixture[key]!.count, by: 2).map { UInt8(fixture[key]!.dropFirst($0).prefix(2), radix: 16)! }) }

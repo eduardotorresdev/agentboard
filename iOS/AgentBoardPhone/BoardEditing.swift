@@ -18,7 +18,8 @@ struct ItemActions: View {
         VStack(alignment: .leading, spacing: 10) {
             Text(link.elementName(id)).font(Theme.Font.title).foregroundStyle(Theme.ink).lineLimit(1)
                 .padding(.bottom, 4)
-            if card?.runner == nil {
+            // Only what the core takes a change for: a card, a post-it, a picture or a file tree.
+            if card.map({ $0.runner == nil }) ?? link.isEditable(id) {
                 action("Rename", "Changes its title and the name agents address it by.") { pick(.rename) }
             }
             if let card, card.runner == nil {
@@ -29,7 +30,7 @@ struct ItemActions: View {
                 .accessibilityAddTraits(on ? .isSelected : [])
             }
             action("Connect", "Draws a line to another element: tap it next.") { pick(.connect) }
-            if link.postIts.contains(where: { $0.id == id }) || link.media.contains(where: { $0.id == id }) {
+            if link.isEditable(id) {
                 action("Delete", "Takes it off the board.") { pick(.delete) }
             }
         }
@@ -59,6 +60,11 @@ struct ItemActions: View {
 }
 
 extension HostLink {
+    /// A post-it, a picture or a file tree: what can be renamed and deleted from the phone.
+    func isEditable(_ id: UUID) -> Bool {
+        postIts.contains { $0.id == id } || media.contains { $0.id == id } || fileTrees.contains { $0.id == id }
+    }
+
     /// What the user calls a board element, for prompts about it.
     func elementName(_ id: UUID) -> String {
         cards.first { $0.id == id }?.name ?? postIts.first { $0.id == id }?.name ?? media.first { $0.id == id }?.name

@@ -4,7 +4,7 @@ import Foundation
 /// What the user changes on the board's elements, as the Mac's board sends it: moving, naming,
 /// removing, the Orchestrator toggle, and lines. Shown at once; the core tells the other boards.
 extension HostLink {
-    /// Where the user let go of a lifted card, post-it or picture.
+    /// Where the user let go of a lifted card, post-it, picture or file tree.
     func place(_ id: UUID, at frame: CGRect) {
         if var note = postIts.first(where: { $0.id == id }) {
             note.frame = frame
@@ -12,6 +12,9 @@ extension HostLink {
         } else if var item = media.first(where: { $0.id == id }) {
             item.frame = frame
             shown(BoardSay.updateImage(item), as: "imageUpdated")
+        } else if var tree = fileTrees.first(where: { $0.id == id }) {
+            tree.frame = frame
+            shown(BoardSay.updateFileTree(tree), as: "fileTreeUpdated")
         } else {
             move(id, to: frame)
         }
@@ -27,6 +30,9 @@ extension HostLink {
         } else if var item = media.first(where: { $0.id == id }) {
             item.name = name
             shown(BoardSay.updateImage(item), as: "imageUpdated")
+        } else if var tree = fileTrees.first(where: { $0.id == id }) {
+            tree.name = name
+            shown(BoardSay.updateFileTree(tree), as: "fileTreeUpdated")
         } else {
             changeCard(id) { $0["name"] = name }
         }
@@ -35,12 +41,14 @@ extension HostLink {
     /// The agents connected to it report their finished turns to it instead of to Needs you.
     func setOrchestrator(_ id: UUID, _ on: Bool) { changeCard(id) { $0["orchestrates"] = on } }
 
-    /// Takes a post-it or a picture off the board (the core deletes a picture's file).
+    /// Takes a post-it, a picture or a file tree off the board (the core deletes a picture's file).
     func remove(_ id: UUID) {
         if postIts.contains(where: { $0.id == id }) {
             shown(BoardSay.removePostIt(id), as: "postItRemoved")
         } else if media.contains(where: { $0.id == id }) {
             shown(BoardSay.removeImage(id), as: "imageRemoved")
+        } else if fileTrees.contains(where: { $0.id == id }) {
+            shown(BoardSay.removeFileTree(id), as: "fileTreeRemoved")
         }
     }
 
