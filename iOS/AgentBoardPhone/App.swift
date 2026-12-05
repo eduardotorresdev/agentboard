@@ -636,6 +636,7 @@ struct ProjectView: View {
     @State private var busy: Set<String> = []
     @State private var pendingRemoval: PendingRemoval?
     @State private var problem: String?
+    @State private var templates: [CanvasTemplate] = []
 
     /// A worktree with work that removing it would lose, and how much.
     struct PendingRemoval: Identifiable {
@@ -676,6 +677,11 @@ struct ProjectView: View {
         .background(Theme.canvas)
         .navigationTitle(project.name)
         .navigationBarTitleDisplayMode(.inline)
+        .task {
+            // The Mac keeps a project's templates under its own checkout's path.
+            guard let main = project.worktrees.first(where: \.isMain), let link = hosts.link(id: main.host), link.phase == .connected else { return }
+            templates = await CanvasTemplate.list(project: main.path, on: link)
+        }
         .confirmationDialog(pendingRemoval.map { "Remove \($0.worktree.title)?" } ?? "",
                             isPresented: Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }),
                             titleVisibility: .visible, presenting: pendingRemoval) { removal in
@@ -692,6 +698,16 @@ struct ProjectView: View {
     @ViewBuilder private func actions(_ worktree: Worktree, on link: HostLink) -> some View {
         Button { run(worktree) { _ = try await link.ask("git.pull", ["worktree": worktree.path]) } } label: {
             Label("Pull", systemImage: "arrow.down.circle")
+        }
+        if !templates.isEmpty {
+            Menu {
+                ForEach(templates) { template in
+                    Button { template.apply(to: worktree.path, organization: worktree.organization, on: link) } label: {
+                        Text(template.title)
+                        Text(template.summary)
+                    }
+                }
+            } label: { Label("Lay Out Template", systemImage: "square.grid.2x2") }
         }
         if !worktree.isMain, repository(of: worktree) != nil {
             Button(role: .destructive) { requestRemoval(of: worktree, on: link) } label: {
@@ -802,6 +818,54 @@ struct ListRow: View {
     }
 }
 
+/// The computers asking to use a host, and the others it trusts, as the Mac's host dialog: each
+/// approved or forgotten with a second tap.
+struct Computers: View {
+    let account: Account
+    let link: HostLink
+    @State private var boards: HostBoards?
+    @State private var confirming: String?
+
+    var body: some View {
+        if let boards, !(boards.pending.isEmpty && boards.trusted.allSatisfy { $0.key == account.publicKeyBase64 }) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("COMPUTERS").font(Theme.Font.eyebrow).tracking(Theme.Font.eyebrowTracking).foregroundStyle(Theme.inkMuted)
+                ForEach(boards.pending) { board in
+                    row(board, caption: "Wants to use \(link.host.name). The same fingerprint shows on that computer, under Compute.",
+                        action: "Approve", prominent: true)
+                }
+                ForEach(boards.trusted.filter { $0.key != account.publicKeyBase64 }) { board in
+                    row(board, caption: "Stops reaching \(link.host.name) until approved again.", action: "Forget", prominent: false)
+                }
+            }
+        }
+        Color.clear.frame(height: 0).task(id: "\(link.host.id)-\(link.phase)") {
+            if link.phase == .connected { boards = await link.listBoards(account: account) }
+        }
+    }
+
+    private func row(_ board: HostBoards.Board, caption: String, action: String, prominent: Bool) -> some View {
+        let id = action + board.key
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(board.name.isEmpty ? "Unnamed computer" : board.name).font(Theme.Font.title).foregroundStyle(Theme.ink)
+            Text(board.fingerprint).font(Theme.Font.mono).foregroundStyle(Theme.deep).textSelection(.enabled)
+            Text(caption).font(Theme.Font.caption).foregroundStyle(Theme.inkMuted)
+            Button(confirming == id ? "\(action)? Tap again" : action) {
+                guard confirming == id else { return withAnimation(.snappy) { confirming = id } }
+                confirming = nil
+                Task {
+                    _ = await link.changeBoard(board.key, forget: !prominent, account: account)
+                    boards = await link.listBoards(account: account)
+                }
+            }
+            .buttonStyle(prominent ? SolidButton() : SolidButton(fill: Theme.surfaceDeep, text: Theme.ink))
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+    }
+}
+
 /// A host's worktrees, and Needs you first.
 struct WorktreesView: View {
     let account: Account
@@ -860,6 +924,7 @@ struct WorktreesView: View {
                             ListRow(title: worktree.title, detail: worktree.project)
                         }
                     }
+                    Computers(account: account, link: link).padding(.top, 14)
                 }
             }
             .padding(16)
