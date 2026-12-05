@@ -184,8 +184,8 @@ final class BrowserCardLayer: CALayer {
     private func hostPage(_ contextID: UInt32, size: CGSize, zoom: CGFloat) {
         if hostedContext != contextID {
             host?.removeFromSuperlayer()
-            // CALayerHost (QuartzCore): shows another process's layer tree by its context id, the
-            // way WebKit shows its own web content process.
+            // CALayerHost (QuartzCore): shows a layer tree by its context id (here, the page's
+            // off-screen window; see BrowserTab), the way WebKit shows its web content process.
             guard let type = NSClassFromString("CALayerHost") as? CALayer.Type else { return }
             let host = type.init()
             host.setValue(NSNumber(value: contextID), forKey: "contextId")

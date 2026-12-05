@@ -7,21 +7,23 @@ import VideoToolbox
 /// Encodes a screen's frames as H.264 for a card stream: real time, no reordering, low-latency
 /// rate control. Hands out Annex B access units, the parameter sets in front of each keyframe,
 /// so a client can start at any keyframe.
-final class VideoEncoder {
+public final class VideoEncoder {
     private var session: VTCompressionSession?
     private var width = 0
     private var height = 0
     private var forceKey = true
     private var start: CFTimeInterval?
+    /// Set by invalidate(): a frame queued after it must not start a new session.
+    private var closed = false
     /// Called on VideoToolbox's thread with each unit and whether it is a keyframe.
-    let output: (Data, Bool) -> Void
+    public let output: (Data, Bool) -> Void
 
-    init(output: @escaping (Data, Bool) -> Void) { self.output = output }
+    public init(output: @escaping (Data, Bool) -> Void) { self.output = output }
 
-    func requestKeyFrame() { forceKey = true }
+    public func requestKeyFrame() { forceKey = true }
 
     // shortcut: the surface is encoded in place while the simulator may already draw the next frame (rare tearing); copy it first if that shows.
-    func encode(_ surface: IOSurface) {
+    public func encode(_ surface: IOSurface) {
         var buffer: Unmanaged<CVPixelBuffer>?
         guard CVPixelBufferCreateWithIOSurface(nil, unsafeBitCast(surface, to: IOSurfaceRef.self), nil, &buffer) == kCVReturnSuccess,
               let pixels = buffer?.takeRetainedValue() else { return }
@@ -30,9 +32,9 @@ final class VideoEncoder {
 
     /// Makes the session for frames of this size ahead of the first: starting one takes about
     /// 2 s, which a viewer would otherwise wait.
-    func prepare(width: Int, height: Int) {
-        guard session == nil || width != self.width || height != self.height else { return }
-        invalidate()
+    public func prepare(width: Int, height: Int) {
+        guard !closed, session == nil || width != self.width || height != self.height else { return }
+        if let session { VTCompressionSessionInvalidate(session) }
         session = Self.makeSession(width: width, height: height)
         self.width = width
         self.height = height
@@ -40,9 +42,9 @@ final class VideoEncoder {
     }
 
     /// Whether frames of this size go out without a new session.
-    func fits(width: Int, height: Int) -> Bool { session != nil && width == self.width && height == self.height }
+    public func fits(width: Int, height: Int) -> Bool { session != nil && width == self.width && height == self.height }
 
-    func encode(_ pixels: CVPixelBuffer) {
+    public func encode(_ pixels: CVPixelBuffer) {
         prepare(width: CVPixelBufferGetWidth(pixels), height: CVPixelBufferGetHeight(pixels))
         guard let session else { return }
         let now = CACurrentMediaTime()
@@ -58,7 +60,9 @@ final class VideoEncoder {
         }
     }
 
-    func invalidate() {
+    /// Ends the encoder for good: later frames are dropped.
+    public func invalidate() {
+        closed = true
         if let session { VTCompressionSessionInvalidate(session) }
         session = nil
     }

@@ -248,7 +248,7 @@ private struct CanvasToolbar: View {
             Divider()
             Button { board.editDevice(.new) } label: {
                 Text(L("Custom…"))
-                Text(L("Choose the size, density, touch, and user agent."))
+                Text(L("Choose the size and user agent."))
             }
             Divider()
             Button { board.importData(into: .new) } label: {

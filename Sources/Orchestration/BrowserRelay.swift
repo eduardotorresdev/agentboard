@@ -27,7 +27,7 @@ final class BrowserRelay: ToolProvider {
     ]
     private static let targetArgument: [String: Any] = [
         "type": "string",
-        "description": "A ref from the latest browser_snapshot (e.g. e12), or a Playwright selector.",
+        "description": "A ref from the latest browser_snapshot (e.g. e12), or a CSS selector.",
     ]
 
     private static func schema(_ properties: [String: Any], required: [String] = []) -> [String: Any] {
@@ -42,7 +42,7 @@ final class BrowserRelay: ToolProvider {
                 name: "browser_open",
                 description: "Adds a browser card to the board next to you, connected to you, and opens a URL in it when given. Needs the board open.",
                 inputSchema: ["type": "object", "properties": [
-                    "device": ["type": "string", "enum": ["desktop", "phone", "tablet"], "description": "Screen it emulates: desktop (1280 × 720, default), phone (iPhone 17) or tablet (iPad Pro 11)."],
+                    "device": ["type": "string", "enum": ["desktop", "phone", "tablet"], "description": "Screen size it uses: desktop (1280 × 720, default), phone (iPhone 17 size and user agent, no touch) or tablet (iPad Pro 11, likewise)."],
                     "name": ["type": "string", "description": "Card name. Named after the device when left out."],
                     "url": ["type": "string", "description": "Page to open. A bare host gets https:// (http:// for localhost)."],
                 ] as [String: Any], "required": [String]()]),
@@ -60,7 +60,7 @@ final class BrowserRelay: ToolProvider {
                 name: "browser_snapshot",
                 description: "The page's accessibility tree as text, with a ref per element to act on. Cheaper and more precise than a screenshot.",
                 inputSchema: Self.schema([
-                    "target": ["type": "string", "description": "Only this element's subtree (a ref or a selector)."],
+                    "target": ["type": "string", "description": "Only this element's subtree (a ref or a CSS selector)."],
                     "depth": ["type": "integer", "description": "How many levels deep to go."],
                 ])),
             ToolDefinition(
@@ -72,7 +72,7 @@ final class BrowserRelay: ToolProvider {
                 ])),
             ToolDefinition(
                 name: "browser_click",
-                description: "Clicks an element (a tap on touch devices), or a point in CSS pixels.",
+                description: "Clicks an element, or a point in CSS pixels.",
                 inputSchema: Self.schema([
                     "target": Self.targetArgument,
                     "x": ["type": "number"], "y": ["type": "number"],

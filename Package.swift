@@ -12,8 +12,6 @@ let package = Package(
         .library(name: "AgentRuntime", targets: ["AgentRuntime"]),
         .library(name: "Connections", targets: ["Connections"]),
         .library(name: "Orchestration", targets: ["Orchestration"]),
-        // Loaded into Playwright's WebKit process, not linked by the app; see BrowserStore.
-        .library(name: "BrowserInjection", type: .dynamic, targets: ["BrowserInjection"]),
     ],
     dependencies: [
         // zstd for the bus lanes (docs/bus.md): Apple's Compression framework has none.
@@ -31,9 +29,6 @@ let package = Package(
         // Lines between board elements and the messages that travel along them: the graph, the
         // bus that delivers, the router that lays the lines out, and the MCP server agents use.
         .target(name: "Connections"),
-        // Reports, from inside Playwright's WebKit process, which Core Animation context draws
-        // each page, so browser cards can host the page's layers directly.
-        .target(name: "BrowserInjection", linkerSettings: [.linkedFramework("Cocoa"), .linkedFramework("WebKit")]),
         // What the core keeps while no board runs: the cards, the lines between elements, the
         // agents' tools and the runners (see Orchestrator).
         .target(name: "Orchestration", dependencies: ["AgentRuntime", "Connections"], resources: [.process("Resources")]),
@@ -41,7 +36,7 @@ let package = Package(
         // (see CoreServer and Orchestrator).
         // Runs every simulator card's device: the only code that loads Apple's private simulator
         // frameworks, so the app links nothing private (see SimulatorHost).
-        .executableTarget(name: "simulator-host", linkerSettings: [.linkedFramework("Cocoa"), .linkedFramework("QuartzCore")]),
+        .executableTarget(name: "simulator-host", dependencies: ["AgentRuntime"], linkerSettings: [.linkedFramework("Cocoa"), .linkedFramework("QuartzCore")]),
         .executableTarget(name: "AgentBoardCore", dependencies: ["AgentRuntime", "Orchestration"]),
         .executableTarget(
             name: "AgentBoard",

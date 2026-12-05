@@ -126,13 +126,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let folder = URL(fileURLWithPath: folder)
                 try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 try? FileManager.default.removeItem(at: folder.appendingPathComponent("done"))
-                for (index, window) in NSApp.windows.filter(\.isVisible).enumerated() {
+                for (index, window) in NSApp.windows.filter({ $0.isVisible && !($0 is BrowserPageWindow) }).enumerated() {
                     guard let image = Self.shot(of: window) else { continue }
                     let name = "\(index)-\(String(describing: type(of: window))).png"
                     try? NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])?.write(to: folder.appendingPathComponent(name))
                 }
                 // All of them as the screen shows them together: a menu's glass over what is behind it.
-                if let image = Self.shot(of: NSApp.windows.filter(\.isVisible)) {
+                if let image = Self.shot(of: NSApp.windows.filter({ $0.isVisible && !($0 is BrowserPageWindow) })) {
                     try? NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])?.write(to: folder.appendingPathComponent("together.png"))
                 }
                 FileManager.default.createFile(atPath: folder.appendingPathComponent("done").path, contents: nil)

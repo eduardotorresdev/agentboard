@@ -9,7 +9,7 @@ import Testing
     defer { try? FileManager.default.removeItem(at: root) }
     let bin = root.appendingPathComponent("bin"), app = root.appendingPathComponent("AgentBoard.app")
     try FileManager.default.createDirectory(at: bin.appendingPathComponent("AgentBoard_AgentBoard.bundle"), withIntermediateDirectories: true)
-    for name in ["AgentBoard", "AgentBoardCore", "libBrowserInjection.dylib", "simulator-host"] {
+    for name in ["AgentBoard", "AgentBoardCore", "simulator-host"] {
         try Data("the \(name) program".utf8).write(to: bin.appendingPathComponent(name))
     }
     let host = root.appendingPathComponent("agentboard")

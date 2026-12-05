@@ -4,7 +4,7 @@ import Foundation
 /// simulator card, started with the first one. It is the only code that loads Apple's private
 /// simulator frameworks, so an Xcode change or a crash there never takes the app down.
 ///
-/// Requests and responses are JSON lines on its stdin and stdout, like `BrowserHost`'s.
+/// Requests and responses are JSON lines on its stdin and stdout, one request per line.
 @MainActor
 final class SimulatorHost {
     enum State: Equatable {
@@ -139,5 +139,25 @@ final class SimulatorHost {
         let pending = waiting
         waiting.removeAll()
         pending.values.forEach { $0.resume(throwing: Failure(message: "The simulator helper stopped.")) }
+    }
+}
+
+/// JSON from a sidecar, handed from the reading thread to the main actor.
+struct UncheckedMessage: @unchecked Sendable {
+    let value: [String: Any]
+}
+
+/// Splits a sidecar's output into lines; only its pipe's reading thread touches it.
+final class SidecarLines: @unchecked Sendable {
+    private var pending = Data()
+
+    func append(_ chunk: Data) -> [Data] {
+        pending.append(chunk)
+        var lines: [Data] = []
+        while let newline = pending.firstIndex(of: 0x0A) {
+            lines.append(pending[pending.startIndex..<newline])
+            pending = Data(pending[pending.index(after: newline)...])
+        }
+        return lines
     }
 }
