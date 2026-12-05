@@ -421,7 +421,7 @@ struct BrowseView: View {
 
     /// A connected Mac: where organizations are made and renamed.
     private var organizationMaker: HostLink? {
-        hosts.list.lazy.filter { $0.online && Caffeinate.isMac($0) }.compactMap { hosts.link(id: $0.id) }.first { $0.phase == .connected }
+        hosts.list.lazy.filter { $0.online && $0.isMac }.compactMap { hosts.link(id: $0.id) }.first { $0.phase == .connected }
     }
 
     private func saveOrganization(_ id: UUID?, name: String) async {
@@ -513,7 +513,7 @@ struct BrowseView: View {
 
     /// The organization's workspaces of no project, and making a new one, as the Mac's sidebar.
     @ViewBuilder private func workspaces(of group: OrganizationGroup) -> some View {
-        let maker = hosts.list.first { $0.online && Caffeinate.isMac($0) && hosts.link(id: $0.id)?.phase == .connected }
+        let maker = hosts.list.first { $0.online && $0.isMac && hosts.link(id: $0.id)?.phase == .connected }
         if !group.workspaces.isEmpty || maker != nil {
             HStack {
                 Text("WORKSPACES").font(Theme.Font.eyebrow).tracking(Theme.Font.eyebrowTracking).foregroundStyle(Theme.inkMuted)
@@ -759,7 +759,6 @@ struct HostsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
                 if !hosts.list.isEmpty { ComputeHosts(hosts: hosts) }
-                CaffeinateHosts(hosts: hosts)
                 AgentUsageBlock(link: hosts.list.lazy.compactMap { hosts.link(id: $0.id) }.first { $0.phase == .connected }, organization: organization)
                 if hosts.list.isEmpty, hosts.error == nil {
                     Text("No hosts on this account yet.").font(Theme.Font.body).foregroundStyle(Theme.inkMuted)

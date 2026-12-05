@@ -209,7 +209,7 @@ struct TerminalPage: View {
             return
         }
         var changed = draft
-        changed.text += (changed.text.isEmpty || changed.text.hasSuffix(" ") ? "" : " ") + path + " "
+        changed.text += (changed.text.isEmpty || changed.text.hasSuffix(" ") ? "" : " ") + ComposerDraft.typed(path)
         link.drafts[card.id] = changed
     }
 
@@ -267,6 +267,7 @@ struct TerminalPage: View {
                 PhotosPicker(selection: $photo, matching: .images) {
                     Image(systemName: attaching ? "ellipsis" : "paperclip").font(Theme.Font.label).foregroundStyle(Theme.ink)
                         .frame(width: 36, height: 36)
+                        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                 }
                 .disabled(attaching)
                 .accessibilityLabel("Attach a picture")
@@ -285,6 +286,7 @@ struct TerminalPage: View {
             .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
         }
         .animation(.smooth, value: matches.isEmpty)
+        .animation(.smooth, value: remoteMatches.isEmpty)
         .animation(.smooth, value: link.heldMessages[card.id])
         .animation(.smooth, value: link.composerNotices[card.id])
         .padding(.horizontal, 12).padding(.bottom, 8)

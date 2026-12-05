@@ -19,3 +19,10 @@ final class RemoteMentionTests: XCTestCase {
         XCTAssertNil(draft.remoteQuery(before: draft.text.endIndex))
     }
 }
+
+final class AttachmentPathTests: XCTestCase {
+    func testSpacesAndShellCharactersAreEscaped() {
+        XCTAssertEqual(ComposerDraft.typed("/Users/a/Library/Application Support/x (1).png"),
+                       "/Users/a/Library/Application\\ Support/x\\ \\(1\\).png ")
+    }
+}

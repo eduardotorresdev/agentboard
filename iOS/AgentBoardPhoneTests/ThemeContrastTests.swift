@@ -19,7 +19,6 @@ final class ThemeContrastTests: XCTestCase {
             // Avatar and project tile initials on their fills.
             ("window on ink", H.window, H.ink),
             ("ink on paperDeep", H.ink, H.paperDeep),
-            ("onCaffeinate on caffeinate", H.onCaffeinate, H.caffeinate),
         ]
         for (name, fg, bg) in pairs {
             XCTAssertGreaterThanOrEqual(Theme.contrast(fg, bg), 4.5, name)

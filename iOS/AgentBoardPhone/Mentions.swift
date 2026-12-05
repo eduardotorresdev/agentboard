@@ -182,6 +182,11 @@ extension ComposerDraft {
         return mentions.filter { $0.type == "agent" && text.contains($0.shown) && isElsewhere($0.id) && seen.insert($0.id).inserted }.map(\.id)
     }
 
+    /// A path as a shell reads it, then a space, as the Mac's `AgentStore.typed` puts attachments in.
+    static func typed(_ path: String) -> String {
+        path.unicodeScalars.map { " \\'\"()[]{}&;|<>$`!*?#~".unicodeScalars.contains($0) ? "\\" + String($0) : String($0) }.joined() + " "
+    }
+
     /// Agents of other worktrees whose name or place has `word` in it.
     static func remoteMatches(_ word: String, in agents: [(mention: BoardMention, place: String)]) -> [(mention: BoardMention, place: String)] {
         agents.filter { word.isEmpty || $0.mention.name.lowercased().contains(word) || $0.place.lowercased().contains(word) }

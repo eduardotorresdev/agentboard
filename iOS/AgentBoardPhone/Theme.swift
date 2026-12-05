@@ -27,9 +27,6 @@ enum Theme {
         static let you: UInt32 = 0xFFB86B
         static let onYou: UInt32 = 0x1A0F02
         static let danger: UInt32 = 0xFF6369
-        /// Caffeinate's on state: the coffee pack's maroon, cream text on it.
-        static let caffeinate: UInt32 = 0x4E0C10
-        static let onCaffeinate: UInt32 = 0xFFF4E0
         static let white: UInt32 = 0xFFFFFF
     }
 
@@ -68,8 +65,6 @@ enum Theme {
     static let onYou = color(Hex.onYou)
     static let danger = color(Hex.danger)
     static let onDanger = color(Hex.window)
-    static let caffeinate = color(Hex.caffeinate)
-    static let onCaffeinate = color(Hex.onCaffeinate)
 
     /// Soft continuous (squircle) corners: always `style: .continuous`, never pills.
     enum Radius {
