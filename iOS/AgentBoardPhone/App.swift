@@ -12,10 +12,9 @@ struct PhoneApp: App {
             Group {
                 if account.token == nil { SignInView(account: account) } else { BrowseView(account: account) }
             }
-            .scaleEffect(launched ? 1 : 0.97)
-            .overlay { Theme.window.ignoresSafeArea().opacity(launched ? 0 : 1).allowsHitTesting(false) }
+            .scaleEffect(launched ? 1 : 0.94)
+            .overlay { if !launched { SplashView(done: $launched).transition(.opacity) } }
             .background(Theme.window)
-            .onAppear { withAnimation(.smooth(duration: 0.45)) { launched = true } }
             .preferredColorScheme(.dark)
             #if DEBUG
             .onAppear { account.logKey() }
@@ -495,6 +494,7 @@ struct BrowseView: View {
 
     @ViewBuilder private func projects(of group: OrganizationGroup) -> some View {
         VStack(alignment: .leading, spacing: 10) {
+            HomeHeader(group: group, hosts: hosts).padding(.bottom, 14)
             Text("PROJECTS").font(Theme.Font.eyebrow).tracking(Theme.Font.eyebrowTracking).foregroundStyle(Theme.inkMuted)
             ForEach(group.projects) { project in
                 let waiting = project.worktrees.reduce(0) { $0 + hosts.waiting(in: $1) }
