@@ -2063,6 +2063,8 @@ fn signed(secret: &str, id: &str, body: &str) -> Vec<(&'static str, String)> {
 fn event_sources_take_webhooks_and_wake_agents() {
     let core = Core::new();
     let mut board = Board::open(&core);
+    // The core answers a board's own changes to the other boards only.
+    let mut other = Board::open(&core);
     let a = agent("Ada", &core.folder);
     board.add(&[&a]);
     board.start(&[&a]);
@@ -2110,8 +2112,8 @@ fn event_sources_take_webhooks_and_wake_agents() {
     // The rule of the line from the source.
     let rule = EventRule { action: EventAction::Notify, per_hour: 0, window_start: Some(60), window_end: Some(5000), ..EventRule::default() };
     board.send(BoardRequest::SetEventRule { source: record.id, channel: record.id, agent: a.id, rule });
-    board.wait("the rule", |events| events.iter().any(|event| matches!(event, BoardEvent::EventSourceUpdated(source) if !source.value.rules.is_empty())));
-    let set = updated(&board).unwrap().rules[&a.id].clone();
+    other.wait("the rule", |events| events.iter().any(|event| matches!(event, BoardEvent::EventSourceUpdated(source) if !source.value.rules.is_empty())));
+    let set = updated(&other).unwrap().rules[&a.id].clone();
     assert_eq!((set.action, set.per_hour, set.window_start, set.window_end), (EventAction::Notify, 1, None, None));
 
     // A new secret: the old one stops working.
@@ -2120,7 +2122,7 @@ fn event_sources_take_webhooks_and_wake_agents() {
     assert_eq!(post_hook(&core, &id, "POST", &signed(&added.secret, "evt_4", body), body), 401);
 
     board.send(BoardRequest::RemoveEventSource(only(record.id)));
-    board.wait("the removal", |events| events.contains(&BoardEvent::EventSourceRemoved(only(record.id))));
+    other.wait("the removal", |events| events.contains(&BoardEvent::EventSourceRemoved(only(record.id))));
     wait_until("its lines gone", || core.lines().is_empty());
     assert_eq!(post_hook(&core, &id, "POST", &signed(&added.secret, "evt_5", body), body), 410);
     let folder = core.folder.clone();
