@@ -47,7 +47,8 @@ struct CoreResumeTests {
         let id = UUID()
         let session = AgentSession(cols: 40, rows: 6)
         session.host(on: opener, id: id)
-        session.start(LaunchSpec(executable: "/bin/sh", arguments: ["-c", "read line; exit 4"],
+        // A session is running from its first output, so it prints before waiting for input.
+        session.start(LaunchSpec(executable: "/bin/sh", arguments: ["-c", "echo ready; read line; exit 4"],
                                  environment: ["PATH": "/usr/bin:/bin"], directory: NSTemporaryDirectory()))
         try await waitUntil { watcher.known[id]?.state == .running }
 
@@ -74,13 +75,20 @@ struct CoreResumeTests {
         defer { unlink(file) }
         let socket = CoreSocket(fd: try UnixSocket.connect(to: path), queue: DispatchQueue(label: "resume-board"))
         let ran = Locked<[CoreEvent]>([])
+        let welcomed = Locked(false)
         socket.onFrame = { kind, payload in
+            // Protocol 13: bus frames follow a welcome with `lineKey`, both ways (as `CoreClient` does).
+            if kind == .control, case .welcome(_, _, _, _, _, _, let lineKey)? = try? JSONDecoder().decode(CoreEvent.self, from: Data(payload)) {
+                if lineKey != nil { socket.upgrade(background: false) }
+                return welcomed.withLock { $0 = true }
+            }
             guard kind == .sequenced, let (_, inner, body) = Journal.unwrap(payload), inner == .control,
                   let event = try? JSONDecoder().decode(CoreEvent.self, from: Data(body)), case .ran = event else { return }
             ran.withLock { $0.append(event) }
         }
         socket.start()
         socket.send(CoreRequest.hello(version: CoreProtocol.version, oldest: CoreProtocol.oldest))
+        try await waitUntil { welcomed.withLock { $0 } }
         let call = UUID()
         let run = CoreRequest.run(call: call, executable: "/bin/sh", arguments: ["-c", "echo x >> '\(file)'; echo done"], directory: nil, input: nil)
         socket.send(run)

@@ -22,7 +22,7 @@ extension Git {
     }
 
     package static func pendingWork(at path: String) -> PendingWork {
-        let status = (try? run(["-C", path, "status", "--porcelain"])) ?? ""
+        let status = (try? run(["-C", path, "--no-optional-locks", "status", "--porcelain"])) ?? ""
         let unpushed = (try? run(["-C", path, "rev-list", "--count", "HEAD", "--not", "--remotes"]))
             .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
         return PendingWork(changedFiles: status.split(separator: "\n").count, unpushedCommits: unpushed)

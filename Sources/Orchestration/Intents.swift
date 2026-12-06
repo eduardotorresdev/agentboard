@@ -183,14 +183,14 @@ package enum Intents {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let counts = (try? Git.run(["-C", worktree, "rev-list", "--left-right", "--count", "HEAD...@{upstream}"], cancellable: false))?
             .split(whereSeparator: \.isWhitespace).compactMap { Int($0) }
-        let changed = (try? Git.run(["-C", worktree, "status", "--porcelain"], cancellable: false))?.split(separator: "\n").count
+        let changed = (try? Git.run(["-C", worktree, "--no-optional-locks", "status", "--porcelain"], cancellable: false))?.split(separator: "\n").count
         return IntentResult(branch: branch?.isEmpty == false ? branch : nil, ahead: counts?.first ?? 0,
                             behind: counts?.dropFirst().first ?? 0, changed: changed ?? 0)
     }
 
     /// `git.status`'s `files`: each changed file by its state (see `IntentResult.files`).
     package static func fileStates(in worktree: String) -> [String: String] {
-        let output = (try? Git.run(["-C", worktree, "status", "--porcelain", "-uall"], cancellable: false)) ?? ""
+        let output = (try? Git.run(["-C", worktree, "--no-optional-locks", "status", "--porcelain", "-uall"], cancellable: false)) ?? ""
         var states: [String: String] = [:]
         for line in output.split(separator: "\n") where line.count > 3 {
             let code = line.prefix(2)

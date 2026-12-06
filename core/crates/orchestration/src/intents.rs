@@ -77,7 +77,7 @@ pub fn perform_with(intent: &str, args: &IntentArgs, home: &Path, data_folder: &
         }
         "worktree.pendingWork" => {
             let worktree = PathBuf::from(required(&args.worktree, "worktree")?);
-            let changed = git(Some(&worktree), &["status", "--porcelain"]).map(|out| out.lines().count() as i64).unwrap_or(0);
+            let changed = git(Some(&worktree), &["--no-optional-locks", "status", "--porcelain"]).map(|out| out.lines().count() as i64).unwrap_or(0);
             let unpushed = git(Some(&worktree), &["rev-list", "--count", "HEAD", "--not", "--remotes"]).ok().and_then(|out| out.parse().ok()).unwrap_or(0);
             Ok(IntentResult { changed_files: Some(changed), unpushed_commits: Some(unpushed), ..Default::default() })
         }
@@ -358,12 +358,13 @@ pub fn slug(name: &str) -> String {
 
 /// `git.status`: the branch (none when detached), how far it is from its upstream, and how many
 /// files changed.
+/// `--no-optional-locks`: a background poll must not refresh the index, or its `index.lock` races `git worktree remove`.
 pub fn status(worktree: &Path) -> IntentResult {
     let branch = git(Some(worktree), &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok().filter(|branch| !branch.is_empty());
     let counts: Vec<i64> = git(Some(worktree), &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"])
         .map(|out| out.split_whitespace().filter_map(|count| count.parse().ok()).collect())
         .unwrap_or_default();
-    let changed = git(Some(worktree), &["status", "--porcelain"]).map(|out| out.lines().count() as i64).unwrap_or(0);
+    let changed = git(Some(worktree), &["--no-optional-locks", "status", "--porcelain"]).map(|out| out.lines().count() as i64).unwrap_or(0);
     IntentResult {
         branch,
         ahead: Some(counts.first().copied().unwrap_or(0)),
@@ -376,7 +377,7 @@ pub fn status(worktree: &Path) -> IntentResult {
 /// `git.status`'s `files`: each changed file by its state (see `IntentResult::files`).
 pub fn file_states(worktree: &Path) -> std::collections::BTreeMap<String, String> {
     // Not `git()`: it trims, and the first line's leading space is part of its state.
-    let ran = std::process::Command::new("git").arg("-C").arg(worktree).args(["status", "--porcelain", "-uall"]).stdin(std::process::Stdio::null()).output();
+    let ran = std::process::Command::new("git").arg("-C").arg(worktree).args(["--no-optional-locks", "status", "--porcelain", "-uall"]).stdin(std::process::Stdio::null()).output();
     let output = ran.ok().filter(|ran| ran.status.success()).map(|ran| String::from_utf8_lossy(&ran.stdout).into_owned()).unwrap_or_default();
     let mut states = std::collections::BTreeMap::new();
     for line in output.lines().filter(|line| line.chars().count() > 3) {

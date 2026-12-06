@@ -141,6 +141,9 @@ impl PseudoTerminal {
 impl Drop for PseudoTerminal {
     /// The program is hung up on; the thread ends once it has exited (it still reaps it).
     fn drop(&mut self) {
+        // Drop the sender before waking: fields drop only after this body, and a worker woken
+        // while the sender lives sees `Empty`, not `Disconnected`, and never hangs up.
+        self.commands = channel().0;
         wake(&self.wake);
     }
 }

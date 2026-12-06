@@ -328,7 +328,7 @@ struct ImageTests {
         sender.send(.addImage(image))
         sender.send(.addImage(missing))
         // A file name that points out of the images folder is refused.
-        var escaping = try boardImage("Escape", picture(10, 10), in: folder)
+        var escaping = try boardImage("Escape", picture(11, 11), in: folder)
         escaping.file = "../agentboard.sqlite"
         sender.send(.addImage(escaping))
         var duplicate = image
@@ -363,7 +363,7 @@ struct ImageTests {
         #expect(try #require(BoardState(try JSONSerialization.data(withJSONObject: json))).images == nil)
 
         // Removing deletes the file.
-        let extra = try boardImage("Extra", picture(10, 10), in: folder)
+        let extra = try boardImage("Extra", picture(12, 12), in: folder)
         sender.send(.addImage(extra))
         try await waitUntil { core.orchestrator.image(extra.id) != nil }
         sender.send(.removeImage(extra.id))
