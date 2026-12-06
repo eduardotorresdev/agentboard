@@ -1,0 +1,12 @@
+{
+  "setEventRule" : {
+    "agent" : "00000001-ABCD-4EF0-8A1B-000000000001",
+    "channel" : "00000005-ABCD-4EF0-8A1B-000000000005",
+    "rule" : {
+      "action" : "organize",
+      "instruction" : "Only the boss",
+      "perHour" : 10
+    },
+    "source" : "00000004-ABCD-4EF0-8A1B-000000000004"
+  }
+}

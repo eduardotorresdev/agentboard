@@ -25,7 +25,9 @@ use crate::cards::{prepare_organization, AgentRecord, ElementInfo};
 use crate::image_card::{ImageFiles, ImageRecord};
 use crate::image_group::ImageGroup;
 use crate::l10n::l;
+use crate::event_source::EventSourceRecord;
 use crate::file_tree::FileTreeRecord;
+use crate::orchestrator_event_sources::EventTraffic;
 use crate::post_it::PostItRecord;
 use crate::process_inspector::{RunnerStats, Sample};
 use crate::sketch::SketchItem;
@@ -65,6 +67,9 @@ pub struct Store {
     pub(crate) sketches: Vec<SketchItem>,
     /// The file tree cards; the board lists their files on the host.
     pub(crate) file_trees: Vec<FileTreeRecord>,
+    /// The event sources, deleted ones kept so their URLs answer 410 (see orchestrator_event_sources.rs).
+    pub(crate) event_sources: Vec<EventSourceRecord>,
+    pub(crate) event_traffic: EventTraffic,
     /// The agents waiting on the developer, oldest first (see attention.rs).
     pub(crate) attention: Vec<AttentionRequest>,
     /// Agents whose questions hook waits on the developer's answers (see attention.rs).
@@ -85,7 +90,7 @@ pub struct Store {
     /// The user's real PATH, resolved off the main loop at launch (the login shell can be slow).
     search_path: Option<String>,
     /// Where agents reach the tool server; none if it couldn't start (agents then launch without it).
-    tools_url: Option<String>,
+    pub(crate) tools_url: Option<String>,
     /// Cards whose program waits for the PATH.
     pub(crate) pending_launches: Vec<Uuid>,
     /// Set when the saved board couldn't be read at launch: the stored lines are then never replaced.
@@ -221,7 +226,9 @@ impl Orchestrator {
         let saved_images = read(stored.map(CardDatabase::images), &mut read_failed).unwrap_or_default();
         let saved_file_trees = read(stored.map(CardDatabase::file_trees), &mut read_failed).unwrap_or_default();
         let saved_sketches = read(stored.map(CardDatabase::sketches), &mut read_failed).unwrap_or_default();
+        let saved_event_sources = read(stored.map(CardDatabase::event_sources), &mut read_failed).unwrap_or_default();
         let mut ids: HashSet<Uuid> = saved.iter().map(|card| card.id).chain(saved_post_its.iter().map(|note| note.id)).chain(saved_images.iter().map(|image| image.id)).chain(saved_file_trees.iter().map(|tree| tree.id)).collect();
+        ids.extend(saved_event_sources.iter().filter(|source| !source.is_deleted()).flat_map(|source| std::iter::once(source.id).chain(source.channels.iter().map(|channel| channel.id))));
         ids.extend(read(stored.map(CardDatabase::browser_ids), &mut read_failed).unwrap_or_default());
         let mut lines = read(stored.map(CardDatabase::connections), &mut read_failed).unwrap_or_default();
         lines.retain(|line| ids.contains(&line.a) && ids.contains(&line.b));
@@ -269,6 +276,8 @@ impl Orchestrator {
             image_groups,
             sketches: saved_sketches,
             file_trees: saved_file_trees,
+            event_sources: saved_event_sources,
+            event_traffic: EventTraffic::default(),
             attention: Vec::new(),
             pending_questions: HashMap::new(),
             question_grace: Duration::from_secs(60),
@@ -308,6 +317,7 @@ impl Orchestrator {
             let (id, is_agent) = (store.cards[index].id, store.cards[index].runner.is_none());
             store.register(id, is_agent);
         }
+        crate::orchestrator_event_sources::schedule_flush(&store.handle);
         match search_path {
             Some(path) => store.path_resolved(path),
             None => {
@@ -521,7 +531,7 @@ impl Store {
         self.pending_questions.contains_key(&id) || self.attention.iter().any(|request| request.id == id && request.needs_user())
     }
 
-    fn save<T>(&mut self, write: impl FnOnce(&mut CardDatabase) -> crate::card_database::Result<T>) {
+    pub(crate) fn save<T>(&mut self, write: impl FnOnce(&mut CardDatabase) -> crate::card_database::Result<T>) {
         if let Some(database) = &mut self.database {
             let _ = write(database);
         }
@@ -532,7 +542,8 @@ impl Store {
 
 impl Elements for BoardView<'_> {
     fn elements(&self) -> Vec<Element> {
-        let ids = self.cards.iter().map(|card| card.id).chain(self.post_its.iter().map(|note| note.id)).chain(self.images.iter().map(|image| image.id)).chain(self.file_trees.iter().map(|tree| tree.id)).chain(self.elements.keys().copied());
+        let ids = self.cards.iter().map(|card| card.id).chain(self.post_its.iter().map(|note| note.id)).chain(self.images.iter().map(|image| image.id)).chain(self.file_trees.iter().map(|tree| tree.id)).chain(self.elements.keys().copied())
+            .chain(self.event_sources.iter().filter(|source| !source.is_deleted()).flat_map(|source| std::iter::once(source.id).chain(source.channels.iter().map(|channel| channel.id))));
         ids.filter_map(|id| self.element(id)).collect()
     }
 
@@ -568,6 +579,9 @@ impl Elements for BoardView<'_> {
         if let Some(record) = self.file_tree(id) {
             return Some(Element { board: Some(board_key(&record.worktree, record.organization_id())), ..Element::new(id, record.name.clone(), ElementKind::file_tree()) });
         }
+        if let Some(element) = self.event_element(id) {
+            return Some(element);
+        }
         // An element the board told the core about (a browser).
         let info = self.elements.get(&id)?;
         let board = info.organization.map_or(info.worktree.clone(), |organization| board_key(&info.worktree, organization));
@@ -590,7 +604,7 @@ impl Elements for BoardView<'_> {
             format!("{} (id {})", BoardName::quoted(&sender.name), sender.id)
         };
         let Some(endpoint) = self.store.agent_endpoints.get_mut(&id) else { return };
-        endpoint.outbox.push_back(Queued { text: message.text.clone(), from_user: false, sender: Some(sender.id), from: Some(name), decision: None });
+        endpoint.outbox.push_back(Queued { text: message.text.clone(), from_user: false, sender: Some(sender.id), from: Some(name), decision: None, event_key: None });
         // Agents answering at once (a broadcast's replies) reach it as one prompt, not a row of them.
         if !std::mem::replace(&mut endpoint.gathering, true) {
             self.store.handle.post_after(AgentEndpoint::GATHER, move |orchestrator: &mut Orchestrator, server| {
@@ -659,6 +673,8 @@ struct Queued {
     from: Option<String>,
     /// The decision whose answer this carries: the store hears when it reaches the terminal.
     decision: Option<Uuid>,
+    /// Events of a source's channel for this agent (`<channel> <agent>`): later ones join it.
+    event_key: Option<String>,
 }
 
 impl Queued {
@@ -816,7 +832,7 @@ impl BoardView<'_> {
         if let Some(reason) = reason {
             return self.give_back(id, text, &reason);
         }
-        self.enqueue(id, Queued { text: text.to_string(), from_user: true, sender: None, from: None, decision: None });
+        self.enqueue(id, Queued { text: text.to_string(), from_user: true, sender: None, from: None, decision: None, event_key: None });
     }
 
     fn enqueue(&mut self, id: Uuid, queued: Queued) {
@@ -839,8 +855,31 @@ impl BoardView<'_> {
         }
         let queued = answering.is_some() && self.agent_endpoints.get(&id).is_some_and(|endpoint| endpoint.outbox.iter().any(|queued| queued.decision == answering));
         if !queued {
-            self.enqueue(id, Queued { text, from_user: false, sender: None, from: None, decision: answering });
+            self.enqueue(id, Queued { text, from_user: false, sender: None, from: None, decision: answering, event_key: None });
         }
+    }
+
+    /// Whether a prompt of events for `key` still waits in agent `id`'s queue.
+    pub(crate) fn has_queued_event(&self, id: Uuid, key: &str) -> bool {
+        self.agent_endpoints.get(&id).is_some_and(|endpoint| endpoint.outbox.iter().any(|queued| queued.event_key.as_deref() == Some(key)))
+    }
+
+    /// Events from a source's channel: replaces the text of the prompt still waiting for `key`,
+    /// which the new text includes, or queues a new one. False when its program can't take it.
+    pub(crate) fn queue_event(&mut self, id: Uuid, text: String, key: &str) -> bool {
+        if self.program_reason(id).is_some() {
+            return false;
+        }
+        let Some(endpoint) = self.store.agent_endpoints.get_mut(&id) else { return false };
+        if let Some(queued) = endpoint.outbox.iter_mut().find(|queued| queued.event_key.as_deref() == Some(key)) {
+            queued.text = text;
+            return true;
+        }
+        if endpoint.outbox.len() >= AgentEndpoint::MAX_QUEUED {
+            return false;
+        }
+        self.enqueue(id, Queued { text, from_user: false, sender: None, from: None, decision: None, event_key: Some(key.to_string()) });
+        true
     }
 
     fn give_back(&self, id: Uuid, text: &str, reason: &str) {
@@ -1102,7 +1141,7 @@ impl CoreService for Orchestrator {
             decisions: (!store.decisions.is_empty()).then(|| store.decisions.clone()),
             elements: Some(store.elements.values().cloned().collect()),
             file_trees: Some(store.file_trees.clone()),
-            event_sources: None,
+            event_sources: Some(store.visible_event_sources()),
             image_groups: (!store.image_groups.is_empty()).then(|| store.image_groups.clone()),
             sketches: (!store.sketches.is_empty()).then(|| store.sketches.clone()),
         };
@@ -1176,6 +1215,7 @@ impl Turn<'_> {
                         self.hooked(request.caller, hook);
                     }
                 }
+                RequestKind::Hook => self.hook(request),
                 RequestKind::Rpc | RequestKind::Context => {}
             }
         }
@@ -1253,6 +1293,12 @@ impl Turn<'_> {
                 // Only within one board: a line across organizations would let an agent read the
                 // other's post-its.
                 let board_of = |id| self.board.element(id).and_then(|element| element.board);
+                // An event channel's lines go to agents, which its events wake.
+                let kinds: Vec<Option<ElementKind>> = [connection.a, connection.b].iter().map(|id| self.board.element(*id).map(|element| element.kind)).collect();
+                let event_channel = Some(crate::orchestrator_event_sources::event_channel_kind());
+                if kinds.contains(&event_channel) && !kinds.contains(&Some(ElementKind::agent())) {
+                    return;
+                }
                 if MessageBus::same_board(board_of(connection.a).as_deref(), board_of(connection.b).as_deref()) {
                     self.bus.add(connection);
                     self.flush_bus();
@@ -1372,6 +1418,14 @@ impl Turn<'_> {
                     self.broadcast(&BoardEvent::FileTreeRemoved(only(id)), sender);
                 }
             }
+            BoardRequest::AddEventSource(Unlabelled { value: record }) => self.add_event_source(record),
+            BoardRequest::UpdateEventSource(Unlabelled { value: record }) => self.change_event_source(record.id, sender, |source| {
+                source.name = BoardName::clean(&record.name).unwrap_or_else(|| source.name.clone());
+                source.frame = record.frame;
+            }),
+            BoardRequest::RemoveEventSource(Unlabelled { value: id }) => self.remove_event_source(id, sender),
+            BoardRequest::RegenerateEventSecret(Unlabelled { value: id }) => self.change_event_source(id, None, |source| source.secret = crate::event_source::StandardWebhook::new_secret()),
+            BoardRequest::SetEventRule { source, channel, agent, rule } => self.set_event_rule(source, channel, agent, rule, sender),
             BoardRequest::DismissAttention(Unlabelled { value: id }) => self.dismiss_attention(id),
             BoardRequest::AnswerQuestions { id, answers } => self.answer_questions(id, answers),
             BoardRequest::AnswerDecision { id, answer } => self.board.answer_decision(id, answer),

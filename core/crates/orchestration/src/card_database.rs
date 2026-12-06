@@ -8,6 +8,7 @@ use serde::Deserialize;
 use connections::{Connection, Rect, Side, Size, Uuid};
 
 use crate::cards::{AgentRecord, RunnerSpec};
+use crate::event_source::EventSourceRecord;
 use crate::image_card::ImageRecord;
 use crate::file_tree::FileTreeRecord;
 use crate::post_it::PostItRecord;
@@ -101,6 +102,10 @@ impl CardDatabase {
                 x REAL NOT NULL, y REAL NOT NULL,
                 width REAL NOT NULL, height REAL NOT NULL,
                 organization TEXT
+            );
+            CREATE TABLE IF NOT EXISTS eventsources (
+                id TEXT PRIMARY KEY,
+                data BLOB NOT NULL
             );
             CREATE TABLE IF NOT EXISTS sketches (
                 id TEXT PRIMARY KEY,
@@ -337,6 +342,16 @@ impl CardDatabase {
 
     pub fn delete_file_tree(&self, id: Uuid) -> Result<()> {
         self.db.execute("DELETE FROM filetrees WHERE id = ?", [id.to_string()]).map(|_| ())
+    }
+
+    /// Event sources, deleted ones included, in the order they were added; each is its JSON.
+    pub fn event_sources(&self) -> Result<Vec<EventSourceRecord>> {
+        self.rows("SELECT data FROM eventsources ORDER BY rowid", |row| serde_json::from_str(&text(row, 0)?).ok())
+    }
+
+    pub fn save_event_source(&self, source: &EventSourceRecord) -> Result<()> {
+        let data = serde_json::to_vec(source).unwrap_or_default();
+        self.db.execute("INSERT OR REPLACE INTO eventsources (id, data) VALUES (?, ?)", params![source.id.to_string(), data]).map(|_| ())
     }
 
     /// Images, in the order they were added.
