@@ -378,6 +378,13 @@ enum BoardSay {
 
     static func prompt(_ id: UUID, _ text: String) -> Data { json(["prompt": ["id": id.uuidString, "text": text]]) }
 
+    /// `text` from the board element `from` to the one agent `to` (an image's marks), or to every agent connected to it.
+    static func deliver(from: UUID, text: String, to: UUID? = nil) -> Data {
+        var body: [String: Any] = ["from": from.uuidString, "text": text]
+        if let to { body["to"] = to.uuidString }
+        return json(["deliver": body])
+    }
+
     /// Delivers the messages held while the user had text on the agent's terminal line.
     static func deliverHeld(_ id: UUID) -> Data { json(["deliverHeld": ["_0": id.uuidString]]) }
 

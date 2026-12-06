@@ -73,7 +73,11 @@ import UIKit
     private var account: Account?
     private var fetching: Set<String> = []
     private var opening = false
-    private var dataFolder: String?
+    var dataFolder: String?
+    /// The agent the picture marks last went to: the one Send picks next unless another is chosen.
+    var lastMarkedAgent: UUID?
+    /// The marks being drawn on each picture, kept while the board is open so a reopened picture is the same state.
+    @ObservationIgnored var imageMarks: [UUID: ImageMarks] = [:]
 
     init(host: Host) {
         self.host = host
@@ -402,9 +406,9 @@ import UIKit
 
     /// Runs a program on the host's machine: its exit status and what it printed; nil when the
     /// channel went away first.
-    func run(_ executable: String, _ arguments: [String]) async -> (status: Int32, output: Data)? {
+    func run(_ executable: String, _ arguments: [String], input: Data? = nil) async -> (status: Int32, output: Data)? {
         guard let client else { return nil }
-        return await client.run(executable, arguments).map { ($0.status, $0.output) }
+        return await client.run(executable, arguments, input: input).map { ($0.status, $0.output) }
     }
 
     /// Brings a card's picture or video from the host (64 MiB at most), as the Mac does.

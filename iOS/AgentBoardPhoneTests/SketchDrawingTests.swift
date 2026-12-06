@@ -195,6 +195,72 @@ import XCTest
         XCTAssertEqual(Set(box.commits[0].after.map(\.id)), [outer.id, inner.id], "B moves with A; what lies only in B stays, as on the Mac")
     }
 
+    func testUndoTakesBackTheLastChangeAndRedoBringsItBack() throws {
+        let (pen, box) = session(.pen)
+        pen.began(at: .zero, context())
+        pen.ended(at: CGPoint(x: 50, y: 0), context())
+        let made = try XCTUnwrap(box.commits[0].after.first)
+        XCTAssertTrue(pen.canUndo)
+        XCTAssertFalse(pen.canRedo)
+        pen.undo()
+        XCTAssertEqual(box.commits[1].before, [made], "what was made goes")
+        XCTAssertEqual(box.commits[1].after, [])
+        XCTAssertTrue(pen.canRedo)
+        pen.redo()
+        XCTAssertEqual(box.commits[2].before, [])
+        XCTAssertEqual(box.commits[2].after, [made], "and comes back as it was")
+        pen.undo()
+        pen.began(at: .zero, context())
+        pen.ended(at: CGPoint(x: 0, y: 50), context())
+        XCTAssertFalse(pen.canRedo, "a new change ends what was undone")
+        pen.undo()
+        pen.undo()
+        let count = box.commits.count
+        pen.undo()
+        XCTAssertEqual(box.commits.count, count, "nothing left to undo")
+    }
+
+    func testUndoKeepsTheLastFiftyChanges() {
+        let (select, box) = session(.select)
+        for _ in 0..<55 { select.saved([], [item(.pen, [.zero])]) }
+        let before = box.commits.count
+        for _ in 0..<60 { select.undo() }
+        XCTAssertEqual(box.commits.count - before, 50)
+        XCTAssertFalse(select.canUndo)
+    }
+
+    func testUndoRestoresMovedAndDeletedItems() {
+        let (select, box) = session(.select)
+        let rect = item(.rect, [CGPoint(x: 0, y: 0), CGPoint(x: 100, y: 100)], fill: "solid")
+        let ctx = context([rect])
+        select.began(at: CGPoint(x: 50, y: 50), ctx)
+        select.dragged(to: CGPoint(x: 80, y: 50), ctx)
+        select.ended(at: CGPoint(x: 80, y: 50), ctx)
+        select.undo()
+        XCTAssertEqual(box.commits.last?.before, [rect.moved(by: CGPoint(x: 30, y: 0))])
+        XCTAssertEqual(box.commits.last?.after, [rect], "back where it was")
+        select.select([rect.id])
+        select.deleteSelection(ctx)
+        select.undo()
+        XCTAssertEqual(box.commits.last?.before, [], "a deleted drawing comes back")
+        XCTAssertEqual(box.commits.last?.after, [rect])
+    }
+
+    func testUndoReachesTheLinkAsTheRequestsTheCoreTakes() {
+        let link = HostLink(host: Host(id: UUID().uuidString, name: "h", platform: nil, public_key: "", online: true, paths: nil))
+        let session = SketchSession()
+        session.tool = .rect
+        session.worktree = "/w"
+        session.commit = { link.commitSketches(before: $0, after: $1) }
+        session.began(at: .zero, context())
+        session.ended(at: CGPoint(x: 80, y: 80), context())
+        XCTAssertEqual(link.sketches.count, 1)
+        session.undo()
+        XCTAssertTrue(link.sketches.isEmpty)
+        session.redo()
+        XCTAssertEqual(link.sketches.count, 1)
+    }
+
     func testPickingAColorRestylesWhatIsPickedAndSkipsTheLocked() {
         let (select, box) = session(.select)
         let a = item(.rect, [CGPoint(x: 0, y: 0), CGPoint(x: 10, y: 10)]), b = item(.pen, [CGPoint(x: 0, y: 0)])

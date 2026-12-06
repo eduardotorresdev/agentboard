@@ -41,6 +41,8 @@ struct CanvasView: View {
     @State private var sketch = SketchSession()
     /// The board's frame when drawing began, so a stroke past its edge doesn't move the view.
     @State private var frozenBoard: CGRect?
+    /// The picture opened to mark.
+    @State private var marking: Media?
     /// A label being written: a new one or one being changed.
     @State private var labeling: SketchItem?
     @State private var label = ""
@@ -132,7 +134,7 @@ struct CanvasView: View {
             ForEach(media) { item in
                 held(MediaView(link: link, item: item), item.id, at: place(current(item.id, item.frame)))
                     // Alongside a video's own controls.
-                    .simultaneousGesture(TapGesture().onEnded { tap(item.id, otherwise: {}) })
+                    .simultaneousGesture(TapGesture().onEnded { tap(item.id, otherwise: { if !item.isVideo, sketch.tool == nil { marking = item } }) })
             }
             ForEach(streamed) { element in
                 held(ElementTile(element: element), element.id, at: place(current(element.id, element.frame)))
@@ -322,7 +324,7 @@ struct CanvasView: View {
         edited.text = label.trimmingCharacters(in: .whitespacesAndNewlines)
         labeling = nil
         let stored = link.sketches.first { $0.id == item.id }
-        if edited.text.isEmpty { if let stored { link.commitSketches(before: [stored], after: []) } } else { link.commitSketches(before: stored.map { [$0] } ?? [], after: [edited]) }
+        if edited.text.isEmpty { if let stored { sketch.saved([stored], []) } } else { sketch.saved(stored.map { [$0] } ?? [], [edited]) }
     }
 
     /// The drawing tools, at the bottom while drawing is on: each tool, the colors, and what to do with what is picked.
@@ -336,7 +338,7 @@ struct CanvasView: View {
                         .buttonStyle(SolidButton(fill: Theme.surfaceDeep, text: Theme.ink))
                         .accessibilityHint("Closes the drawing tools.")
                 }
-                HStack(spacing: 6) {
+                ScrollView(.horizontal, showsIndicators: false) { HStack(spacing: 6) {
                     ForEach(SketchTool.allCases) { option in
                         let on = option == tool
                         Button { withAnimation(.snappy) { sketch.tool = option; if option != .select { sketch.select([]) } } } label: {
@@ -346,8 +348,18 @@ struct CanvasView: View {
                         .accessibilityLabel(option.title)
                         .accessibilityAddTraits(on ? .isSelected : [])
                     }
-                }
-                HStack(spacing: 6) {
+                } }
+                ScrollView(.horizontal, showsIndicators: false) { HStack(spacing: 6) {
+                    Button { withAnimation(.snappy) { sketch.undo() } } label: { Image(systemName: "arrow.uturn.backward").frame(width: 22, height: 22) }
+                        .buttonStyle(SolidButton(fill: Theme.surfaceDeep, text: sketch.canUndo ? Theme.ink : Theme.faint))
+                        .disabled(!sketch.canUndo)
+                        .accessibilityLabel("Undo")
+                        .accessibilityHint("Takes back the last change to the drawings.")
+                    Button { withAnimation(.snappy) { sketch.redo() } } label: { Image(systemName: "arrow.uturn.forward").frame(width: 22, height: 22) }
+                        .buttonStyle(SolidButton(fill: Theme.surfaceDeep, text: sketch.canRedo ? Theme.ink : Theme.faint))
+                        .disabled(!sketch.canRedo)
+                        .accessibilityLabel("Redo")
+                        .accessibilityHint("Brings back what Undo took back.")
                     ForEach(SketchRenderer.palette, id: \.self) { name in
                         let on = name == sketch.color
                         Button {
@@ -379,7 +391,7 @@ struct CanvasView: View {
                                 .accessibilityLabel("Edit label")
                         }
                     }
-                }
+                } }
             }
             .padding(12)
             .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
@@ -603,6 +615,7 @@ struct CanvasView: View {
         } message: {
             Text("Shows on this worktree's board.")
         }
+        .fullScreenCover(item: $marking) { picture in ImageMarksPage(link: link, item: picture) }
         .sheet(isPresented: $addingRunner) { RunnerSheet(link: link, worktree: worktree.path) }
         .alert("Label", isPresented: Binding(get: { labeling != nil }, set: { if !$0 { labeling = nil } })) {
             TextField("Text", text: $label)

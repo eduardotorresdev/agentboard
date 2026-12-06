@@ -46,6 +46,8 @@ extension HostLink {
         if postIts.contains(where: { $0.id == id }) {
             shown(BoardSay.removePostIt(id), as: "postItRemoved")
         } else if media.contains(where: { $0.id == id }) {
+            ImageMarks.forget(id)
+            imageMarks[id] = nil
             shown(BoardSay.removeImage(id), as: "imageRemoved")
         } else if fileTrees.contains(where: { $0.id == id }) {
             shown(BoardSay.removeFileTree(id), as: "fileTreeRemoved")

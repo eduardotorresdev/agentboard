@@ -299,17 +299,50 @@ struct SketchContext {
             guard let id = drafting, var item = live[id] else { return }
             if item.isStroke { item.points = SketchGeometry.simplified(item.points, epsilon: 0.5 / context.zoom) }
             guard let done = SketchGeometry.finished(item, zoom: context.zoom) else { return }
-            commit([], [done])
+            saved([], [done])
         case .move(_, let before, _):
             let after = before.map { live[$0.id] ?? $0 }
             // A tap only picks it.
             guard after != before else { return }
-            commit(before, after)
+            saved(before, after)
         case .label(let item, _):
             askText(item)
         case nil:
             break
         }
+    }
+
+    // MARK: Undo and redo
+
+    /// What was changed, newest last: how the touched items were and how they became. Undo sends the reverse change.
+    private var undos: [(before: [SketchItem], after: [SketchItem])] = []
+    private var redos: [(before: [SketchItem], after: [SketchItem])] = []
+    var canUndo: Bool { !undos.isEmpty }
+    var canRedo: Bool { !redos.isEmpty }
+
+    /// Saves a change and remembers it, so it can be undone; a new change ends what was undone.
+    func saved(_ before: [SketchItem], _ after: [SketchItem]) {
+        commit(before, after)
+        undos.append((before, after))
+        if undos.count > 50 { undos.removeFirst() }
+        redos = []
+    }
+
+    /// Takes back the last change: what it made goes, what it moved or removed comes back as it was.
+    func undo() {
+        guard let change = undos.popLast() else { return }
+        cancel()
+        selection = []
+        commit(change.after, change.before)
+        redos.append(change)
+    }
+
+    func redo() {
+        guard let change = redos.popLast() else { return }
+        cancel()
+        selection = []
+        commit(change.before, change.after)
+        undos.append(change)
     }
 
     /// Lets go of what the touch was doing without saving it.
@@ -324,14 +357,14 @@ struct SketchContext {
         color = name
         let before = context.items.filter { selection.contains($0.id) && $0.locked != true && $0.color != name }
         guard !before.isEmpty else { return }
-        commit(before, before.map { var item = $0; item.color = name; return item })
+        saved(before, before.map { var item = $0; item.color = name; return item })
     }
 
     func deleteSelection(_ context: SketchContext) {
         let gone = context.items.filter { selection.contains($0.id) && $0.locked != true }
         selection = []
         guard !gone.isEmpty else { return }
-        commit(gone, [])
+        saved(gone, [])
     }
 
     /// A new item of `kind` in the color in hand, on top.
