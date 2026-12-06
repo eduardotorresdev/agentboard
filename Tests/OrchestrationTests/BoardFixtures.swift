@@ -72,6 +72,29 @@ struct BoardFixtures {
     private static var bareFileTree: FileTreeRecord {
         FileTreeRecord(id: ids[6], worktree: "/work/tree", name: "Files 2", frame: CGRect(x: 0, y: 800, width: 1040, height: 680))
     }
+    private static var eventSource: EventSourceRecord {
+        let rule = EventRule(instruction: "Note “urgent” ones", action: .notify, windowStart: 540, windowEnd: 1080, perHour: 3)
+        var source = EventSourceRecord(id: ids[3], worktree: "/work/tree", name: "Inbox", frame: CGRect(x: 20, y: -300.5, width: 380, height: 340),
+                                       organization: ids[7], secret: "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw",
+                                       channels: [EventChannel(id: ids[4], key: "general", title: "General", rules: [ids[0]: rule])],
+                                       history: [EventLogEntry(date: date, channel: "General", summary: "lunch at noon?", deliveredTo: ["Ada"],
+                                                               error: "Bob isn't running; it gets the event once it is.")],
+                                       todayCount: 4)
+        source.url = "http://127.0.0.1:4242/hooks/00000004-abcd-4ef0-8a1b-000000000004"
+        source.rules = [ids[2]: EventRule()]
+        source.countDay = "2025-11-07"
+        source.lastEvent = date
+        source.lastError = "The signature doesn't match."
+        return source
+    }
+    private static var bareEventSource: EventSourceRecord {
+        EventSourceRecord(id: ids[5], worktree: "/work/tree", name: "Events", frame: CGRect(x: 0, y: 0, width: 380, height: 340))
+    }
+    private static var deletedEventSource: EventSourceRecord {
+        var source = EventSourceRecord(id: ids[6], worktree: "/work/tree", name: "Old", frame: .zero)
+        source.deleted = true
+        return source
+    }
     private static var lines: [Connection] {
         [Connection(id: ids[7], a: ids[0], b: ids[1], aSide: .right, bSide: .left), Connection(id: ids[8], a: ids[0], b: ids[3])]
     }
@@ -167,6 +190,11 @@ struct BoardFixtures {
             ("addFileTree", .addFileTree(Self.fileTree)),
             ("updateFileTree", .updateFileTree(Self.bareFileTree)),
             ("removeFileTree", .removeFileTree(ids[8])),
+            ("addEventSource", .addEventSource(Self.bareEventSource)),
+            ("updateEventSource", .updateEventSource(Self.eventSource)),
+            ("removeEventSource", .removeEventSource(ids[3])),
+            ("regenerateEventSecret", .regenerateEventSecret(ids[3])),
+            ("setEventRule", .setEventRule(source: ids[3], channel: ids[4], agent: ids[0], rule: EventRule(instruction: "Only the boss", perHour: 10))),
             ("setImageGroup", .setImageGroup(group)),
             ("setImageGroup_new", .setImageGroup(ImageGroup(id: ids[6], direction: .horizontal, members: [ids[5]]))),
             ("removeImageGroup", .removeImageGroup(ids[6])),
@@ -204,6 +232,9 @@ struct BoardFixtures {
             ("fileTreeAdded", .fileTreeAdded(Self.fileTree)),
             ("fileTreeUpdated", .fileTreeUpdated(Self.bareFileTree)),
             ("fileTreeRemoved", .fileTreeRemoved(ids[8])),
+            ("eventSourceAdded", .eventSourceAdded(Self.bareEventSource)),
+            ("eventSourceUpdated", .eventSourceUpdated(Self.eventSource)),
+            ("eventSourceRemoved", .eventSourceRemoved(ids[3])),
             ("imageGroups", .imageGroups([group])),
             ("sketch", .sketch(Self.stroke)),
             ("sketchesRemoved", .sketchesRemoved([ids[6]])),
@@ -237,7 +268,8 @@ struct BoardFixtures {
         }
         let state = BoardState(cards: [Self.agent, Self.runner, Self.plain], connections: Self.lines, runners: Self.runners,
                                postIts: [Self.postIt, Self.emptyPostIt], attention: Self.attention, images: [Self.image, Self.video],
-                               decisions: Self.decisions, elements: [element], fileTrees: [Self.fileTree, Self.bareFileTree], imageGroups: [group],
+                               decisions: Self.decisions, elements: [element], fileTrees: [Self.fileTree, Self.bareFileTree],
+                               eventSources: [Self.eventSource, Self.bareEventSource], imageGroups: [group],
                                sketches: [Self.stroke, Self.sketch])
         try write(state, "state")
         try write([Self.stroke, Self.sketch].map(LayoutTools.sketchLine), "layout_sketches")
@@ -283,6 +315,7 @@ struct BoardFixtures {
         for image in [Self.image, Self.video] { try database.saveImage(image) }
         for tree in [Self.fileTree, Self.bareFileTree] { try database.saveFileTree(tree) }
         for item in [Self.stroke, Self.sketch] { try database.saveSketch(item) }
+        for source in [Self.eventSource, Self.bareEventSource, Self.deletedEventSource] { try database.saveEventSource(source) }
         try database.saveConnections(Self.lines)
     }
 
@@ -300,6 +333,7 @@ struct BoardFixtures {
         #expect(try database.images() == [Self.image, Self.video])
         #expect(try database.fileTrees() == [Self.fileTree, Self.bareFileTree])
         #expect(try database.sketches() == [Self.stroke, Self.sketch])
+        #expect(try database.eventSources() == [Self.eventSource, Self.bareEventSource, Self.deletedEventSource])
         #expect(try database.connections() == Self.lines)
     }
 }

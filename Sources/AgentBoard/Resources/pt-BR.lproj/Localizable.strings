@@ -761,6 +761,10 @@
 "A local webhook: programs on this Mac post events to it, and its channels wake the agents you draw lines to." = "Um webhook local: programas neste Mac enviam eventos a ele, e seus canais acordam os agentes a que você liga linhas.";
 "New event source" = "Nova fonte de eventos";
 "Programs on this Mac post events to it; each event names a channel." = "Programas neste Mac enviam eventos a ela; cada evento indica um canal.";
+"A local webhook on the host: programs running on the host post events to it, and its channels wake the agents you draw lines to." = "Um webhook local no host: programas rodando no host enviam eventos a ele, e seus canais acordam os agentes a que você liga linhas.";
+"A local webhook on %@: programs running on %@ post events to it, and its channels wake the agents you draw lines to." = "Um webhook local em %@: programas rodando em %@ enviam eventos a ele, e seus canais acordam os agentes a que você liga linhas.";
+"Programs running on the host post events to it; each event names a channel." = "Programas rodando no host enviam eventos a ela; cada evento indica um canal.";
+"Programs running on %@ post events to it; each event names a channel." = "Programas rodando em %@ enviam eventos a ela; cada evento indica um canal.";
 "Events" = "Eventos";
 "%lld today" = "%lld hoje";
 "The last %lld events: their channel, when they came and which agents got them." = "Os últimos %lld eventos: o canal, quando chegaram e quais agentes os receberam.";

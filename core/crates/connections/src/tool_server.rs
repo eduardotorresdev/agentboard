@@ -23,6 +23,10 @@ pub enum RequestKind {
     Question,
     /// `ToolServer::ATTENTION_PATH`: an attention hook's input. Already answered; nothing to reply.
     Attention,
+    /// `ToolServer::HOOKS_PREFIX` + an event source's id: a webhook from a program on this
+    /// machine, unauthenticated here (the source checks its signature). `caller` is the source,
+    /// `headers` the request's; answer with `reply_hook`.
+    Hook,
 }
 
 /// One request from an authenticated element, handed to the server's handler. The agent's
@@ -32,6 +36,8 @@ pub struct Request {
     pub kind: RequestKind,
     /// The body as posted: JSON-RPC, or a hook's input.
     pub body: Vec<u8>,
+    /// The headers, lowercased, of a `Hook`; empty for the rest.
+    pub headers: HashMap<String, String>,
     reply: mpsc::Sender<Option<Vec<u8>>>,
 }
 
@@ -39,7 +45,7 @@ impl Request {
     /// A request and where its reply arrives, as the server makes them.
     pub fn new(caller: Uuid, kind: RequestKind, body: Vec<u8>) -> (Request, mpsc::Receiver<Option<Vec<u8>>>) {
         let (reply, answer) = mpsc::channel();
-        (Request { caller, kind, body, reply }, answer)
+        (Request { caller, kind, body, headers: HashMap::new(), reply }, answer)
     }
 
     /// Answers with a JSON body. None is "no answer": 202 for a JSON-RPC notification, `{}`
@@ -47,6 +53,21 @@ impl Request {
     pub fn reply(self, answer: Option<Vec<u8>>) {
         let _ = self.reply.send(answer);
     }
+
+    /// Answers a `Hook` with a status and headers, no body.
+    pub fn reply_hook(self, status: u16, headers: &[(&str, String)]) {
+        // Carried as `<status>\n<name>: <value>\n…`, read back by `hook_answer`.
+        let text = headers.iter().fold(status.to_string(), |text, (name, value)| format!("{text}\n{name}: {value}"));
+        self.reply(Some(text.into_bytes()));
+    }
+}
+
+/// A `reply_hook` answer: the status and headers; 500 when the owner dropped it.
+fn hook_answer(answer: Option<Vec<u8>>) -> (u16, Vec<(String, String)>) {
+    let text = String::from_utf8(answer.unwrap_or_default()).unwrap_or_default();
+    let mut lines = text.split('\n');
+    let status = lines.next().and_then(|status| status.parse().ok()).unwrap_or(500);
+    (status, lines.filter_map(|line| line.split_once(": ")).map(|(name, value)| (name.to_string(), value.to_string())).collect())
 }
 
 /// Called on a connection's thread for each request: pass it to the thread that owns the board
@@ -103,6 +124,9 @@ impl ToolServer {
     pub const QUESTION_PATH: &'static str = "/mcp/question";
     /// Where an agent's hooks post that it waits on the developer, or works again.
     pub const ATTENTION_PATH: &'static str = "/mcp/attention";
+    /// Where event sources' webhooks are posted, followed by the source's id.
+    pub const HOOKS_PREFIX: &'static str = "/hooks/";
+    pub const MAXIMUM_HOOK_BODY: usize = 256 * 1024;
 
     /// A stream with nothing on it this long is sent a comment, or clients time it out.
     const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(25);
@@ -269,6 +293,23 @@ fn reply(stream: &mut TcpStream, status: u16, reason: &str, headers: &[(&str, &s
 
 const JSON: [(&str, &str); 1] = [("Content-Type", "application/json")];
 
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        202 => "Accepted",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        410 => "Gone",
+        413 => "Content Too Large",
+        415 => "Unsupported Media Type",
+        429 => "Too Many Requests",
+        _ => "Error",
+    }
+}
+
 impl Shared {
     fn caller(&self, authorization: Option<&String>) -> Option<Uuid> {
         let authorization = authorization?;
@@ -311,6 +352,15 @@ impl Shared {
                 Parsed::Request { method, path, headers, body } => (method, path, headers, body),
             };
             let close = headers.get("connection").is_some_and(|value| value.eq_ignore_ascii_case("close")) || peer_closed;
+            if let Some(source) = path.strip_prefix(ToolServer::HOOKS_PREFIX) {
+                let (status, extra) = self.hook(&method, source, headers, body);
+                let extra: Vec<(&str, &str)> = extra.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
+                reply(stream, status, reason(status), &extra, b"", close)?;
+                if close {
+                    return Ok(());
+                }
+                continue;
+            }
             let kind = match path.as_str() {
                 ToolServer::PATH => Some(RequestKind::Rpc),
                 ToolServer::CONTEXT_PATH => Some(RequestKind::Context),
@@ -349,6 +399,28 @@ impl Shared {
                 return Ok(());
             }
         }
+    }
+
+    /// An event source's webhook. Never any Access-Control-* header: a browser page can't
+    /// preflight (OPTIONS is refused), and one that posts anyway sends an Origin, refused too.
+    fn hook(&self, method: &str, source: &str, headers: HashMap<String, String>, body: Vec<u8>) -> (u16, Vec<(String, String)>) {
+        if method != "POST" {
+            return (405, vec![("Allow".into(), "POST".into())]);
+        }
+        if body.len() > ToolServer::MAXIMUM_HOOK_BODY {
+            return (413, Vec::new());
+        }
+        if headers.contains_key("origin") {
+            return (403, Vec::new());
+        }
+        if !headers.get("content-type").is_some_and(|kind| kind.to_lowercase().starts_with("application/json")) {
+            return (415, Vec::new());
+        }
+        let Some(source) = Uuid::parse(source) else { return (404, Vec::new()) };
+        let (mut request, answer) = Request::new(source, RequestKind::Hook, body);
+        request.headers = headers;
+        (self.handler)(request);
+        hook_answer(answer.recv().ok().flatten())
     }
 
     /// Answers with an event stream that stays open: the head now, events as they come. Nothing
@@ -404,6 +476,15 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hook_answer_carries_its_status_and_headers() {
+        let (request, answer) = Request::new(Uuid::new(), RequestKind::Hook, Vec::new());
+        request.reply_hook(429, &[("Retry-After", "12".into())]);
+        assert_eq!(hook_answer(answer.recv().unwrap()), (429, vec![("Retry-After".to_string(), "12".to_string())]));
+        // Dropped unanswered.
+        assert_eq!(hook_answer(None), (500, Vec::new()));
+    }
 
     #[test]
     fn parses_requests_one_at_a_time() {

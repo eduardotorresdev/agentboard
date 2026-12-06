@@ -16,6 +16,7 @@ use runtime::Data;
 use crate::attention::AttentionRequest;
 use crate::cards::{AgentRecord, ElementInfo};
 use crate::decision::{Answer, Decision};
+use crate::event_source::{EventRule, EventSourceRecord};
 use crate::file_tree::FileTreeRecord;
 use crate::image_card::ImageRecord;
 use crate::image_group::ImageGroup;
@@ -73,6 +74,16 @@ pub enum BoardRequest {
     /// Its name or frame changed.
     UpdateFileTree(Unlabelled<FileTreeRecord>),
     RemoveFileTree(Unlabelled<Uuid>),
+    /// A new event source; the core makes its secret and sends it back with `eventSourceAdded`.
+    AddEventSource(Unlabelled<EventSourceRecord>),
+    /// Its name or frame changed.
+    UpdateEventSource(Unlabelled<EventSourceRecord>),
+    /// Deletes it: its URL answers 410 from then on.
+    RemoveEventSource(Unlabelled<Uuid>),
+    /// A new secret; the old one stops working at once.
+    RegenerateEventSecret(Unlabelled<Uuid>),
+    /// The rule of the line from a source's channel (or the source itself) to an agent.
+    SetEventRule { source: Uuid, channel: Uuid, agent: Uuid, rule: EventRule },
     /// The developer dealt with the agent's attention request.
     DismissAttention(Unlabelled<Uuid>),
     /// The developer answered the questions the agent asked, keyed by question text; none
@@ -154,6 +165,11 @@ pub enum BoardEvent {
     FileTreeAdded(Unlabelled<FileTreeRecord>),
     FileTreeUpdated(Unlabelled<FileTreeRecord>),
     FileTreeRemoved(Unlabelled<Uuid>),
+    /// Sent to every board, the one that added it too: only the core knows its secret.
+    EventSourceAdded(Unlabelled<EventSourceRecord>),
+    /// Its name, frame, channels, rules, history or secret changed.
+    EventSourceUpdated(Unlabelled<EventSourceRecord>),
+    EventSourceRemoved(Unlabelled<Uuid>),
     /// Every attention request, oldest first, after any change.
     Attention(Unlabelled<Vec<AttentionRequest>>),
     /// How many messages wait for the user to finish the line they typed in agent `id`'s terminal.
@@ -380,10 +396,9 @@ pub struct BoardState {
     /// The file tree cards; none from a core that predates them (the board then keeps its own).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_trees: Option<Vec<FileTreeRecord>>,
-    /// The event sources (local webhooks); none from a core that predates them.
-    /// shortcut: kept as raw JSON because this core doesn't run event sources yet; type it when it does.
+    /// The event sources (local webhooks), deleted ones left out; none from a core that predates them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub event_sources: Option<Vec<serde_json::Value>>,
+    pub event_sources: Option<Vec<EventSourceRecord>>,
     /// The organizational groups of images; none when there are none or from a core that predates them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_groups: Option<Vec<ImageGroup>>,
@@ -481,6 +496,8 @@ impl BoardRequest {
             Self::UpdateImage(record) => named(&mut record.value.name, ""),
             Self::AddFileTree(record) => named(&mut record.value.name, "Files"),
             Self::UpdateFileTree(record) => named(&mut record.value.name, ""),
+            Self::AddEventSource(record) => named(&mut record.value.name, "Events"),
+            Self::UpdateEventSource(record) => named(&mut record.value.name, ""),
             Self::Elements(list) => list.value.iter_mut().for_each(|info| info.name = BoardName::named(&info.name, &info.kind)),
             _ => {}
         }
@@ -553,7 +570,7 @@ pub(crate) mod size {
 }
 
 /// A Swift dictionary keyed by `UUID`: an array alternating key and value.
-mod uuid_keyed {
+pub(crate) mod uuid_keyed {
     use std::collections::HashMap;
 
     use connections::Uuid;
