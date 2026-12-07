@@ -209,8 +209,12 @@ public struct ClaudeCode: AgentProvider {
     /// Drops markers inherited when the app itself was launched from Claude Code, so the child
     /// behaves like a top-level session (child sessions don't save transcripts, which would
     /// make them impossible to resume).
+    /// Fullscreen is forced here too: `tui` in the settings yields to Claude's crash canary,
+    /// which turns fullscreen (and with it the mouse, so wheel scrolling) off for good on a
+    /// machine where a launch was killed before it settled; this variable outranks the canary.
     public func environment(_ base: [String: String]) -> [String: String] {
         base.filter { !$0.key.hasPrefix("CLAUDE_CODE") && $0.key != "CLAUDECODE" }
+            .merging(["CLAUDE_CODE_NO_FLICKER": "1"]) { $1 }
     }
 
     /// Claude Code writes each conversation to ~/.claude/projects/<escaped cwd>/<session>.jsonl
