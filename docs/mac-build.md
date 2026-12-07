@@ -1,0 +1,184 @@
+# Mac build
+
+An agent on any host (Linux, Windows) builds, tests, archives and signs Apple targets on a Mac
+signed in to the same account, then ships them from its own host. The Mac side is deterministic:
+no agent, no model, no free shell. Each stage is its own intent that turns fields into one fixed
+command, runs it, and answers.
+
+## Stages
+
+Separate processes, each with its own tool call, queue entry, log and result. A later stage takes
+an earlier stage's output by id, never by rebuilding.
+
+| Stage | Where | Does | Needs | Output |
+|---|---|---|---|---|
+| `build` | Mac | compiles for device or macOS, unsigned | Xcode | `build id`, diagnostics |
+| `test` | Mac | every test target of the scheme: unit, integration, UI (XCUITest) | Xcode, hidden simulator | failing tests, screenshots of UI failures |
+| `archive` | Mac | Release `.xcarchive`, unsigned | Xcode | `archive id` |
+| `sign` | Mac | exports a signed `.ipa` (or `.app`) from an archive | the App Store Connect key | `ipa id` |
+| `upload` | host | sends a signed `.ipa` to App Store Connect / TestFlight | App Store Connect API key | build number, processing state |
+| `submit` | host | puts an uploaded build on a version and sends it to review | App Store Connect API key | review state |
+
+Usual order: `test` on every change, `archive` → `sign` → `upload` → `submit` for a release.
+`build` alone is the fast "does it compile" check. Dependencies (Swift packages, CocoaPods) resolve
+inside `build`/`test`/`archive`, cached per slot; they are not a stage.
+
+## Path of a call
+
+```
+agent (host)            host core                  Mac app (board)            Mac core
+  mac_build ──tool──▶ MacBuildRelay ──relay──▶ MacBuildTools.swift ──intent──▶ build.run
+                                                      ◀── progress (log lines) ──
+  ◀──────────── reply: exit, diagnostics, artifacts ───────────────────────────
+```
+
+- The Mac tools are listed by every core and run by the board, exactly like the simulator tools:
+  `core/crates/orchestration/src/mac_build_relay.rs` copies `simulator_relay.rs`
+  (`call` → `turn.relay`). With no Mac board open the call fails with "No Mac is open to build on."
+- The Mac app handles them in `Sources/AgentBoard/MacBuild/MacBuildTools.swift` (like
+  `SimulatorTools.swift`): it checks the settings and the queue, then sends the intents below to
+  its own core over the bus.
+- The Mac core does the work in `intents.rs` (`build.*`), with the same progress/answer framing
+  as `worktree.create` (docs/bus.md, "Intents").
+- `upload` and `submit` are intents of the caller's own host core (`release.*`); no Mac involved.
+
+## Tools (agent side)
+
+| Tool | Arguments | Result |
+|---|---|---|
+| `mac_build` | `action`: build, test, archive; `scheme`; `project?` or `workspace?` (path in the repo; found when only one); `destination?` (device, macos; device by default; `test` uses the hidden simulator unless macos); `configuration?` (Debug; Release for archive) | `id`, `exit`, `diagnostics[]`, `tests[]`, `artifacts[]`, `command`, `state` |
+| `mac_sign` | `archive` (an archive id); `method`: development, ad-hoc, app-store | `id`, `exit`, `artifacts[]` (the `.ipa`) |
+| `mac_build_status` | `id?` | queue position or running, last 200 log lines |
+| `mac_build_cancel` | `id` | — |
+| `app_store_upload` | `ipa` (an ipa id or a path in the worktree) | build number, processing state |
+| `app_store_submit` | `version`, `build` | review state |
+
+Each call blocks until its stage ends (like `browser_wait`) and streams log lines to the agent's
+card as progress. The agent never sends a command line.
+
+## What the host core puts in a source request
+
+The host core builds the source part itself, from the caller's worktree, so the agent can't lie
+about it:
+
+- `remote`: `git remote get-url origin`
+- `base`: the newest commit of `HEAD` that is on `origin` (`git merge-base HEAD @{upstream}`,
+  else `HEAD` if pushed). If none, the call fails with "Push the branch first."
+- `patch`: `git diff --binary <base>` plus untracked files (`git add -N` on a temporary index,
+  never the real one). Capped at 50 MB; above that the call fails.
+- `state`: sha256 of base + patch. It is the build's identity in logs and in the answer.
+
+## Intents (Mac core)
+
+```
+build.run     {id, remote, base, patch, state, action, scheme, project?, workspace?,
+               destination, configuration}
+              progress {"step":"sync"|"build"|"test"|"collect", "line":"…"}
+              ok {exit, diagnostics:[{file,line,column,severity,message}],
+                  tests:[{name,file,line,message,screenshot?}], artifacts:[{id,kind,path,size}], command}
+build.sign    {id, archive, method}
+              ok {exit, artifacts:[{id,kind:"ipa",path,size}], command, identity, profiles}
+build.cancel  {id}
+```
+
+### `build.run`, always the same steps
+
+1. **Mirror**: `<data>/build-mirrors/<sha256(remote)>/` holds a bare clone; each run gets a
+   worktree `<mirror>/slots/<n>` (one per parallel slot, reused). `git fetch origin <base>`,
+   `git checkout --force --detach <base>`, `git clean -ffdx -e DerivedData`, `git apply --binary`.
+   A patch that doesn't apply ends the run with code `patch` and git's message. Nothing is retried.
+2. **Command**: built from fields only, as an argument array (no shell):
+   `xcodebuild <action> -scheme S [-project P | -workspace W] -configuration C -destination D
+   -derivedDataPath <mirror>/DerivedData/<slot> -resultBundlePath <out>/result.xcresult
+   [-archivePath <out>/App.xcarchive]`.
+   - `scheme`, `project` and `workspace` must match `[A-Za-z0-9 ._/-]+`; a path must stay inside
+     the slot.
+   - `destination`: device → `generic/platform=iOS`, macos → `platform=macOS`, and for `test` on
+     iOS → `id=<udid>` of a hidden simulator the Mac core keeps per slot
+     (`xcrun simctl create agentboard-test-<slot>`, newest iPhone runtime, made once, booted by
+     `xcodebuild` and shut down after; it never shows on the board).
+   - Signing is off in this intent: `CODE_SIGNING_ALLOWED=NO` for device, macos and archive;
+     ad hoc (`CODE_SIGN_IDENTITY=-`) for the simulator. No account or certificate is touched, so
+     compiling and testing never wait on signing.
+3. **Run** inside the sandbox (`sandbox.rs`, same profile as agents, write access only to the
+   slot, its DerivedData and `<out>`). Each output line goes out as progress.
+4. **Collect** from `xcrun xcresulttool get --format json` on the result bundle: diagnostics, and
+   for `test` each failing test (name, file, line, message; a UI test also gets the screenshot
+   the xcresult attached at the failure). Paths are made relative to the repo root so the host
+   maps them onto its worktree. Outputs stay in `<data>/build-outputs/<id>/` (kept 24 h; archives
+   7 days) and travel to the host by `fs.read` when asked (into the caller's worktree under
+   `.build-mac/`).
+
+### `build.sign`
+
+`xcodebuild -exportArchive -archivePath <archive> -exportPath <out> -exportOptionsPlist <plist>
+-allowProvisioningUpdates -authenticationKeyPath <key.p8> -authenticationKeyID <id>
+-authenticationKeyIssuerID <issuer>`, where the plist is generated from `method` and the team
+(`signingStyle: automatic`). With the App Store Connect key Xcode signs with cloud-managed
+certificates and creates or refreshes the profiles itself: no certificate in the keychain and no
+Apple ID in Xcode. The key file is written to a 0600 temp file for the call and deleted after.
+`sign` takes no source and touches no slot, so it never waits for a build slot. The answer names
+the identity and profiles used.
+
+Same request + same Xcode → same command. Every answer carries `command`, `state` (or the
+archive it came from) and the Xcode version.
+
+## Settings (Mac app)
+
+Settings → Mac build, stored in `AppDefaults`:
+
+| Setting | Values | Default |
+|---|---|---|
+| Accept builds from other machines | on / off | off |
+| Limit | per machine / per repository | per machine |
+| Parallel builds | 1–5 per machine, or 1–3 per repository | 1 |
+| Allow signing | on / off | off |
+
+Each option gets one short line of what it does. With "per repository" the machine still never
+runs more than 5 at once. `sign` refuses with "Signing is off on this Mac." until allowed.
+
+## Queue
+
+- Lives in the Mac app (`MacBuildQueue`, a plain store, unit-tested). FIFO; a `build.run` waits
+  while its limit (machine or repository, by `remote`) is full. Slots map 1:1 to mirror
+  worktrees, so two parallel runs of one repo never share a folder, DerivedData or simulator.
+  `sign` has its own lane of one.
+- Cancel kills the process group; a call whose agent goes away is cancelled.
+- Requests are accepted only from hosts of the signed-in account (the bus already authenticates
+  them) and only while the setting is on; otherwise the answer is "Builds from other machines are
+  off on this Mac."
+
+## Release (host)
+
+| Intent | Does | With |
+|---|---|---|
+| `release.upload` | uploads a signed `.ipa` to App Store Connect / TestFlight, waits for processing | App Store Connect API key (`.p8`): the API's build upload, or `iTMSTransporter` |
+| `release.submit` | sets the build on a version and sends it to review | App Store Connect API |
+
+## Credentials
+
+One credential for everything: an **App Store Connect API key** (`.p8`, key id, issuer id, team
+id), role Admin (needed for cloud-managed signing certificates). The user creates it once at
+App Store Connect → Users and Access → Integrations, and adds it in the app's settings
+(Settings → Apple Developer). It is stored in the vault (`core/crates/host/src/vault.rs`), which
+already syncs to every host of the account, so the Mac signs with it and the host uploads and
+submits with it. Never in a request, a log or an agent's context; never in the sandbox.
+
+A stage that needs the key and finds none fails with "Add an App Store Connect key in Settings."
+
+## Tests (logic only)
+
+- Rust: source request building (base/patch/state from a temp repo), argument validation and the
+  command arrays per stage, `git apply` failure → `patch` code, xcresult JSON → diagnostics and
+  failing tests (fixtures), export options plist per method, upload request against a fake API.
+- Swift: `MacBuildQueue` limits (per machine, per repository, the 5 cap), the sign lane, cancel,
+  settings off.
+- By hand: a host worktree builds and tests this repo's iOS target on the Mac, gets a failure
+  mapped to its own file, then archives, signs and uploads to TestFlight.
+
+## Phases
+
+0. This document.
+1. Incremental patches against the slot's last state; a `pipeline` tool that chains
+   test → archive → sign → upload and stops at the first failure.
+2. Several Macs (pick the one with a free slot), cache by branch.
