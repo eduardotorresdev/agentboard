@@ -925,6 +925,7 @@ struct WorktreesView: View {
                         }
                     }
                     Computers(account: account, link: link).padding(.top, 14)
+                    HostSkillsSync(link: link).padding(.top, 14)
                 }
             }
             .padding(16)
