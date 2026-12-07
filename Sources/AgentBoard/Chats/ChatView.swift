@@ -361,7 +361,8 @@ struct MarkdownBlocks: View {
     let mine: Bool
 
     enum Block: Hashable {
-        case heading(String), paragraph(String), bullet(String, marker: String), quote(String), code(String)
+        case heading(String), paragraph(String), bullet(String, marker: String, depth: Int = 0), quote(String), code(String)
+        case table([[String]])
     }
 
     var body: some View {
@@ -389,8 +390,8 @@ struct MarkdownBlocks: View {
                 part.font = .system(size: Theme.Font.readingSize, weight: .bold)
             case .paragraph(let line):
                 part = inline(line)
-            case .bullet(let line, let marker):
-                var mark = AttributedString(marker + " ")
+            case .bullet(let line, let marker, let depth):
+                var mark = AttributedString(String(repeating: "    ", count: depth) + marker + " ")
                 mark.foregroundColor = mine ? Theme.onAccent : Theme.inkMuted
                 part = mark + inline(line)
             case .quote(let line):
@@ -401,6 +402,8 @@ struct MarkdownBlocks: View {
                 part.font = .system(size: Theme.Font.bodySize, design: .monospaced)
                 part.foregroundColor = Theme.ink
                 part.backgroundColor = Theme.surface
+            case .table(let rows):
+                part = table(rows, mine: mine)
             }
             out += part
             last = block
@@ -409,10 +412,11 @@ struct MarkdownBlocks: View {
     }
 
     static func blocks(_ text: String) -> [Block] {
-        var blocks: [Block] = [], paragraph: [String] = [], code: [String]?
+        var blocks: [Block] = [], paragraph: [String] = [], code: [String]?, rows: [[String]] = []
         func flush() {
             if !paragraph.isEmpty { blocks.append(.paragraph(paragraph.joined(separator: "\n"))) }
-            paragraph = []
+            if !rows.isEmpty { blocks.append(.table(rows)) }
+            paragraph = []; rows = []
         }
         for raw in text.components(separatedBy: "\n") {
             let line = raw.trimmingCharacters(in: .whitespaces)
@@ -422,16 +426,32 @@ struct MarkdownBlocks: View {
             }
             if code != nil { code?.append(raw); continue }
             if line.isEmpty { flush(); continue }
+            let depth = raw.prefix { $0 == " " || $0 == "\t" }.reduce(0) { $0 + ($1 == "\t" ? 4 : 1) } / 2
+            if line.hasPrefix("|") {
+                if !paragraph.isEmpty { flush() }
+                let cells = line.trimmingCharacters(in: CharacterSet(charactersIn: "|")).components(separatedBy: "|")
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                // The |---|:--:| row under the header only sets alignment.
+                if !cells.allSatisfy({ !$0.isEmpty && $0.allSatisfy("-:".contains) }) { rows.append(cells) }
+                continue
+            }
+            if !rows.isEmpty { flush() }
+            if line.count >= 3, let first = line.first, "-*_".contains(first), line.allSatisfy({ $0 == first || $0 == " " }) {
+                flush()
+                continue
+            }
             if line.hasPrefix("#") {
                 flush()
                 blocks.append(.heading(String(line.drop { $0 == "#" }).trimmingCharacters(in: .whitespaces)))
             } else if let rest = ["- ", "* ", "+ "].first(where: line.hasPrefix).map({ _ in String(line.dropFirst(2)) }) {
                 flush()
-                blocks.append(.bullet(rest, marker: "•"))
+                if rest.hasPrefix("[ ] ") { blocks.append(.bullet(String(rest.dropFirst(4)), marker: "☐", depth: depth)) }
+                else if rest.lowercased().hasPrefix("[x] ") { blocks.append(.bullet(String(rest.dropFirst(4)), marker: "☑", depth: depth)) }
+                else { blocks.append(.bullet(rest, marker: depth == 0 ? "•" : "◦", depth: depth)) }
             } else if let dot = line.firstIndex(of: "."), line[..<dot].allSatisfy(\.isNumber), !line[..<dot].isEmpty,
                       line[line.index(after: dot)...].hasPrefix(" ") {
                 flush()
-                blocks.append(.bullet(String(line[line.index(dot, offsetBy: 2)...]), marker: String(line[...dot])))
+                blocks.append(.bullet(String(line[line.index(dot, offsetBy: 2)...]), marker: String(line[...dot]), depth: depth))
             } else if line.hasPrefix(">") {
                 flush()
                 blocks.append(.quote(String(line.dropFirst()).trimmingCharacters(in: .whitespaces)))
@@ -444,10 +464,31 @@ struct MarkdownBlocks: View {
         return blocks
     }
 
+    /// A table as monospaced columns padded to their widest cell, the header in bold.
+    static func table(_ rows: [[String]], mine: Bool) -> AttributedString {
+        let cells = rows.map { $0.map(inline) }
+        let columns = cells.map(\.count).max() ?? 0
+        let widths = (0..<columns).map { c in cells.map { $0.indices.contains(c) ? $0[c].characters.count : 0 }.max() ?? 0 }
+        var out = AttributedString()
+        for (r, row) in cells.enumerated() {
+            if r > 0 { out += AttributedString("\n") }
+            for c in 0..<columns {
+                var cell = row.indices.contains(c) ? row[c] : AttributedString()
+                cell += AttributedString(String(repeating: " ", count: widths[c] - cell.characters.count + (c < columns - 1 ? 3 : 0)))
+                cell.font = .system(size: Theme.Font.bodySize, weight: r == 0 && rows.count > 1 ? .bold : .regular, design: .monospaced)
+                out += cell
+            }
+        }
+        return out
+    }
+
     /// Inline markdown, with bare web addresses made links too.
     static func inline(_ text: String) -> AttributedString {
         var result = (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
             ?? AttributedString(text)
+        for run in result.runs where run.inlinePresentationIntent?.contains(.code) == true {
+            result[run.range].font = .system(size: Theme.Font.bodySize, design: .monospaced)
+        }
         let plain = String(result.characters)
         guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else { return result }
         for match in detector.matches(in: plain, range: NSRange(plain.startIndex..., in: plain)) {

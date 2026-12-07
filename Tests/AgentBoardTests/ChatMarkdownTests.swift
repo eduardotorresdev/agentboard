@@ -10,6 +10,15 @@ final class ChatMarkdownTests: XCTestCase {
         ])
     }
 
+    func testBlocksReadTablesChecklistsNestingAndRules() {
+        let text = "| a | b |\n|---|:-:|\n| 1 | 2 |\n---\n- [ ] todo\n  - [x] done\n  - sub"
+        XCTAssertEqual(MarkdownBlocks.blocks(text), [
+            .table([["a", "b"], ["1", "2"]]),
+            .bullet("todo", marker: "☐"), .bullet("done", marker: "☑", depth: 1), .bullet("sub", marker: "◦", depth: 1),
+        ])
+        XCTAssertEqual(String(MarkdownBlocks.table([["a", "bb"], ["ccc", "d"]], mine: false).characters), "a     bb\nccc   d ")
+    }
+
     func testLocalFilesFindsEscapedPathsAndDropsMissingOnes() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("chat files \(UUID())")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
