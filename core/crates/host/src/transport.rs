@@ -27,10 +27,14 @@ impl Transport for Tailscale {
     }
 
     fn advertise(&self) -> Option<Value> {
-        let output = Command::new("tailscale").args(["status", "--json"]).output().ok()?;
+        // An app opened from Finder gets launchd's PATH, without the CLI's usual places.
+        let output = TAILSCALE.iter().find_map(|program| Command::new(program).args(["status", "--json"]).output().ok())?;
         advertised(&serde_json::from_slice(&output.stdout).ok()?, self.port)
     }
 }
+
+/// Where the Tailscale CLI may be: on PATH, then where macOS installs put it.
+const TAILSCALE: [&str; 4] = ["tailscale", "/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"];
 
 /// `{"addresses": [...], "dns_name": ...}` from `tailscale status --json`, while it is running.
 pub fn advertised(status: &Value, port: u16) -> Option<Value> {
