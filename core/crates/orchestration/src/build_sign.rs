@@ -12,9 +12,11 @@ use serde_json::Value;
 
 use crate::board_protocol::{BuildArtifact, IntentArgs, IntentError, IntentProgress, IntentResult};
 
-/// Where the vault puts the key on every host (`agentboard vault pull` writes only under
-/// `~/.claude/`), and where the Mac app writes it when the user adds it in Settings.
-const KEY_FILE: &str = ".claude/app-store-connect.json";
+/// On a host: where the vault puts the key, inside the data folder, which agents' sandboxes hide.
+pub const KEY_FILE: &str = "secrets/app-store-connect.json";
+/// On the Mac: the Keychain item the app saves the key in (a generic password).
+pub const KEYCHAIN_SERVICE: &str = "AgentBoard App Store Connect";
+pub const KEYCHAIN_ACCOUNT: &str = "app-store-connect";
 const NO_KEY: &str = "Add an App Store Connect key in Settings.";
 
 #[derive(Deserialize)]
@@ -82,9 +84,19 @@ pub fn command(archive: &Path, export: &Path, plist: &Path, key_path: &Path, key
     ]
 }
 
-pub fn load_key(home: &Path) -> Result<AppStoreKey, IntentError> {
-    let text = fs::read_to_string(home.join(KEY_FILE)).map_err(|_| failed(NO_KEY))?;
-    let key: AppStoreKey = serde_json::from_str(&text).map_err(|_| failed(NO_KEY))?;
+/// The key: from the Keychain on macOS, from `<data folder>/secrets/` elsewhere.
+pub fn load_key(data_folder: &Path) -> Result<AppStoreKey, IntentError> {
+    let text = if cfg!(target_os = "macos") {
+        let output = Command::new("security").args(["find-generic-password", "-w", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT]).output().map_err(|_| failed(NO_KEY))?;
+        output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned()).ok_or_else(|| failed(NO_KEY))?
+    } else {
+        fs::read_to_string(data_folder.join(KEY_FILE)).map_err(|_| failed(NO_KEY))?
+    };
+    parse_key(&text)
+}
+
+fn parse_key(text: &str) -> Result<AppStoreKey, IntentError> {
+    let key: AppStoreKey = serde_json::from_str(text.trim()).map_err(|_| failed(NO_KEY))?;
     let blank = [&key.key_id, &key.issuer_id, &key.team_id, &key.p8].iter().any(|part| part.trim().is_empty());
     if blank {
         return Err(failed(NO_KEY));
@@ -111,7 +123,7 @@ impl Drop for TempFile {
     }
 }
 
-pub fn perform(args: &IntentArgs, home: &Path, data_folder: &Path, progress: &dyn Fn(IntentProgress)) -> Result<IntentResult, IntentError> {
+pub fn perform(args: &IntentArgs, data_folder: &Path, progress: &dyn Fn(IntentProgress)) -> Result<IntentResult, IntentError> {
     let id = checked_id(&args.id, "id")?;
     let archive_id = checked_id(&args.archive, "archive")?;
     let given = args.method.as_deref().unwrap_or_default();
@@ -121,7 +133,7 @@ pub fn perform(args: &IntentArgs, home: &Path, data_folder: &Path, progress: &dy
     if !archive.is_dir() {
         return Err(invalid(format!("No archive “{archive_id}” on this Mac.")));
     }
-    let key = load_key(home)?;
+    let key = load_key(data_folder)?;
     let export = outputs.join(id);
     fs::create_dir_all(&export).map_err(|error| failed(format!("Could not make {}: {error}", export.display())))?;
 
@@ -228,14 +240,26 @@ mod tests {
     }
 
     #[test]
-    fn build_sign_missing_key_asks_for_one() {
-        let root = folder("nokey");
-        let args = IntentArgs { id: Some("s1".into()), archive: Some("a1".into()), method: Some("app-store".into()), ..Default::default() };
-        let error = perform(&args, &root, &root, &|_| {}).unwrap_err();
-        assert_eq!(error.message, NO_KEY);
-        fs::create_dir_all(root.join(".claude")).unwrap();
-        fs::write(root.join(KEY_FILE), r#"{"keyId":"","issuerId":"i","teamId":"t","p8":"p"}"#).unwrap();
-        assert_eq!(perform(&args, &root, &root, &|_| {}).unwrap_err().message, NO_KEY);
+    fn build_sign_missing_or_blank_key_asks_for_one() {
+        assert_eq!(parse_key("").err().unwrap().message, NO_KEY);
+        assert_eq!(parse_key(r#"{"keyId":"","issuerId":"i","teamId":"t","p8":"p"}"#).err().unwrap().message, NO_KEY);
+        assert_eq!(parse_key("{\"keyId\":\"k\",\"issuerId\":\"i\",\"teamId\":\"t\",\"p8\":\"p\"}\n").unwrap().key_id, "k");
+    }
+
+    #[test]
+    fn build_sign_key_lives_outside_agent_reach() {
+        assert_eq!(KEY_FILE, "secrets/app-store-connect.json");
+        assert!(!KEY_FILE.contains(".claude"));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn build_sign_host_reads_the_key_from_the_data_folder() {
+        let root = folder("hostkey");
+        assert_eq!(load_key(&root).err().unwrap().message, NO_KEY);
+        fs::create_dir_all(root.join("secrets")).unwrap();
+        fs::write(root.join(KEY_FILE), r#"{"keyId":"k","issuerId":"i","teamId":"t","p8":"p"}"#).unwrap();
+        assert_eq!(load_key(&root).unwrap().key_id, "k");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -244,7 +268,7 @@ mod tests {
         let root = folder("ids");
         for (id, archive) in [("s1", "../a1"), ("../x", "a1"), ("s1", "a/1"), ("", "a1")] {
             let args = IntentArgs { id: Some(id.into()), archive: Some(archive.into()), method: Some("app-store".into()), ..Default::default() };
-            assert_eq!(perform(&args, &root, &root, &|_| {}).unwrap_err().code, "invalid", "{id} {archive}");
+            assert_eq!(perform(&args, &root, &|_| {}).unwrap_err().code, "invalid", "{id} {archive}");
         }
         let _ = fs::remove_dir_all(&root);
     }

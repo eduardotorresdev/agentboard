@@ -50,7 +50,7 @@ fn source_capped(worktree: &Path, cap: usize) -> Result<Source, String> {
     if Path::new(&real_index).exists() {
         std::fs::copy(&real_index, &temp).map_err(|error| format!("Couldn't copy the index: {error}"))?;
     }
-    let patch = git(worktree, &["add", "-N", "--", "."], Some(&temp)).and_then(|_| git(worktree, &["diff", "--binary", &base], Some(&temp)));
+    let patch = git(worktree, &["add", "-N", "--", ".", ":!.build-mac"], Some(&temp)).and_then(|_| git(worktree, &["diff", "--binary", &base, "--", ".", ":!.build-mac"], Some(&temp)));
     let _ = std::fs::remove_file(&temp);
     let patch = patch?;
     if patch.len() > cap {
@@ -98,12 +98,15 @@ mod tests {
 
         std::fs::write(work.join("a.txt"), "two\n").unwrap();
         std::fs::write(work.join("new.txt"), "fresh\n").unwrap();
+        std::fs::create_dir_all(work.join(".build-mac/s1")).unwrap();
+        std::fs::write(work.join(".build-mac/s1/App.ipa"), "fetched").unwrap();
         let index_before = std::fs::read(work.join(".git/index")).unwrap();
         let changed = source(&work).unwrap();
         assert!(changed.patch.contains("+two") && changed.patch.contains("new.txt") && changed.patch.contains("+fresh"));
+        assert!(!changed.patch.contains(".build-mac"), "artifacts fetched from the Mac never travel back");
         assert_ne!(changed.state, clean.state);
         assert_eq!(std::fs::read(work.join(".git/index")).unwrap(), index_before, "the real index is untouched");
-        assert_eq!(line(&work, &["status", "--porcelain"]).unwrap(), "M a.txt\n?? new.txt".to_string());
+        assert_eq!(line(&work, &["status", "--porcelain"]).unwrap(), "M a.txt\n?? .build-mac/\n?? new.txt".to_string());
         let _ = std::fs::remove_dir_all(root);
     }
 

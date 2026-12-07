@@ -76,13 +76,44 @@ final class MacBuildTools {
         defer { Self.resume(Self.queue.finish(id)) }
         do {
             // shortcut: progress lines land in the queue's log (mac_build_status), not on the caller's card; the relay has no progress frame yet.
-            let result = try await local.ask(intent, args, patience: 600) { progress in
+            // Patience restarts with every log line: a long archive or UI test runs as long as it
+            // talks; ten silent minutes end it. The host core's relay waits for this answer with
+            // no clock of its own.
+            let result = try await local.ask(intent, args, patience: Self.silence) { progress in
                 if let line = progress.line { Self.queue.append(line, to: id) }
             }
-            return .text(Self.answer(id, result))
+            guard let worktree = agents.record(caller)?.worktree else { return .text(Self.answer(id, result)) }
+            let agents = agents
+            let fetched = await Self.fetch(result, into: worktree) { data, path in
+                await agents.write(data, to: path, piece: AgentStore.attachmentPiece)
+            }
+            return .text(Self.answer(id, fetched))
+        } catch let error as IntentError where error.code == "timeout" {
+            _ = await local.intent("build.cancel", IntentArgs(id: id), patience: 30)
+            return .error("\(id): no log line for \(Int(Self.silence / 60)) minutes; cancelled.")
         } catch {
             return .error("\(id): \(error.localizedDescription)")
         }
+    }
+
+    /// Seconds without a log line before a build is given up on.
+    static let silence: Double = 600
+
+    /// Copies the answer's file artifacts (the .ipa, failure screenshots) from this Mac into the
+    /// caller's worktree under `.build-mac/<artifact id>`, on whatever machine it lives, and points
+    /// the answer at them, so `app_store_upload` on the host finds the .ipa by its id. Folders
+    /// (.xcresult, .xcarchive) stay on the Mac: mac_sign reads the archive there, and the
+    /// result bundle's findings are already in the answer.
+    static func fetch(_ result: IntentResult, into worktree: String, write: (Data, String) async -> Bool) async -> IntentResult {
+        var result = result
+        for (index, artifact) in (result.artifacts ?? []).enumerated() where ["ipa", "screenshot"].contains(artifact.kind) {
+            let target = worktree + "/.build-mac/" + artifact.id
+            guard !artifact.id.contains(".."),
+                  let data = try? Data(contentsOf: URL(fileURLWithPath: artifact.path)),
+                  await write(data, target) else { continue }
+            result.artifacts?[index].path = target
+        }
+        return result
     }
 
     /// Wakes the calls whose entries just started.

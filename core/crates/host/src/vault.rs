@@ -217,9 +217,18 @@ fn refused(path: &str) -> String {
     format!("the vault names a path this host won't write: {path:?}")
 }
 
+/// The App Store Connect key: the one vault file that lands in the data folder, which agents'
+/// sandboxes hide, instead of home (docs/mac-build.md, "Credentials").
+const SECRET: &str = "secrets/app-store-connect.json";
+
 /// Where `relative` lands: under `<home>/.claude/`, never through a link (`.claude` itself
-/// included) or `..`, and not onto a folder.
-fn target(home: &Path, relative: &str) -> Result<PathBuf, String> {
+/// included) or `..`, and not onto a folder; `SECRET` in `<folder>/secrets/`.
+fn target(home: &Path, folder: &Path, relative: &str) -> Result<PathBuf, String> {
+    if relative == SECRET {
+        let secrets = folder.join("secrets");
+        let linked = |path: &Path| fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink() || meta.is_dir() != (path == secrets));
+        return if linked(&secrets) || linked(&folder.join(SECRET)) { Err(refused(relative)) } else { Ok(folder.join(SECRET)) };
+    }
     let path = Path::new(relative);
     let mut parts = path.components();
     let under_claude = parts.next() == Some(Component::Normal(".claude".as_ref())) && parts.clone().next().is_some() && parts.all(|part| matches!(part, Component::Normal(_)));
@@ -254,9 +263,9 @@ fn write_atomically(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> 
 }
 
 /// Writes one file of the manifest; false when it already held those bytes.
-fn write_file(home: &Path, entry: &Entry, key: &[u8; 32], api: &Api, token: &str) -> Result<bool, String> {
-    let path = target(home, &entry.path)?;
-    let mode = entry.mode & 0o777;
+fn write_file(home: &Path, folder: &Path, entry: &Entry, key: &[u8; 32], api: &Api, token: &str) -> Result<bool, String> {
+    let path = target(home, folder, &entry.path)?;
+    let mode = if entry.path == SECRET { 0o600 } else { entry.mode & 0o777 };
     // Already as the vault has it: nothing to fetch.
     if let Ok(bytes) = fs::read(&path).map(Zeroizing::new) {
         if bytes.len() as u64 == entry.size && bytes.chunks(CHUNK).map(|chunk| chunk_id(key, chunk)).eq(entry.chunks.iter().cloned()) {
@@ -272,9 +281,13 @@ fn write_file(home: &Path, entry: &Entry, key: &[u8; 32], api: &Api, token: &str
     if plain.len() as u64 != entry.size {
         return Err(format!("{} came out the wrong size", entry.path));
     }
-    fs::create_dir_all(path.parent().expect("under .claude")).map_err(|error| format!("{}: {error}", entry.path))?;
+    let parent = path.parent().expect("under .claude or secrets");
+    fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", entry.path))?;
+    if entry.path == SECRET {
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|error| format!("{}: {error}", entry.path))?;
+    }
     // Checked again now that its folders exist: none of them may have become a link meanwhile.
-    target(home, &entry.path)?;
+    target(home, folder, &entry.path)?;
     write_atomically(&path, &plain, mode)?;
     Ok(true)
 }
@@ -313,8 +326,8 @@ fn fetch_chunks(ids: &[String], key: &[u8; 32], api: &Api, token: &str) -> Resul
 }
 
 /// Removes a file an earlier version wrote, and the folders that leaves empty up to `.claude`.
-fn remove_file(home: &Path, relative: &str) -> bool {
-    let Ok(path) = target(home, relative) else { return false };
+fn remove_file(home: &Path, folder: &Path, relative: &str) -> bool {
+    let Ok(path) = target(home, folder, relative) else { return false };
     if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) || fs::remove_file(&path).is_err() {
         return false;
     }
@@ -447,18 +460,18 @@ pub fn pull(folder: &Path, home: &Path, host: &str, api: &Api, token: &str) -> R
 
     // Every name checked before anything is written.
     for entry in &manifest.files {
-        target(home, &entry.path)?;
+        target(home, folder, &entry.path)?;
     }
     if let Some(tool) = manifest.pins.keys().find(|tool| tool.is_empty() || tool.len() > 64 || tool.starts_with('.') || !tool.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))) {
         return Err(format!("the vault names a pin this host won't write: {tool:?}"));
     }
 
     for entry in &manifest.files {
-        report.files += write_file(home, entry, &key, api, token)? as usize;
+        report.files += write_file(home, folder, entry, &key, api, token)? as usize;
     }
     let kept: HashSet<&str> = manifest.files.iter().map(|entry| entry.path.as_str()).collect();
     for previous in read_list(folder, "vault.files").iter().filter(|path| !kept.contains(path.as_str())) {
-        report.removed += remove_file(home, previous) as usize;
+        report.removed += remove_file(home, folder, previous) as usize;
     }
     save_list(folder, "vault.files", &manifest.files.iter().map(|entry| entry.path.clone()).collect::<Vec<_>>())?;
 
@@ -693,6 +706,18 @@ mod tests {
         assert_eq!(open(&key, &pack(&key, &chunk_nonce, &[0; CHUNK + 1], true), CHUNK), None);
         assert_eq!(open(&key, &pack(&key, &chunk_nonce, &[0; CHUNK], true), CHUNK).map(|plain| plain.len()), Some(CHUNK));
         assert_ne!(chunk_id(&[9; 32], chunk), id);
+    }
+
+    #[test]
+    fn pulls_the_app_store_key_into_the_data_folder_only() {
+        let (folder, home) = place();
+        let server = Server::new();
+        server.publish(&KEY, 1, &[(SECRET, 0o644, b"{}")], json!({}));
+        server.pull(&folder, &home).unwrap();
+        assert_eq!(fs::read(folder.join(SECRET)).unwrap(), b"{}");
+        assert_eq!((mode(&folder.join(SECRET)), mode(&folder.join("secrets"))), (0o600, 0o700));
+        assert!(!home.join(".claude").exists() && !home.join("secrets").exists());
+        assert!(target(&home, &folder, "secrets/other.json").is_err());
     }
 
     #[test]

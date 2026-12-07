@@ -76,6 +76,8 @@ enum Vault {
         var manifest: Manifest = [:]
         var chunks: [String: (file: URL, offset: Int, count: Int)] = [:]
         var skipped: [String: String] = [:]
+        /// Chunks held in memory rather than in a file (the App Store Connect key, from the Keychain).
+        var inline: [String: Data] = [:]
 
         /// What changing means: the manifest, whatever its keys' order.
         var digest: String { SHA256.hash(data: Vault.encoded(manifest)).map { String(format: "%02x", $0) }.joined() }
@@ -89,7 +91,12 @@ enum Vault {
         var files: [String: (size: Int, changed: Date, key: Data, ids: [String])] = [:]
     }
 
-    static func local(home: URL, key: Data, github: (user: String, token: String)? = nil, git: (name: String, email: String)? = nil) -> Local {
+    /// The vault path of the App Store Connect key: hosts write it to `<data folder>/secrets/`,
+    /// out of agents' sandboxes, never under `~/.claude` (core/crates/host/src/vault.rs, `SECRET`).
+    static let appStoreKeyPath = "secrets/app-store-connect.json"
+
+    static func local(home: URL, key: Data, github: (user: String, token: String)? = nil, git: (name: String, email: String)? = nil,
+                      appStoreKey: Data? = nil) -> Local {
         var local = Local()
         var files: [[String: Any]] = []
         for path in HostSync.files(in: home) {
@@ -105,6 +112,12 @@ enum Vault {
             for (index, id) in ids.enumerated() { local.chunks[id] = (file, index * chunkBytes, min(chunkBytes, size - index * chunkBytes)) }
             let mode = ((try? FileManager.default.attributesOfItem(atPath: file.path))?[.posixPermissions] as? Int ?? 0o644) & 0o777
             files.append(["path": path, "mode": mode, "size": size, "chunks": ids])
+        }
+        if let appStoreKey, appStoreKey.count <= chunkBytes {
+            let id = chunkID(appStoreKey, key: key)
+            local.chunks[id] = (URL(fileURLWithPath: appStoreKeyPath), 0, appStoreKey.count)
+            local.inline[id] = appStoreKey
+            files.append(["path": appStoreKeyPath, "mode": 0o600, "size": appStoreKey.count, "chunks": [id]])
         }
         local.manifest["files"] = files
         if let config = try? Data(contentsOf: home.appendingPathComponent(".claude.json")) {
@@ -279,6 +292,10 @@ enum Vault {
                     group.addTask {
                         var sealed: [(id: String, sealed: Data)] = []
                         for (id, place) in batch {
+                            if let plain = local.inline[id], let bytes = seal(plain, key: key) {
+                                sealed.append((id, bytes))
+                                continue
+                            }
                             guard let handle = try? FileHandle(forReadingFrom: place.file), (try? handle.seek(toOffset: UInt64(place.offset))) != nil,
                                   let plain = try? handle.read(upToCount: place.count), chunkID(plain, key: key) == id,
                                   let bytes = seal(plain, key: key) else { throw Failure(message: L("\(place.file.lastPathComponent) changed while it was being sent.")) }

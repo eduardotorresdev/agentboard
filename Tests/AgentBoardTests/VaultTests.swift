@@ -330,3 +330,16 @@ private func names(_ manifest: Vault.Manifest, _ section: String = "mcp") -> [St
     #expect(made.count == 32 && made != Writer.key && empty.version == 1 && paths(empty.held(made)) == [".claude/skills/mine/SKILL.md"])
     #expect(host.lock.withLock { host.asked } == ["set"])
 }
+
+@Test func theAppStoreKeyGoesFromMemoryToTheHostsSecretsFolderNotClaude() async throws {
+    let vault = FakeVault(), studio = try Writer("studio")
+    defer { try? FileManager.default.removeItem(at: studio.home) }
+    let secret = Data(#"{"keyId":"K"}"#.utf8)
+    let local = Vault.local(home: studio.home, key: Writer.key, appStoreKey: secret)
+    #expect(try await Vault.write(local, key: Writer.key, to: vault.server, state: studio.state, by: studio.name)?.version == 1)
+    let file = (vault.held(Writer.key)["files"] as? [[String: Any]] ?? []).first { $0["path"] as? String == Vault.appStoreKeyPath }
+    #expect(file?["mode"] as? Int == 0o600)
+    let id = (file?["chunks"] as? [String])?.first ?? ""
+    #expect(vault.lock.withLock { vault.chunks[id] }.flatMap { Vault.open($0, key: Writer.key) } == secret)
+    #expect(!paths(vault.held(Writer.key)).contains { $0.hasPrefix(".claude/") && $0.contains("app-store") })
+}

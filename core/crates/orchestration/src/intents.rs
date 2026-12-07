@@ -170,8 +170,8 @@ pub fn perform_with(intent: &str, args: &IntentArgs, home: &Path, data_folder: &
         }
         "build.run" => crate::mac_build::run(args, data_folder, progress),
         "build.cancel" => crate::mac_build::cancel(args),
-        "build.sign" => crate::build_sign::perform(args, home, data_folder, progress),
-        "release.upload" | "release.submit" => crate::release::perform(intent, args, home, data_folder),
+        "build.sign" => crate::build_sign::perform(args, data_folder, progress),
+        "release.upload" | "release.submit" => crate::release::perform(intent, args, data_folder),
         _ => Err(IntentError { code: "unknown".into(), message: format!("This core can't do “{intent}”.") }),
     }
 }

@@ -38,6 +38,7 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
     let slot_number = args.slot.unwrap_or(0);
     let mirror = data.join("build-mirrors").join(hex(&Sha256::digest(remote.as_bytes())));
     let slot = mirror.join("slots").join(slot_number.to_string());
+    prune(&data.join("build-outputs"), std::time::SystemTime::now());
     let out = data.join("build-outputs").join(id);
     std::fs::create_dir_all(&out).map_err(|error| failed(error.to_string()))?;
 
@@ -56,11 +57,18 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
     let _ = std::fs::remove_dir_all(out.join("result.xcresult"));
 
     let step = if args.action.as_deref() == Some("test") { "test" } else { "build" };
-    let spec = crate::sandbox::wrap(
+    let mut spec = crate::sandbox::wrap(
         LaunchSpec { executable: command[0].clone(), arguments: command[1..].to_vec(), environment: HashMap::new(), directory: text(&slot) },
         &text(&slot),
         data,
     );
+    if cfg!(target_os = "macos") {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        let _ = std::fs::create_dir_all(&derived);
+        let profile = seatbelt(&home, data, &[&slot, &derived, &out]);
+        spec.arguments = ["-p".to_string(), profile, spec.executable].into_iter().chain(spec.arguments).collect();
+        spec.executable = "/usr/bin/sandbox-exec".into();
+    }
     let exit = execute(id, &spec, &|line| say(step, line))?;
 
     say("collect", "Reading the result bundle".into());
@@ -99,6 +107,20 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
         xcode,
         ..Default::default()
     })
+}
+
+/// Deletes build outputs older than a day, or a week when they hold an archive (mac_sign may
+/// still want it).
+fn prune(outputs: &Path, now: std::time::SystemTime) {
+    const DAY: u64 = 24 * 60 * 60;
+    for entry in std::fs::read_dir(outputs).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let age = entry.metadata().and_then(|meta| meta.modified()).ok().and_then(|modified| now.duration_since(modified).ok());
+        let keep = if path.join("App.xcarchive").exists() { 7 * DAY } else { DAY };
+        if age.is_some_and(|age| age.as_secs() > keep) {
+            let _ = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+        }
+    }
 }
 
 /// The fields that become paths or arguments, checked before anything runs.
@@ -344,6 +366,38 @@ fn relative(path: &str, slot: &Path) -> String {
     [slot, real.as_path()].iter().find_map(|root| Path::new(path).strip_prefix(root).ok()).map(text).unwrap_or_else(|| path.to_string())
 }
 
+/// The macOS sandbox (`sandbox-exec`) a build runs in: the project's own build scripts and
+/// packages run inside it, so it reads no secrets and writes only the build's own folders.
+fn seatbelt(home: &Path, data: &Path, writable: &[&Path]) -> String {
+    // The sandbox matches real paths: `/tmp` is `/private/tmp`, a home may sit behind a link.
+    let real = |path: &Path| text(&path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
+    let quoted = |path: String| format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""));
+    let subpaths = |paths: Vec<String>| paths.into_iter().map(|path| format!(" (subpath {})", quoted(path))).collect::<String>();
+    let secret = [home.join("Library/Keychains"), home.join(".ssh"), home.join(".claude"), data.join("secrets")].iter().map(|path| real(path)).collect();
+    let mut allowed: Vec<String> = writable.iter().map(|path| real(path)).collect();
+    allowed.extend([
+        // Temporary files: the compiler, linker and xcodebuild's own.
+        "/private/tmp".into(),
+        "/private/var/folders".into(),
+        // Terminals and /dev/null, which tools open for writing.
+        "/dev".into(),
+        // Simulators (CoreSimulator devices, logs), Xcode's caches and module caches, and
+        // xcodebuild's records of devices and archives.
+        real(&home.join("Library/Developer")),
+        // SwiftPM's package caches and clang/Swift module caches.
+        real(&home.join("Library/Caches")),
+        real(&home.join("Library/org.swift.swiftpm")),
+        // SwiftPM's config and fingerprints; Xcode's preferences, which it updates on every run.
+        real(&home.join(".swiftpm")),
+        real(&home.join("Library/Preferences")),
+    ]);
+    format!(
+        "(version 1)\n(allow default)\n(deny file-read* file-write*{})\n(deny file-write* (require-not (require-any{})))\n",
+        subpaths(secret),
+        subpaths(allowed)
+    )
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -364,6 +418,19 @@ fn failed(message: impl Into<String>) -> IntentError {
 mod tests {
     use super::*;
 
+    #[test]
+    fn mac_build_seatbelt_hides_secrets_and_bounds_writes() {
+        let home = Path::new("/nowhere/u");
+        let profile = seatbelt(home, Path::new("/nowhere/data"), &[Path::new("/nowhere/slot"), Path::new("/nowhere/out\"x")]);
+        let deny = profile.lines().find(|line| line.starts_with("(deny file-read*")).unwrap();
+        for secret in ["/nowhere/u/Library/Keychains", "/nowhere/u/.ssh", "/nowhere/u/.claude", "/nowhere/data/secrets"] {
+            assert!(deny.contains(&format!("(subpath \"{secret}\")")), "{profile}");
+        }
+        let writes = profile.lines().find(|line| line.starts_with("(deny file-write* (require-not")).unwrap();
+        assert!(writes.contains("(subpath \"/nowhere/slot\")") && writes.contains("(subpath \"/nowhere/out\\\"x\")"), "{profile}");
+        assert!(!writes.contains("/nowhere/data\"") && !writes.contains("\"/nowhere/u\""));
+    }
+
     fn args(action: &str) -> IntentArgs {
         IntentArgs { id: Some("b1".into()), action: Some(action.into()), scheme: Some("App".into()), remote: Some("git@github.com:a/b.git".into()), ..Default::default() }
     }
@@ -377,6 +444,26 @@ mod tests {
         assert_eq!(archive.join(" "), "xcodebuild archive -scheme App -workspace App.xcworkspace -configuration Release -destination platform=macOS -derivedDataPath /d -resultBundlePath /o/result.xcresult -archivePath /o/App.xcarchive CODE_SIGNING_ALLOWED=NO");
         let test = command(&args("test"), None, "id=ABC", derived, out);
         assert_eq!(test.join(" "), "xcodebuild test -scheme App -configuration Debug -destination id=ABC -derivedDataPath /d -resultBundlePath /o/result.xcresult CODE_SIGN_IDENTITY=-");
+    }
+
+    #[test]
+    fn prune_drops_day_old_outputs_and_week_old_archives() {
+        let root = std::env::temp_dir().join(format!("mac-build-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let hours = |count: u64| std::time::SystemTime::now() - std::time::Duration::from_secs(count * 3600);
+        let entry = |name: &str, archive: bool, modified: std::time::SystemTime| {
+            let folder = root.join(name);
+            std::fs::create_dir_all(if archive { folder.join("App.xcarchive") } else { folder.clone() }).unwrap();
+            std::fs::File::open(&folder).unwrap().set_modified(modified).unwrap();
+        };
+        entry("fresh", false, hours(1));
+        entry("stale", false, hours(25));
+        entry("archive", true, hours(48));
+        entry("old-archive", true, hours(8 * 24));
+        prune(&root, std::time::SystemTime::now());
+        let left: HashSet<String> = std::fs::read_dir(&root).unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(left, HashSet::from(["fresh".to_string(), "archive".to_string()]));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

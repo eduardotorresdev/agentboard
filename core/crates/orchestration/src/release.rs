@@ -152,11 +152,13 @@ pub fn submit(api: &Api, version: &str, build: &str) -> Result<IntentResult, Int
     Ok(IntentResult { review: Some(state), ..Default::default() })
 }
 
-/// The `.ipa` an argument names: an id under `<data>/build-outputs`, or a path inside `worktree`.
+/// The `.ipa` an argument names: an id under `<data>/build-outputs` (signed on this machine) or
+/// `<worktree>/.build-mac` (fetched from the Mac by the board), or a path inside `worktree`.
 fn ipa_path(ipa: &str, worktree: Option<&str>, data_folder: &Path) -> Result<PathBuf, IntentError> {
     let plain_id = !ipa.is_empty() && ipa.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    let outputs = data_folder.join("build-outputs").join(ipa);
-    if plain_id && outputs.is_dir() {
+    let fetched = worktree.map(|worktree| Path::new(worktree).join(".build-mac").join(ipa));
+    let outputs = Some(data_folder.join("build-outputs").join(ipa)).into_iter().chain(fetched).find(|folder| folder.is_dir());
+    if let (true, Some(outputs)) = (plain_id, outputs) {
         let found = std::fs::read_dir(&outputs).into_iter().flatten().flatten().map(|entry| entry.path()).find(|path| path.extension().is_some_and(|ext| ext == "ipa"));
         return found.ok_or_else(|| invalid(format!("The build {ipa} has no .ipa.")));
     }
@@ -167,14 +169,14 @@ fn ipa_path(ipa: &str, worktree: Option<&str>, data_folder: &Path) -> Result<Pat
 }
 
 /// Does `release.upload` or `release.submit` against the real API.
-pub fn perform(intent: &str, args: &IntentArgs, home: &Path, data_folder: &Path) -> Result<IntentResult, IntentError> {
+pub fn perform(intent: &str, args: &IntentArgs, data_folder: &Path) -> Result<IntentResult, IntentError> {
     let missing = |name: &str| invalid(format!("Missing “{name}”."));
     // Arguments first: a bad call fails the same with or without a key.
     let ipa = match intent {
         "release.upload" => Some(ipa_path(args.ipa.as_deref().ok_or_else(|| missing("ipa"))?, args.worktree.as_deref(), data_folder)?),
         _ => None,
     };
-    let key = load_key(home)?;
+    let key = load_key(data_folder)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|since| since.as_secs()).unwrap_or(0);
     let api = Api { base: BASE.into(), token: token(&key, now).map_err(failed)?, poll: Duration::from_secs(30) };
     match ipa {
@@ -215,10 +217,9 @@ impl<'a> ToolProvider<Turn<'a>> for AppStoreTools {
         let args = IntentArgs { ipa: text("ipa"), version: text("version"), build: text("build"), worktree: Some(worktree), ..Default::default() };
         let intent = if name == "app_store_upload" { "release.upload" } else { "release.submit" };
         let data_folder = turn.data_folder.clone();
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
         // Off the main loop: processing takes minutes.
         std::thread::spawn(move || {
-            reply.send(match perform(intent, &args, &home, &data_folder) {
+            reply.send(match perform(intent, &args, &data_folder) {
                 Ok(result) => ToolResult::text(serde_json::to_string(&result).unwrap_or_default()),
                 Err(error) => ToolResult::error(error.message),
             })
@@ -256,12 +257,14 @@ mod tests {
         UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, pair.public_key().as_ref()).verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &signature).unwrap();
     }
 
+    // On macOS the key comes from the user's real Keychain.
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn release_without_key_asks_for_one() {
         let root = std::env::temp_dir().join(format!("release-nokey-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let args = IntentArgs { version: Some("1.0".into()), build: Some("7".into()), ..Default::default() };
-        assert_eq!(perform("release.submit", &args, &root, &root).unwrap_err().message, "Add an App Store Connect key in Settings.");
+        assert_eq!(perform("release.submit", &args, &root).unwrap_err().message, "Add an App Store Connect key in Settings.");
     }
 
     /// A fake API: answers each request by its "METHOD path" with `routes`, logs them in order.
@@ -313,6 +316,20 @@ mod tests {
         plist::Value::Dictionary(info).to_writer_binary(&mut zip).unwrap();
         zip.finish().unwrap();
         path
+    }
+
+    #[test]
+    fn release_ipa_id_fetched_from_the_mac_resolves_in_the_worktree() {
+        let root = std::env::temp_dir().join(format!("release-fetched-{}", std::process::id()));
+        let (worktree, data) = (root.join("worktree"), root.join("data"));
+        let folder = worktree.join(".build-mac/sign-1");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(folder.join("App.ipa"), b"ipa").unwrap();
+        let found = ipa_path("sign-1", worktree.to_str(), &data).unwrap();
+        assert_eq!(found, folder.join("App.ipa"));
+        assert!(ipa_path("sign-2", worktree.to_str(), &data).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

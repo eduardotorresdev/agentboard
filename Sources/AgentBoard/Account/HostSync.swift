@@ -23,8 +23,7 @@ enum HostSync {
     /// programs of this Mac, and would fail on every prompt there.
     static func entries(in home: URL) -> [String] {
         let claude = home.appendingPathComponent(".claude")
-        // The App Store Connect key (Settings → Apple Developer): every host uploads with it.
-        var names = ["skills", "commands", "agents", "app-store-connect.json"]
+        var names = ["skills", "commands", "agents"]
         names += ((try? FileManager.default.contentsOfDirectory(atPath: claude.path)) ?? []).filter { $0.lowercased().hasSuffix(".md") }.sorted()
         if size(of: claude.appendingPathComponent("plugins"), upTo: pluginsLimit) != nil { names.append("plugins") }
         return names.filter { FileManager.default.fileExists(atPath: claude.appendingPathComponent($0).path) }.map { ".claude/" + $0 }

@@ -395,7 +395,7 @@ final class HostStores {
             }
             guard let key else { return }
             let github = githubLogin
-            let local = await Task.detached { Vault.local(home: syncHome, key: key, github: github(), git: HostSync.gitIdentity()) }.value
+            let local = await Task.detached { Vault.local(home: syncHome, key: key, github: github(), git: HostSync.gitIdentity(), appStoreKey: AppStoreConnectKey.read()) }.value
             skippedServers = local.skipped
             let written = try await Vault.write(local, key: key, to: server, state: vaultState, by: AccountStore.fingerprint(of: board), edit: edit)
             vaultSent = written.map { ($0.plainBytes, $0.sentBytes) }

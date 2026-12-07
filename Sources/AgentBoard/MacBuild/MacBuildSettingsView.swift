@@ -1,3 +1,4 @@
+import Security
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -65,11 +66,6 @@ private struct AppleDeveloperPane: View {
     @State private var picking = false
     @State private var note: String?
 
-    /// `~/.claude/app-store-connect.json`: the core reads it, and the vault carries it to every host.
-    static var file: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/app-store-connect.json")
-    }
-
     private var isComplete: Bool { ![keyID, issuerID, teamID, p8].contains { $0.trimmingCharacters(in: .whitespaces).isEmpty } }
 
     var body: some View {
@@ -106,7 +102,7 @@ private struct AppleDeveloperPane: View {
     }
 
     private func load() {
-        guard let data = try? Data(contentsOf: Self.file), let saved = try? JSONSerialization.jsonObject(with: data) as? [String: String] else { return }
+        guard let data = AppStoreConnectKey.read(), let saved = try? JSONSerialization.jsonObject(with: data) as? [String: String] else { return }
         keyID = saved["keyId"] ?? ""; issuerID = saved["issuerId"] ?? ""; teamID = saved["teamId"] ?? ""; p8 = saved["p8"] ?? ""
         if !p8.isEmpty { p8Name = L("Key saved") }
     }
@@ -115,10 +111,7 @@ private struct AppleDeveloperPane: View {
         let key = ["keyId": keyID, "issuerId": issuerID, "teamId": teamID, "p8": p8].mapValues { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         do {
             let data = try JSONSerialization.data(withJSONObject: key, options: [.sortedKeys])
-            try FileManager.default.createDirectory(at: Self.file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            FileManager.default.createFile(atPath: Self.file.path, contents: nil, attributes: [.posixPermissions: 0o600])
-            try data.write(to: Self.file)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: Self.file.path)
+            guard AppStoreConnectKey.save(data) else { note = L("Couldn't save the key to the Keychain."); return }
             note = L("Saved. Sending to your hosts…")
             Task { await hosts.syncVault(); note = L("Saved.") }
         } catch {
@@ -171,5 +164,27 @@ private struct Chip: View {
                 .contentShape(.rect)
         }
         .buttonStyle(.plain)
+    }
+}
+
+/// The App Store Connect key, in the login Keychain as a generic password: never a file agents
+/// could read. The core reads it with `security find-generic-password` under the same names
+/// (`KEYCHAIN_SERVICE`, `KEYCHAIN_ACCOUNT` in core/crates/orchestration/src/build_sign.rs), and
+/// the vault carries it to hosts' data folders (`Vault.local`).
+enum AppStoreConnectKey {
+    static let service = "AgentBoard App Store Connect"
+    static let account = "app-store-connect"
+    private static var item: [CFString: Any] { [kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: account] }
+
+    static func read() -> Data? {
+        var found: CFTypeRef?
+        let query = item.merging([kSecReturnData: true, kSecMatchLimit: kSecMatchLimitOne]) { $1 }
+        return SecItemCopyMatching(query as CFDictionary, &found) == errSecSuccess ? found as? Data : nil
+    }
+
+    static func save(_ data: Data) -> Bool {
+        SecItemDelete(item as CFDictionary)
+        let new = item.merging([kSecValueData: data, kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]) { $1 }
+        return SecItemAdd(new as CFDictionary, nil) == errSecSuccess
     }
 }

@@ -164,6 +164,20 @@ App Store Connect → Users and Access → Integrations, and adds it in the app'
 already syncs to every host of the account, so the Mac signs with it and the host uploads and
 submits with it. Never in a request, a log or an agent's context; never in the sandbox.
 
+Where it lives, so no agent reads it:
+
+- On the Mac: the login Keychain, generic password, service `AgentBoard App Store Connect`,
+  account `app-store-connect` (the JSON `{keyId, issuerId, teamId, p8}`). The app saves it with
+  SecItem; the core reads it with `security find-generic-password -w -s <service> -a <account>`.
+- On a host: `<data folder>/secrets/app-store-connect.json` (file 0600, folder 0700). The vault
+  carries it there under the path `secrets/app-store-connect.json`, the one vault path outside
+  `~/.claude`. Agents' sandboxes hide the data folder (tmpfs) and never bind `secrets/` back.
+- `build.run` runs `xcodebuild` under `sandbox-exec` (`seatbelt` in `mac_build.rs`): no reads of
+  `~/Library/Keychains`, `~/.ssh`, `~/.claude` or `secrets/`; writes only to the slot, its
+  DerivedData, `build-outputs/<id>`, temp folders and what Xcode needs (`~/Library/Developer`,
+  `~/Library/Caches`, SwiftPM's folders, `~/Library/Preferences`). `build.sign` runs unsandboxed:
+  it needs the key, which it hands to `xcodebuild` only as a 0600 temporary file.
+
 A stage that needs the key and finds none fails with "Add an App Store Connect key in Settings."
 
 ## Tests (logic only)
