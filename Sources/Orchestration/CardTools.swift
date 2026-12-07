@@ -122,9 +122,8 @@ final class CardTools: ToolProvider {
             let command = Self.contextCommand(provider: store.record(target.id)?.providerID ?? "", clear: clear)
             endpoint.prompt(command)
             if clear {
-                // The chat cards' tabs with this agent start over with it; with no board open they keep their messages.
-                let agent = target.id.uuidString
-                Task { _ = await store.relay("chat_clear", arguments: ["agent": agent], caller: caller) }
+                // The chat cards' tabs with this agent start over with it.
+                store.clearChats(with: target.id)
             }
             let whom = target.id == caller ? "your" : "“\(target.name)”'s"
             return .text("Sent \(command): \(whom) conversation will be \(clear ? "cleared" : "compacted") once it can take input.")

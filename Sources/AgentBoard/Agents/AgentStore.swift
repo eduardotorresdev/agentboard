@@ -28,6 +28,12 @@ final class AgentStore {
     @ObservationIgnored var sketchHistory = SketchHistory()
     /// File tree cards (see FileTreeStore); nil while the core hasn't answered or predates them.
     var fileTrees: [FileTreeRecord]?
+    /// Chat cards (see ChatStore); nil while the core hasn't answered or predates them.
+    var chats: [ChatRecord]?
+    /// Every chat's messages, oldest first, as the core keeps them.
+    var chatMessages: [ChatMessage] = []
+    /// Called when the core answers and after each chat change it sends (see `ChatStore.migrate`).
+    @ObservationIgnored var onChats: (() -> Void)?
     /// Event sources (see AgentStore+EventSources.swift).
     var eventSources: [EventSourceRecord] = []
     /// Where pictures are stored: the folder the core shares. For another host, this Mac's copy
@@ -126,8 +132,6 @@ final class AgentStore {
     @ObservationIgnored private var replacedCore = false
     /// Runs the browser tools agents call through the core.
     @ObservationIgnored var browserTools: BrowserTools?
-    /// Runs `chat_` tools: chat cards live on this Mac's board.
-    @ObservationIgnored var chatTools: ((String, [String: Any], UUID) -> ToolResult)?
     /// Runs the simulator tools agents call through the core.
     @ObservationIgnored var simulatorTools: SimulatorTools?
     @ObservationIgnored var macBuildTools: MacBuildTools?
@@ -357,6 +361,8 @@ final class AgentStore {
         imageGroups = state.imageGroups ?? []
         sketches = state.sketches ?? []
         fileTrees = state.fileTrees
+        chats = state.chats
+        chatMessages = state.chatMessages ?? []
         eventSources = state.eventSources ?? []
         attention = state.attention ?? []
         decisions = state.decisions ?? []
@@ -375,6 +381,7 @@ final class AgentStore {
         if host != nil { client.subscribeToHost() }
         onConnect?()
         onWelcome?()
+        onChats?()
         client.send(.elements(elements()))
         onConnectionsChange?(nil)
         if let streams = servedStreams { client.send(.servesStreams(port: streams.port, token: streams.token)) }
@@ -511,6 +518,21 @@ final class AgentStore {
         case .fileTreeRemoved(let id):
             fileTrees?.removeAll { $0.id == id }
             connections.removeAll { $0.touches(id) }
+        case .chatAdded(let record):
+            if chats?.contains(where: { $0.id == record.id }) == false { chats?.append(record) }
+            onChats?()
+        case .chatUpdated(let record):
+            guard let index = chats?.firstIndex(where: { $0.id == record.id }) else { return }
+            chats?[index] = record
+        case .chatRemoved(let id):
+            chats?.removeAll { $0.id == id }
+            chatMessages.removeAll { $0.chat == id }
+            connections.removeAll { $0.touches(id) }
+        case .chatMessages(let list):
+            chatMessages = ChatMessage.merged(chatMessages, list)
+            onChats?()
+        case .chatCleared(let chat, let agent):
+            chatMessages.removeAll { $0.chat == chat && $0.agent == agent }
         case .eventSourceAdded(let record):
             guard eventSource(record.id) == nil else { return }
             eventSources.append(record)
@@ -540,8 +562,7 @@ final class AgentStore {
         case .toolCall(let call, let name, let arguments, let caller):
             let parsed = (try? JSONSerialization.jsonObject(with: arguments)) as? [String: Any] ?? [:]
             Task {
-                let result: ToolResult? = name.hasPrefix("chat_") ? chatTools?(name, parsed, caller)
-                    : name.hasPrefix("board_") ? await removalCall(name, parsed)
+                let result: ToolResult? = name.hasPrefix("board_") ? await removalCall(name, parsed)
                     : name.hasPrefix("project_") || name.hasPrefix("worktree_") || name.hasPrefix("host_")
                     ? await projectTools?.call(name, arguments: parsed, caller: caller)
                     : name.hasPrefix("simulator_") ? await simulatorTools?.call(name, arguments: parsed, caller: caller)

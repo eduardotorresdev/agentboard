@@ -1,42 +1,13 @@
 import SwiftUI
 
-/// One message of a chat card, as the Mac's `ChatMessage` encodes it (Sources/AgentBoard/Chats).
+/// One message of a chat card, as the core keeps it (`ChatMessage`, Sources/Orchestration/Chat.swift).
 struct ChatMessage: Codable, Hashable, Identifiable {
-    var id = UUID()
+    let id: UUID
+    let chat: UUID
     let agent: UUID
     let mine: Bool
     let text: String
-    var time = Date()
-}
-
-/// A chat card's messages, kept in the host's data folder (`chats/<id>.json`) by the Mac board
-/// that has the card. The phone reads that file and writes the user's messages into it, then
-/// posts the notification the Mac's ChatStore merges on.
-// shortcut: only chats of a Mac's own board (the Mac is the phone's host); a chat a Mac keeps for
-// another host's board lives on that Mac, out of the phone's reach, until chats move to the core.
-enum ChatFile {
-    static let changed = "dev.agentboard.chats"
-
-    static func read(_ chat: UUID, on link: HostLink) async -> [ChatMessage]? {
-        let script = #"f=$(agentboard data-folder 2>/dev/null) || exit 3; cat "${f%/}/chats/$1.json" 2>/dev/null || printf '[]'"#
-        guard let ran = await link.run("sh", ["-c", script, "sh", chat.uuidString]), ran.status == 0 else { return nil }
-        return try? JSONDecoder().decode([ChatMessage].self, from: ran.output)
-    }
-
-    static func write(_ messages: [ChatMessage], of chat: UUID, on link: HostLink) async -> Bool {
-        guard let data = try? JSONEncoder().encode(messages) else { return false }
-        let script = #"""
-        f=$(agentboard data-folder 2>/dev/null) || exit 3; d="${f%/}/chats"; mkdir -p "$d" || exit 4
-        printf %s "$2" | base64 -d > "$d/.$1.json" && mv "$d/.$1.json" "$d/$1.json" || exit 5
-        notifyutil -p dev.agentboard.chats 2>/dev/null; true
-        """#
-        return await link.run("sh", ["-c", script, "sh", chat.uuidString, data.base64EncodedString()])?.status == 0
-    }
-
-    /// The prompt the agent gets, word for word as the Mac's `ChatStore.send` writes it.
-    static func prompt(_ text: String, chat name: String) -> String {
-        "Message from chat “\(name)” (answer with chat_send):\n\n\(text)"
-    }
+    let time: Date
 }
 
 /// A chat card, full screen: one tab per agent a line joins to the card, the conversation with
@@ -44,11 +15,8 @@ enum ChatFile {
 struct ChatPage: View {
     let link: HostLink
     let element: Element
-    @State private var messages: [ChatMessage] = []
     @State private var selected: UUID?
     @State private var draft = ""
-    @State private var notice: String?
-    @State private var sending = false
 
     private var agents: [Card] {
         let peers = Set(link.lines.compactMap { $0.a == element.id ? $0.b : $0.b == element.id ? $0.a : nil })
@@ -73,15 +41,7 @@ struct ChatPage: View {
         .background(Theme.canvas)
         .navigationTitle(element.name)
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: element.id) {
-            // The agent's answers land in the file on the Mac: look again every couple of seconds.
-            while !Task.isCancelled {
-                if !sending, let read = await ChatFile.read(element.id, on: link), read != messages {
-                    withAnimation(.smooth) { messages = read }
-                }
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-            }
-        }
+        .animation(.smooth, value: link.chatMessages)
     }
 
     private var tabs: some View {
@@ -108,7 +68,7 @@ struct ChatPage: View {
     }
 
     private var conversation: some View {
-        let shown = messages.filter { $0.agent == current?.id }
+        let shown = link.chatMessages.filter { $0.chat == element.id && $0.agent == current?.id }
         let waiting = shown.last?.mine == true
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 8) {
@@ -145,7 +105,7 @@ struct ChatPage: View {
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if let notice { Text(notice).font(Theme.Font.caption).foregroundStyle(Theme.danger) }
+            if let notice = link.composerNotices[element.id] { Text(notice).font(Theme.Font.caption).foregroundStyle(Theme.danger) }
             HStack(alignment: .bottom, spacing: 8) {
                 TextField(current.map { "Message \($0.name)" } ?? "Message", text: $draft, axis: .vertical)
                     .lineLimit(1...6)
@@ -159,7 +119,7 @@ struct ChatPage: View {
                         .background(empty ? Theme.surfaceDeep : Theme.accent, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .disabled(empty || sending)
+                .disabled(empty)
                 .accessibilityLabel("Send")
             }
         }
@@ -171,18 +131,9 @@ struct ChatPage: View {
         guard let agent = current else { return }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        sending = true
-        notice = nil
-        link.send(BoardSay.prompt(agent.id, ChatFile.prompt(text, chat: element.name)))
-        let message = ChatMessage(agent: agent.id, mine: true, text: text)
-        withAnimation(.smooth) { messages.append(message) }
+        link.composerNotices[element.id] = nil
+        // The core keeps it and sends it back to every board, this one too.
+        link.send(BoardSay.sendChat(element.id, to: agent.id, text))
         draft = ""
-        Task {
-            // Written over what is there now, so an answer that came meanwhile stays.
-            var latest = await ChatFile.read(element.id, on: link) ?? []
-            if !latest.contains(where: { $0.id == message.id }) { latest.append(message) }
-            if await !ChatFile.write(latest, of: element.id, on: link) { notice = "Sent, but the card on the Mac couldn't keep it." }
-            sending = false
-        }
     }
 }

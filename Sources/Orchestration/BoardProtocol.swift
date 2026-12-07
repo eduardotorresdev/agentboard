@@ -52,6 +52,19 @@ public enum BoardRequest: Codable, Sendable {
     /// Its name or frame changed.
     case updateFileTree(FileTreeRecord)
     case removeFileTree(UUID)
+    case addChat(ChatRecord)
+    /// Its name or frame changed.
+    case updateChat(ChatRecord)
+    /// Forgets it and its messages.
+    case removeChat(UUID)
+    /// The user wrote `text` to `agent` in chat card `chat`: the core keeps it and types it into
+    /// the agent's terminal. One the agent can't take comes back as `promptReturned` with the chat's id.
+    case sendChat(chat: UUID, agent: UUID, text: String)
+    /// Forgets the chat's messages with `agent`.
+    case clearChat(chat: UUID, agent: UUID)
+    /// Chats and messages a board kept before the core did: the core keeps those it lacks (by id)
+    /// and tells every board, the sender too, which then drops its own copy.
+    case importChats(chats: [ChatRecord], messages: [ChatMessage])
     /// A new event source; the core makes its secret and sends it back with `eventSourceAdded`.
     case addEventSource(EventSourceRecord)
     /// Its name or frame changed.
@@ -130,6 +143,13 @@ public enum BoardEvent: Codable, Sendable {
     case fileTreeAdded(FileTreeRecord)
     case fileTreeUpdated(FileTreeRecord)
     case fileTreeRemoved(UUID)
+    case chatAdded(ChatRecord)
+    case chatUpdated(ChatRecord)
+    case chatRemoved(UUID)
+    /// New chat messages, to every board, the one that sent them too; oldest first.
+    case chatMessages([ChatMessage])
+    /// The chat's messages with `agent` are gone.
+    case chatCleared(chat: UUID, agent: UUID)
     /// Sent to every board, the one that added it too: only the core knows its secret.
     case eventSourceAdded(EventSourceRecord)
     /// Its name, frame, channels, rules, history or secret changed.
@@ -184,6 +204,10 @@ public struct BoardState: Codable, Sendable {
     public var elements: [ElementInfo]?
     /// The file tree cards; nil from a core that predates them (the board then keeps its own).
     public var fileTrees: [FileTreeRecord]?
+    /// The chat cards; nil from a core that predates them (the board then keeps its own).
+    public var chats: [ChatRecord]?
+    /// Every chat's messages, oldest first; nil from a core that predates them.
+    public var chatMessages: [ChatMessage]?
     /// The event sources; nil from a core that predates them.
     public var eventSources: [EventSourceRecord]?
     /// The organizational groups; nil when there are none or from a core that predates them.
@@ -194,7 +218,9 @@ public struct BoardState: Codable, Sendable {
     public init(cards: [AgentRecord], connections: [Connection], runners: RunnerReport, postIts: [PostItRecord] = [],
                 attention: [AttentionRequest] = [], images: [ImageRecord] = [], decisions: [Decision] = [],
                 elements: [ElementInfo]? = nil, fileTrees: [FileTreeRecord] = [], eventSources: [EventSourceRecord] = [],
-                imageGroups: [ImageGroup] = [], sketches: [SketchItem] = []) {
+                imageGroups: [ImageGroup] = [], sketches: [SketchItem] = [], chats: [ChatRecord]? = nil, chatMessages: [ChatMessage]? = nil) {
+        self.chats = chats
+        self.chatMessages = chatMessages
         self.cards = cards
         self.connections = connections
         self.runners = runners
@@ -309,6 +335,14 @@ extension BoardRequest {
         case .updateFileTree(var record):
             record.name = named(record.name, "")
             return .updateFileTree(record)
+        case .addChat(var record):
+            record.name = named(record.name, "Chat")
+            return .addChat(record)
+        case .updateChat(var record):
+            record.name = named(record.name, "")
+            return .updateChat(record)
+        case .importChats(let chats, let messages):
+            return .importChats(chats: chats.map { var chat = $0; chat.name = named(chat.name, "Chat"); return chat }, messages: messages)
         case .addEventSource(var record):
             record.name = named(record.name, "Events")
             return .addEventSource(record)

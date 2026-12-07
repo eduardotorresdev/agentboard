@@ -62,6 +62,17 @@ final class CardDatabase {
                 width REAL NOT NULL, height REAL NOT NULL,
                 organization TEXT
             );
+            CREATE TABLE IF NOT EXISTS chatcards (
+                id TEXT PRIMARY KEY,
+                data BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS chatmessages (
+                id TEXT PRIMARY KEY,
+                chat TEXT NOT NULL,
+                agent TEXT NOT NULL,
+                time REAL NOT NULL,
+                data BLOB NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS eventsources (
                 id TEXT PRIMARY KEY,
                 data BLOB NOT NULL
@@ -328,6 +339,67 @@ final class CardDatabase {
         let stmt = try prepare("DELETE FROM filetrees WHERE id = ?")
         defer { sqlite3_finalize(stmt) }
         bind(stmt, 1, id.uuidString)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { throw error() }
+    }
+
+    /// Rows of JSON in column 0, decoded; one that doesn't decode is skipped.
+    private func decoded<T: Decodable>(_ sql: String) throws -> [T] {
+        let stmt = try prepare(sql)
+        defer { sqlite3_finalize(stmt) }
+        var result: [T] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let bytes = sqlite3_column_blob(stmt, 0) else { continue }
+            if let value = try? JSONDecoder().decode(T.self, from: Data(bytes: bytes, count: Int(sqlite3_column_bytes(stmt, 0)))) { result.append(value) }
+        }
+        return result
+    }
+
+    private func bindJSON(_ stmt: OpaquePointer?, _ index: Int32, _ value: some Encodable) throws {
+        let data = try JSONEncoder().encode(value)
+        _ = data.withUnsafeBytes { sqlite3_bind_blob(stmt, index, $0.baseAddress, Int32($0.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self)) }
+    }
+
+    /// Chat cards, in the order they were added; each is its JSON.
+    func chats() throws -> [ChatRecord] { try decoded("SELECT data FROM chatcards ORDER BY rowid") }
+
+    func saveChat(_ chat: ChatRecord) throws {
+        let stmt = try prepare("INSERT OR REPLACE INTO chatcards (id, data) VALUES (?, ?)")
+        defer { sqlite3_finalize(stmt) }
+        bind(stmt, 1, chat.id.uuidString)
+        try bindJSON(stmt, 2, chat)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { throw error() }
+    }
+
+    /// Forgets the chat and its messages.
+    func deleteChat(id: UUID) throws {
+        for sql in ["DELETE FROM chatmessages WHERE chat = ?", "DELETE FROM chatcards WHERE id = ?"] {
+            let stmt = try prepare(sql)
+            defer { sqlite3_finalize(stmt) }
+            bind(stmt, 1, id.uuidString)
+            guard sqlite3_step(stmt) == SQLITE_DONE else { throw error() }
+        }
+    }
+
+    /// Every chat's messages, oldest first.
+    func chatMessages() throws -> [ChatMessage] { try decoded("SELECT data FROM chatmessages ORDER BY time, rowid") }
+
+    /// Keeps a message; one with an id already kept stays as it was.
+    func saveChatMessage(_ message: ChatMessage) throws {
+        let stmt = try prepare("INSERT OR IGNORE INTO chatmessages (id, chat, agent, time, data) VALUES (?, ?, ?, ?, ?)")
+        defer { sqlite3_finalize(stmt) }
+        bind(stmt, 1, message.id.uuidString)
+        bind(stmt, 2, message.chat.uuidString)
+        bind(stmt, 3, message.agent.uuidString)
+        sqlite3_bind_double(stmt, 4, message.time.timeIntervalSinceReferenceDate)
+        try bindJSON(stmt, 5, message)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { throw error() }
+    }
+
+    func clearChatMessages(chat: UUID, agent: UUID) throws {
+        let stmt = try prepare("DELETE FROM chatmessages WHERE chat = ? AND agent = ?")
+        defer { sqlite3_finalize(stmt) }
+        bind(stmt, 1, chat.uuidString)
+        bind(stmt, 2, agent.uuidString)
         guard sqlite3_step(stmt) == SQLITE_DONE else { throw error() }
     }
 

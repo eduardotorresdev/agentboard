@@ -172,6 +172,14 @@ fn deleted_event_source() -> EventSourceRecord {
     EventSourceRecord { deleted: Some(true), ..EventSourceRecord::new(id(7), "/work/tree", "Old", Rect::new(0.0, 0.0, 0.0, 0.0)) }
 }
 
+fn chat() -> ChatRecord {
+    ChatRecord { id: id(4), worktree: "/work/tree".into(), name: "Chat".into(), frame: Rect::new(0.0, 900.5, 560.0, 680.0), organization: Some(id(8)) }
+}
+
+fn chat_message() -> ChatMessage {
+    ChatMessage { id: id(5), chat: id(4), agent: id(1), mine: false, text: "Done: “all” tests pass ✅".into(), time: DATE }
+}
+
 fn lines() -> Vec<Connection> {
     vec![Connection { id: id(8), a: id(1), b: id(2), a_side: Some(Side::Right), b_side: Some(Side::Left) }, Connection { id: id(9), a: id(1), b: id(4), a_side: None, b_side: None }]
 }
@@ -187,10 +195,16 @@ fn requests_encode_as_swift_does() {
         "intent_worktree.pendingWork", "intent_git.status", "intent_git.pull", "intent_git.commitAndPush", "intent_fs.list", "intent_fs.stat", "intent_fs.read",
         "intent_fs.write", "intent_media.get", "watchRunners", "wantMedia",
         "intent_fs.write_piece", "intent_fs.index", "addEventSource", "updateEventSource", "removeEventSource", "regenerateEventSecret", "setEventRule",
+        "addChat", "updateChat", "removeChat", "sendChat", "clearChat", "importChats",
     ];
     let requests: Vec<BoardRequest> = names.iter().map(|name| round_trip(&format!("request_{name}"))).collect();
     let at = |name: &str| names.iter().position(|each| *each == name).unwrap();
     assert_eq!(requests[at("setSketch")], BoardRequest::SetSketch(only(sketch())));
+    assert_eq!(requests[at("addChat")], BoardRequest::AddChat(only(chat())));
+    assert_eq!(requests[at("removeChat")], BoardRequest::RemoveChat(only(id(4))));
+    assert_eq!(requests[at("sendChat")], BoardRequest::SendChat { chat: id(4), agent: id(1), text: "run the tests".into() });
+    assert_eq!(requests[at("clearChat")], BoardRequest::ClearChat { chat: id(4), agent: id(1) });
+    assert_eq!(requests[at("importChats")], BoardRequest::ImportChats { chats: vec![chat()], messages: vec![chat_message()] });
     assert_eq!(requests[at("addEventSource")], BoardRequest::AddEventSource(only(bare_event_source())));
     assert_eq!(requests[at("updateEventSource")], BoardRequest::UpdateEventSource(only(event_source())));
     assert_eq!(requests[at("removeEventSource")], BoardRequest::RemoveEventSource(only(id(4))));
@@ -255,7 +269,7 @@ fn events_encode_as_swift_does() {
         "cardAdded", "cardUpdated", "cardRemoved", "connections", "message", "runners", "runners_none", "toolCall", "postItAdded", "postItUpdated", "postItRemoved", "imageAdded", "imageUpdated",
         "imageRemoved", "attention", "held", "promptReturned", "elements", "decisions", "created", "created_refused", "fileTreeAdded", "fileTreeUpdated", "fileTreeRemoved", "imageGroups",
         "sketch", "sketchesRemoved", "progress", "answer_check", "answer_status", "answer_index", "answer_piece", "answer_pendingWork", "answer_list", "answer_media", "answer_error", "worktrees", "git", "image", "mediaFile", "mediaFile_too_large",
-        "eventSourceAdded", "eventSourceUpdated", "eventSourceRemoved",
+        "eventSourceAdded", "eventSourceUpdated", "eventSourceRemoved", "chatAdded", "chatUpdated", "chatRemoved", "chatMessages", "chatCleared",
     ];
     let events: Vec<BoardEvent> = names.iter().map(|name| round_trip(&format!("event_{name}"))).collect();
     let at = |name: &str| &events[names.iter().position(|each| *each == name).unwrap()];
@@ -312,6 +326,9 @@ fn events_encode_as_swift_does() {
     assert_eq!((decisions[1].blocking, decisions[1].closing, decisions[1].state, decisions[1].answer.clone()), (true, true, DecisionState::AwaitingEcho, Some(Answer::UseRecommended {})));
     assert_eq!((decisions[2].cards[0].evidence.clone(), decisions[2].cards[1].evidence.clone()), (Evidence::Browser { id: id(5) }, Evidence::Video { id: id(7) }));
     assert_eq!((decisions[2].state, decisions[2].echo.as_deref()), (DecisionState::Closed, Some("Cut a step")));
+    assert_eq!(*at("chatUpdated"), BoardEvent::ChatUpdated(only(chat())));
+    assert_eq!(*at("chatMessages"), BoardEvent::ChatMessages(only(vec![chat_message()])));
+    assert_eq!(*at("chatCleared"), BoardEvent::ChatCleared { chat: id(4), agent: id(1) });
     assert_eq!(events[21], BoardEvent::FileTreeAdded(only(file_tree())));
     assert_eq!(events[22], BoardEvent::FileTreeUpdated(only(bare_file_tree())));
     assert_eq!(events[23], BoardEvent::FileTreeRemoved(only(id(9))));
@@ -333,6 +350,7 @@ fn the_state_encodes_as_swift_does() {
     assert_eq!(state.decisions.map(|list| list.len()), Some(3));
     assert_eq!(state.image_groups, Some(vec![group()]));
     assert_eq!(state.sketches, Some(vec![stroke(), sketch()]));
+    assert_eq!((state.chats, state.chat_messages), (Some(vec![chat()]), Some(vec![chat_message()])));
     let old: BoardState = round_trip("state_of_an_older_core");
     assert_eq!((old.post_its, old.attention, old.images, old.elements), (None, None, None, None));
     assert_eq!(old.decisions, None);
@@ -340,6 +358,7 @@ fn the_state_encodes_as_swift_does() {
     assert_eq!(old.event_sources, None);
     assert_eq!(old.image_groups, None);
     assert_eq!(old.sketches, None);
+    assert_eq!((old.chats, old.chat_messages), (None, None));
 }
 
 /// `element_layout` lists sketch items word for word as Swift's core does.
@@ -363,6 +382,7 @@ fn a_database_written_by_swift_reads() {
     assert_eq!(database.event_sources().unwrap(), [event_source(), bare_event_source(), deleted_event_source()]);
     assert_eq!(database.connections().unwrap(), lines());
     assert!(database.browser_ids().unwrap().is_empty());
+    assert_eq!((database.chats().unwrap(), database.chat_messages().unwrap()), (vec![chat()], vec![chat_message()]));
 }
 
 /// What this core writes it reads back; the file is left in `target/tmp/rust.sqlite` for the
@@ -380,6 +400,8 @@ fn a_database_round_trips() {
         [stroke(), sketch()].iter().for_each(|item| database.save_sketch(item).unwrap());
         [event_source(), bare_event_source(), deleted_event_source()].iter().for_each(|source| database.save_event_source(source).unwrap());
         database.save_connections(&lines()).unwrap();
+        database.save_chat(&chat()).unwrap();
+        database.save_chat_message(&chat_message()).unwrap();
     }
     let mut database = CardDatabase::open(&path).unwrap();
     assert_eq!(database.agents().unwrap(), [agent(), runner(), plain()]);
@@ -407,6 +429,27 @@ fn a_database_round_trips() {
     assert_eq!(database_copy.connections().unwrap(), lines()[1..]);
     // The file for Swift is as the first block left it.
     database.save_connections(&lines()).unwrap();
+}
+
+/// Chat messages come back oldest first, a message kept twice stays one, and clearing or
+/// removing a chat takes its messages.
+#[test]
+fn chats_round_trip_in_the_database() {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("chats.sqlite");
+    let _ = std::fs::remove_file(&path);
+    let database = CardDatabase::open(&path).unwrap();
+    let chat = ChatRecord { name: "Chat".into(), ..file_tree() };
+    database.save_chat(&chat).unwrap();
+    let message = |digit, agent, time| ChatMessage { id: id(digit), chat: chat.id, agent: id(agent), mine: digit % 2 == 0, text: format!("“{digit}”"), time };
+    let (late, early, other) = (message(1, 1, DATE + 5.0), message(2, 1, DATE), message(3, 2, DATE + 1.0));
+    [&late, &early, &other, &late].iter().for_each(|each| database.save_chat_message(each).unwrap());
+    database.save_chat_message(&ChatMessage { text: "rewritten".into(), ..late.clone() }).unwrap();
+    assert_eq!(database.chats().unwrap(), [chat.clone()]);
+    assert_eq!(database.chat_messages().unwrap(), [early.clone(), other.clone(), late.clone()]);
+    database.clear_chat_messages(chat.id, id(1)).unwrap();
+    assert_eq!(database.chat_messages().unwrap(), [other]);
+    database.delete_chat(chat.id).unwrap();
+    assert!(database.chats().unwrap().is_empty() && database.chat_messages().unwrap().is_empty());
 }
 
 fn fixture(name: &str) -> Vec<u8> {

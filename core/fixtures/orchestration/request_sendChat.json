@@ -1,0 +1,7 @@
+{
+  "sendChat" : {
+    "agent" : "00000001-ABCD-4EF0-8A1B-000000000001",
+    "chat" : "00000004-ABCD-4EF0-8A1B-000000000004",
+    "text" : "run the tests"
+  }
+}

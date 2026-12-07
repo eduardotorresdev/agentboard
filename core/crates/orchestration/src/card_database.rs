@@ -10,6 +10,7 @@ use connections::{Connection, Rect, Side, Size, Uuid};
 use crate::cards::{AgentRecord, RunnerSpec};
 use crate::event_source::EventSourceRecord;
 use crate::image_card::ImageRecord;
+use crate::chat::{ChatMessage, ChatRecord};
 use crate::file_tree::FileTreeRecord;
 use crate::post_it::PostItRecord;
 use crate::sketch::SketchItem;
@@ -102,6 +103,17 @@ impl CardDatabase {
                 x REAL NOT NULL, y REAL NOT NULL,
                 width REAL NOT NULL, height REAL NOT NULL,
                 organization TEXT
+            );
+            CREATE TABLE IF NOT EXISTS chatcards (
+                id TEXT PRIMARY KEY,
+                data BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS chatmessages (
+                id TEXT PRIMARY KEY,
+                chat TEXT NOT NULL,
+                agent TEXT NOT NULL,
+                time REAL NOT NULL,
+                data BLOB NOT NULL
             );
             CREATE TABLE IF NOT EXISTS eventsources (
                 id TEXT PRIMARY KEY,
@@ -342,6 +354,42 @@ impl CardDatabase {
 
     pub fn delete_file_tree(&self, id: Uuid) -> Result<()> {
         self.db.execute("DELETE FROM filetrees WHERE id = ?", [id.to_string()]).map(|_| ())
+    }
+
+    /// Chat cards, in the order they were added; each is its JSON.
+    pub fn chats(&self) -> Result<Vec<ChatRecord>> {
+        self.rows("SELECT data FROM chatcards ORDER BY rowid", |row| serde_json::from_str(&text(row, 0)?).ok())
+    }
+
+    pub fn save_chat(&self, chat: &ChatRecord) -> Result<()> {
+        let data = serde_json::to_vec(chat).unwrap_or_default();
+        self.db.execute("INSERT OR REPLACE INTO chatcards (id, data) VALUES (?, ?)", params![chat.id.to_string(), data]).map(|_| ())
+    }
+
+    /// Forgets the chat and its messages.
+    pub fn delete_chat(&self, id: Uuid) -> Result<()> {
+        self.db.execute("DELETE FROM chatmessages WHERE chat = ?", [id.to_string()])?;
+        self.db.execute("DELETE FROM chatcards WHERE id = ?", [id.to_string()]).map(|_| ())
+    }
+
+    /// Every chat's messages, oldest first; each is its JSON.
+    pub fn chat_messages(&self) -> Result<Vec<ChatMessage>> {
+        self.rows("SELECT data FROM chatmessages ORDER BY time, rowid", |row| serde_json::from_str(&text(row, 0)?).ok())
+    }
+
+    /// Keeps a message; one with an id already kept stays as it was.
+    pub fn save_chat_message(&self, message: &ChatMessage) -> Result<()> {
+        let data = serde_json::to_vec(message).unwrap_or_default();
+        self.db
+            .execute(
+                "INSERT OR IGNORE INTO chatmessages (id, chat, agent, time, data) VALUES (?, ?, ?, ?, ?)",
+                params![message.id.to_string(), message.chat.to_string(), message.agent.to_string(), message.time, data],
+            )
+            .map(|_| ())
+    }
+
+    pub fn clear_chat_messages(&self, chat: Uuid, agent: Uuid) -> Result<()> {
+        self.db.execute("DELETE FROM chatmessages WHERE chat = ? AND agent = ?", [chat.to_string(), agent.to_string()]).map(|_| ())
     }
 
     /// Event sources, deleted ones included, in the order they were added; each is its JSON.

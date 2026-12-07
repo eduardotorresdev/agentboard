@@ -65,8 +65,9 @@ struct FileTreeRecord: Codable, Identifiable, Hashable {
     var frame: CGRect
     var organization: UUID? = nil
 
-    /// Its tile on the canvas: the core lists file trees only here, never among the elements.
-    var tile: Element { Element(id: id, name: name, kind: "filetree", detail: nil, worktree: worktree, frame: frame, organization: organization) }
+    /// Its tile on the canvas: the core lists file trees (and chats, which share the shape) only here, never among the elements.
+    var tile: Element { tile(kind: "filetree") }
+    func tile(kind: String) -> Element { Element(id: id, name: name, kind: kind, detail: nil, worktree: worktree, frame: frame, organization: organization) }
     /// None is the default organization.
     var organizationID: UUID { organization ?? OrganizationHome.defaultID }
 }
@@ -307,6 +308,9 @@ struct BoardSnapshot: Decodable {
     let elements: [Element]?
     let runners: RunnerReport?
     let fileTrees: [FileTreeRecord]?
+    /// The chat cards (a file tree's shape) and their messages; nil from a core that predates them.
+    let chats: [FileTreeRecord]?
+    let chatMessages: [ChatMessage]?
     let eventSources: [EventSourceRecord]?
     let imageGroups: [ImageGroup]?
     let sketches: [SketchItem]?
@@ -333,6 +337,12 @@ enum BoardUpdate: Decodable {
     case fileTreeAdded(FileTreeRecord)
     case fileTreeUpdated(FileTreeRecord)
     case fileTreeRemoved(UUID)
+    case chatAdded(FileTreeRecord)
+    case chatUpdated(FileTreeRecord)
+    case chatRemoved(UUID)
+    /// New chat messages, the phone's own too, oldest first.
+    case chatMessages([ChatMessage])
+    case chatCleared(chat: UUID, agent: UUID)
     /// How to reach a card's stream; nil while no Mac board serves them.
     case streamTicket(card: UUID, port: Int?, token: String?)
     /// The answer to a createProject or createWorktree: the new folder, or why not.
@@ -377,6 +387,11 @@ enum BoardSay {
     static func writePostIt(_ id: UUID, _ text: String) -> Data { json(["writePostIt": ["id": id.uuidString, "text": text]]) }
 
     static func prompt(_ id: UUID, _ text: String) -> Data { json(["prompt": ["id": id.uuidString, "text": text]]) }
+
+    /// The user's message to `agent` in a chat card: the core keeps it and types it into the agent's terminal.
+    static func sendChat(_ chat: UUID, to agent: UUID, _ text: String) -> Data {
+        json(["sendChat": ["chat": chat.uuidString, "agent": agent.uuidString, "text": text]])
+    }
 
     /// `text` from the board element `from` to the one agent `to` (an image's marks), or to every agent connected to it.
     static func deliver(from: UUID, text: String, to: UUID? = nil) -> Data {
@@ -464,6 +479,10 @@ enum BoardSay {
     static func updateFileTree(_ tree: FileTreeRecord) -> Data { json(["updateFileTree": ["_0": object(tree)]]) }
 
     static func removeFileTree(_ id: UUID) -> Data { json(["removeFileTree": ["_0": id.uuidString]]) }
+
+    static func updateChat(_ chat: FileTreeRecord) -> Data { json(["updateChat": ["_0": object(chat)]]) }
+
+    static func removeChat(_ id: UUID) -> Data { json(["removeChat": ["_0": id.uuidString]]) }
 
     /// Adds a sketch item or replaces the one with its id; every field the core reads is in the record.
     static func setSketch(_ item: SketchItem) -> Data { json(["setSketch": ["_0": object(item)]]) }

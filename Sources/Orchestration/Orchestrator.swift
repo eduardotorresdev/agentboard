@@ -24,6 +24,9 @@ public final class Orchestrator: CoreService {
     private(set) var images: [ImageRecord] = []
     /// The file tree cards; the board lists their files on the host.
     private(set) var fileTrees: [FileTreeRecord] = []
+    /// The chat cards and every chat's messages, oldest first (see Orchestrator+Chats.swift).
+    var chats: [ChatRecord] = []
+    var chatMessages: [ChatMessage] = []
     /// The event sources, deleted ones kept so their URLs answer 410 (see Orchestrator+EventSources.swift).
     var eventSources: [EventSourceRecord] = []
     /// The organizational groups of images and videos (see ImageGroup).
@@ -117,7 +120,8 @@ public final class Orchestrator: CoreService {
         let savedImages = read({ try stored?.images() }, [])
         let savedFileTrees = read({ try stored?.fileTrees() }, [])
         let savedEventSources = read({ try stored?.eventSources() }, [])
-        let ids = Set(saved.map(\.id)).union(savedPostIts.map(\.id)).union(savedImages.map(\.id)).union(savedFileTrees.map(\.id))
+        let savedChats = read({ try stored?.chats() }, [])
+        let ids = Set(saved.map(\.id)).union(savedPostIts.map(\.id)).union(savedImages.map(\.id)).union(savedFileTrees.map(\.id)).union(savedChats.map(\.id))
             .union(savedEventSources.filter { $0.deleted != true }.flatMap { [$0.id] + $0.channels.map(\.id) })
             .union(read({ try stored?.browserIDs() }, []))
         let lines = read({ try stored?.connections() }, []).filter { ids.contains($0.a) && ids.contains($0.b) }
@@ -136,6 +140,8 @@ public final class Orchestrator: CoreService {
         images = savedImages.map { var image = $0; image.name = BoardName.named(image.name, else: "Image"); return image }
         fileTrees = savedFileTrees.map { var tree = $0; tree.name = BoardName.named(tree.name, else: "Files"); return tree }
         eventSources = savedEventSources
+        chats = savedChats.map { var chat = $0; chat.name = BoardName.named(chat.name, else: "Chat"); return chat }
+        chatMessages = read({ try stored?.chatMessages() }, [])
         imageGroups = (try? JSONDecoder().decode([ImageGroup].self, from: Data(contentsOf: Self.imageGroupsFile(in: dataFolder)))) ?? []
         sketches = read({ try stored?.sketches() }, [])
         catalog.add(RunnerTools(store: self))
@@ -152,6 +158,7 @@ public final class Orchestrator: CoreService {
         catalog.add(BrowserRelay(store: self))
         catalog.add(SimulatorRelay(store: self))
         catalog.add(ProjectRelay(store: self))
+        catalog.add(ChatTools(store: self))
         catalog.add(WorktreeTools(store: self))
         catalog.add(CardTools(store: self))
         catalog.add(RemovalTools(store: self))
@@ -165,6 +172,7 @@ public final class Orchestrator: CoreService {
         for record in postIts { bus.register(PostItElement(id: record.id, store: self)) }
         for record in images { bus.register(ImageElement(id: record.id, store: self)) }
         for record in fileTrees { bus.register(FileTreeElement(id: record.id, store: self)) }
+        for record in chats { bus.register(ChatElement(id: record.id, store: self)) }
         startEventSources()
         let inherited = inheriting.flatMap { try? JSONDecoder().decode(Inherited.self, from: $0) }
         if let inherited {
@@ -346,7 +354,8 @@ public final class Orchestrator: CoreService {
         boards.insert(board)
         return BoardState(cards: cards, connections: bus.graph.connections, runners: reportedRunners, postIts: postIts,
                           attention: attention, images: images, decisions: decisions, elements: Array(elements.values),
-                          fileTrees: fileTrees, eventSources: visibleEventSources, imageGroups: imageGroups, sketches: sketches).encoded
+                          fileTrees: fileTrees, eventSources: visibleEventSources, imageGroups: imageGroups, sketches: sketches,
+                          chats: chats, chatMessages: chatMessages).encoded
     }
 
     public func input(_ bytes: [UInt8], to id: UUID) -> [UInt8] {
@@ -490,6 +499,26 @@ public final class Orchestrator: CoreService {
             }
         case .removeFileTree(let id):
             removeFileTree(id, from: board)
+        case .addChat(let record):
+            addChat(record, from: board)
+        case .updateChat(let record):
+            updateChat(record.id, from: board) {
+                $0.name = BoardName.clean(record.name) ?? $0.name
+                $0.frame = record.frame
+            }
+        case .removeChat(let id):
+            removeChat(id, from: board)
+        case .sendChat(let chat, let agent, let text):
+            if let reason = sendChat(text, in: chat, to: agent) {
+                board.send(BoardEvent.promptReturned(id: chat, text: text, reason: reason).encoded)
+            }
+        case .clearChat(let chat, let agent):
+            clearChats(with: agent, in: chat)
+        case .importChats(let list, let messages):
+            // A board's own copy from before the core kept chats: every board hears of what is
+            // new, the sender too, which then drops its copy of what the core has.
+            for record in list { addChat(record, from: nil) }
+            addChatMessages(messages)
         case .addEventSource(let record):
             addEventSource(record)
         case .updateEventSource(let record):
@@ -639,7 +668,7 @@ public final class Orchestrator: CoreService {
     func relay(_ name: String, arguments: [String: Any], caller: UUID) async -> ToolResult {
         guard let board = boards.first(where: toolBoards.contains) else {
             let place = name.hasPrefix("project_") || name.hasPrefix("worktree_") || name.hasPrefix("host_") ? "Projects live"
-                : name.hasPrefix("simulator_") ? "Simulators run" : name.hasPrefix("chat_") ? "Chats live" : name == "board_move" ? "Browsers and simulators live"
+                : name.hasPrefix("simulator_") ? "Simulators run" : name == "board_move" ? "Browsers and simulators live"
                 : name == "board_screenshot" ? "Pictures of boards are drawn" : name.hasPrefix("board_") ? "The user confirms removals" : "Browsers run"
             return .error("\(place) in the board, which isn't open right now. Ask the user to open it, then try again.")
         }
@@ -977,13 +1006,16 @@ final class AgentEndpoint: MessageEndpoint {
 
     /// What the user wrote in the card's composer, typed in as their own prompt. One it can't
     /// take goes back to the board, which puts it back in the composer.
+    /// Why it can't take a prompt from the user now, or nil.
+    var promptBlocker: String? {
+        programReason ?? (store?.isAwaitingDeveloper(id) == true ? "it is waiting for your answer" : nil)
+            ?? (outbox.count >= Self.maxQueued ? "it already has \(Self.maxQueued) messages waiting" : nil)
+    }
+
     func prompt(_ text: String) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        if let reason = programReason ?? (store?.isAwaitingDeveloper(id) == true ? "it is waiting for your answer" : nil)
-            ?? (outbox.count >= Self.maxQueued ? "it already has \(Self.maxQueued) messages waiting" : nil) {
-            return giveBack(text, reason)
-        }
+        if let reason = promptBlocker { return giveBack(text, reason) }
         outbox.append(Queued(text: text, fromUser: true, sender: nil))
         deliverNext()
     }

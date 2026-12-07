@@ -26,6 +26,7 @@ use crate::image_card::{ImageFiles, ImageRecord};
 use crate::image_group::ImageGroup;
 use crate::l10n::l;
 use crate::event_source::EventSourceRecord;
+use crate::chat::{ChatMessage, ChatRecord};
 use crate::file_tree::FileTreeRecord;
 use crate::orchestrator_event_sources::EventTraffic;
 use crate::post_it::PostItRecord;
@@ -67,6 +68,9 @@ pub struct Store {
     pub(crate) sketches: Vec<SketchItem>,
     /// The file tree cards; the board lists their files on the host.
     pub(crate) file_trees: Vec<FileTreeRecord>,
+    /// The chat cards and their messages, oldest first (see chat.rs).
+    pub(crate) chats: Vec<ChatRecord>,
+    pub(crate) chat_messages: Vec<ChatMessage>,
     /// The event sources, deleted ones kept so their URLs answer 410 (see orchestrator_event_sources.rs).
     pub(crate) event_sources: Vec<EventSourceRecord>,
     pub(crate) event_traffic: EventTraffic,
@@ -225,9 +229,11 @@ impl Orchestrator {
         let saved_post_its = read(stored.map(CardDatabase::post_its), &mut read_failed).unwrap_or_default();
         let saved_images = read(stored.map(CardDatabase::images), &mut read_failed).unwrap_or_default();
         let saved_file_trees = read(stored.map(CardDatabase::file_trees), &mut read_failed).unwrap_or_default();
+        let saved_chats = read(stored.map(CardDatabase::chats), &mut read_failed).unwrap_or_default();
+        let saved_chat_messages = read(stored.map(CardDatabase::chat_messages), &mut read_failed).unwrap_or_default();
         let saved_sketches = read(stored.map(CardDatabase::sketches), &mut read_failed).unwrap_or_default();
         let saved_event_sources = read(stored.map(CardDatabase::event_sources), &mut read_failed).unwrap_or_default();
-        let mut ids: HashSet<Uuid> = saved.iter().map(|card| card.id).chain(saved_post_its.iter().map(|note| note.id)).chain(saved_images.iter().map(|image| image.id)).chain(saved_file_trees.iter().map(|tree| tree.id)).collect();
+        let mut ids: HashSet<Uuid> = saved.iter().map(|card| card.id).chain(saved_post_its.iter().map(|note| note.id)).chain(saved_images.iter().map(|image| image.id)).chain(saved_file_trees.iter().map(|tree| tree.id)).chain(saved_chats.iter().map(|chat| chat.id)).collect();
         ids.extend(saved_event_sources.iter().filter(|source| !source.is_deleted()).flat_map(|source| std::iter::once(source.id).chain(source.channels.iter().map(|channel| channel.id))));
         ids.extend(read(stored.map(CardDatabase::browser_ids), &mut read_failed).unwrap_or_default());
         let mut lines = read(stored.map(CardDatabase::connections), &mut read_failed).unwrap_or_default();
@@ -276,6 +282,8 @@ impl Orchestrator {
             image_groups,
             sketches: saved_sketches,
             file_trees: saved_file_trees,
+            chats: saved_chats,
+            chat_messages: saved_chat_messages,
             event_sources: saved_event_sources,
             event_traffic: EventTraffic::default(),
             attention: Vec::new(),
@@ -313,6 +321,7 @@ impl Orchestrator {
         store.post_its.iter_mut().for_each(|note| clean(&mut note.name, "Post-it"));
         store.images.iter_mut().for_each(|image| clean(&mut image.name, "Image"));
         store.file_trees.iter_mut().for_each(|tree| clean(&mut tree.name, "Files"));
+        store.chats.iter_mut().for_each(|chat| clean(&mut chat.name, "Chat"));
         for index in 0..store.cards.len() {
             let (id, is_agent) = (store.cards[index].id, store.cards[index].runner.is_none());
             store.register(id, is_agent);
@@ -363,6 +372,14 @@ impl Orchestrator {
 
     pub fn file_trees(&self) -> &[FileTreeRecord] {
         &self.store.file_trees
+    }
+
+    pub fn chats(&self) -> &[ChatRecord] {
+        &self.store.chats
+    }
+
+    pub fn chat_messages(&self) -> &[ChatMessage] {
+        &self.store.chat_messages
     }
 
     pub fn attention(&self) -> &[AttentionRequest] {
@@ -516,7 +533,7 @@ impl Store {
 
     /// Where an element sits on its board.
     pub(crate) fn frame_of(&self, id: Uuid) -> Option<connections::Rect> {
-        self.record(id).map(|card| card.frame).or_else(|| self.post_it(id).map(|note| note.frame)).or_else(|| self.image(id).map(|image| image.frame)).or_else(|| self.file_tree(id).map(|tree| tree.frame)).or_else(|| self.elements.get(&id).map(|info| info.frame))
+        self.record(id).map(|card| card.frame).or_else(|| self.post_it(id).map(|note| note.frame)).or_else(|| self.image(id).map(|image| image.frame)).or_else(|| self.file_tree(id).map(|tree| tree.frame)).or_else(|| self.chats.iter().find(|chat| chat.id == id).map(|chat| chat.frame)).or_else(|| self.elements.get(&id).map(|info| info.frame))
     }
 
     pub(crate) fn file_tree(&self, id: Uuid) -> Option<&FileTreeRecord> {
@@ -542,7 +559,7 @@ impl Store {
 
 impl Elements for BoardView<'_> {
     fn elements(&self) -> Vec<Element> {
-        let ids = self.cards.iter().map(|card| card.id).chain(self.post_its.iter().map(|note| note.id)).chain(self.images.iter().map(|image| image.id)).chain(self.file_trees.iter().map(|tree| tree.id)).chain(self.elements.keys().copied())
+        let ids = self.cards.iter().map(|card| card.id).chain(self.post_its.iter().map(|note| note.id)).chain(self.images.iter().map(|image| image.id)).chain(self.file_trees.iter().map(|tree| tree.id)).chain(self.chats.iter().map(|chat| chat.id)).chain(self.elements.keys().copied())
             .chain(self.event_sources.iter().filter(|source| !source.is_deleted()).flat_map(|source| std::iter::once(source.id).chain(source.channels.iter().map(|channel| channel.id))));
         ids.filter_map(|id| self.element(id)).collect()
     }
@@ -578,6 +595,9 @@ impl Elements for BoardView<'_> {
         }
         if let Some(record) = self.file_tree(id) {
             return Some(Element { board: Some(board_key(&record.worktree, record.organization_id())), ..Element::new(id, record.name.clone(), ElementKind::file_tree()) });
+        }
+        if let Some(record) = self.chat(id) {
+            return Some(Element { board: Some(board_key(&record.worktree, record.organization_id())), ..Element::new(id, record.name.clone(), crate::chat::chat_kind()) });
         }
         if let Some(element) = self.event_element(id) {
             return Some(element);
@@ -820,19 +840,22 @@ impl BoardView<'_> {
     /// take goes back to the board, which puts it back in the composer.
     pub(crate) fn prompt(&mut self, id: Uuid, text: &str) {
         let text = text.trim();
-        let Some(queued) = self.agent_endpoints.get(&id).map(|endpoint| endpoint.outbox.len()) else { return };
-        if text.is_empty() {
+        if !self.agent_endpoints.contains_key(&id) || text.is_empty() {
             return;
         }
-        let reason = self
-            .program_reason(id)
-            .map(str::to_string)
-            .or_else(|| self.is_awaiting_developer(id).then(|| "it is waiting for your answer".to_string()))
-            .or_else(|| (queued >= AgentEndpoint::MAX_QUEUED).then(|| format!("it already has {} messages waiting", AgentEndpoint::MAX_QUEUED)));
-        if let Some(reason) = reason {
+        if let Some(reason) = self.prompt_blocker(id) {
             return self.give_back(id, text, &reason);
         }
         self.enqueue(id, Queued { text: text.to_string(), from_user: true, sender: None, from: None, decision: None, event_key: None });
+    }
+
+    /// Why agent `id` can't take a prompt from the user now, or none.
+    pub(crate) fn prompt_blocker(&self, id: Uuid) -> Option<String> {
+        let Some(queued) = self.agent_endpoints.get(&id).map(|endpoint| endpoint.outbox.len()) else { return Some("it isn't an agent on the board".to_string()) };
+        self.program_reason(id)
+            .map(str::to_string)
+            .or_else(|| self.is_awaiting_developer(id).then(|| "it is waiting for your answer".to_string()))
+            .or_else(|| (queued >= AgentEndpoint::MAX_QUEUED).then(|| format!("it already has {} messages waiting", AgentEndpoint::MAX_QUEUED)))
     }
 
     fn enqueue(&mut self, id: Uuid, queued: Queued) {
@@ -1141,6 +1164,8 @@ impl CoreService for Orchestrator {
             decisions: (!store.decisions.is_empty()).then(|| store.decisions.clone()),
             elements: Some(store.elements.values().cloned().collect()),
             file_trees: Some(store.file_trees.clone()),
+            chats: Some(store.chats.clone()),
+            chat_messages: Some(store.chat_messages.clone()),
             event_sources: Some(store.visible_event_sources()),
             image_groups: (!store.image_groups.is_empty()).then(|| store.image_groups.clone()),
             sketches: (!store.sketches.is_empty()).then(|| store.sketches.clone()),
@@ -1204,6 +1229,7 @@ impl Turn<'_> {
         catalog.add(SimulatorRelay);
         catalog.add(crate::mac_build_relay::MacBuildRelay);
         catalog.add(ProjectRelay);
+        catalog.add(crate::chat::ChatTools);
         catalog.add(WorktreeTools);
         catalog.add(crate::release::AppStoreTools);
         catalog.add(CardTools);
@@ -1420,6 +1446,44 @@ impl Turn<'_> {
                     self.broadcast(&BoardEvent::FileTreeRemoved(only(id)), sender);
                 }
             }
+            BoardRequest::AddChat(Unlabelled { value: record }) => {
+                if self.chat(record.id).is_none() {
+                    self.save(|database| database.save_chat(&record));
+                    self.broadcast(&BoardEvent::ChatAdded(only(record.clone())), sender);
+                    self.chats.push(record);
+                }
+            }
+            BoardRequest::UpdateChat(Unlabelled { value: record }) => self.board.update_chat(record.id, sender, |chat| {
+                chat.name = BoardName::clean(&record.name).unwrap_or_else(|| chat.name.clone());
+                chat.frame = record.frame;
+            }),
+            BoardRequest::RemoveChat(Unlabelled { value: id }) => {
+                if self.chat(id).is_some() {
+                    self.disconnect_element(id);
+                    self.chats.retain(|chat| chat.id != id);
+                    self.chat_messages.retain(|message| message.chat != id);
+                    self.save(|database| database.delete_chat(id));
+                    self.broadcast(&BoardEvent::ChatRemoved(only(id)), sender);
+                }
+            }
+            BoardRequest::SendChat { chat, agent, text } => {
+                if let Err(reason) = self.board.send_chat(chat, agent, &text) {
+                    board.send(&BoardEvent::PromptReturned { id: chat, text, reason }.encoded());
+                }
+            }
+            BoardRequest::ClearChat { chat, agent } => self.board.clear_chats(agent, Some(chat)),
+            // A board's own copy from before the core kept chats: every board hears of what is
+            // new, the sender too, which then drops its copy of what the core has.
+            BoardRequest::ImportChats { chats, messages } => {
+                for record in chats {
+                    if self.chat(record.id).is_none() {
+                        self.save(|database| database.save_chat(&record));
+                        self.broadcast(&BoardEvent::ChatAdded(only(record.clone())), None);
+                        self.chats.push(record);
+                    }
+                }
+                self.board.add_chat_messages(messages);
+            }
             BoardRequest::AddEventSource(Unlabelled { value: record }) => self.add_event_source(record),
             BoardRequest::UpdateEventSource(Unlabelled { value: record }) => self.change_event_source(record.id, sender, |source| {
                 source.name = BoardName::clean(&record.name).unwrap_or_else(|| source.name.clone());
@@ -1542,8 +1606,6 @@ impl Turn<'_> {
                 "Pictures of boards are drawn"
             } else if name.starts_with("simulator_") {
                 "Simulators run"
-            } else if name.starts_with("chat_") {
-                "Chats live"
             } else {
                 "Browsers run"
             };

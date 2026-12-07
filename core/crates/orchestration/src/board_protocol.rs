@@ -17,6 +17,7 @@ use crate::attention::AttentionRequest;
 use crate::cards::{AgentRecord, ElementInfo};
 use crate::decision::{Answer, Decision};
 use crate::event_source::{EventRule, EventSourceRecord};
+use crate::chat::{ChatMessage, ChatRecord};
 use crate::file_tree::FileTreeRecord;
 use crate::image_card::ImageRecord;
 use crate::image_group::ImageGroup;
@@ -74,6 +75,19 @@ pub enum BoardRequest {
     /// Its name or frame changed.
     UpdateFileTree(Unlabelled<FileTreeRecord>),
     RemoveFileTree(Unlabelled<Uuid>),
+    AddChat(Unlabelled<ChatRecord>),
+    /// Its name or frame changed.
+    UpdateChat(Unlabelled<ChatRecord>),
+    /// Forgets it and its messages.
+    RemoveChat(Unlabelled<Uuid>),
+    /// The user wrote `text` to `agent` in chat card `chat`: the core keeps it and types it into
+    /// the agent's terminal. One the agent can't take comes back as `promptReturned` with the chat's id.
+    SendChat { chat: Uuid, agent: Uuid, text: String },
+    /// Forgets the chat's messages with `agent`.
+    ClearChat { chat: Uuid, agent: Uuid },
+    /// Chats and messages a board kept before the core did: the core keeps those it lacks (by id)
+    /// and tells every board, the sender too, which then drops its own copy.
+    ImportChats { chats: Vec<ChatRecord>, messages: Vec<ChatMessage> },
     /// A new event source; the core makes its secret and sends it back with `eventSourceAdded`.
     AddEventSource(Unlabelled<EventSourceRecord>),
     /// Its name or frame changed.
@@ -165,6 +179,13 @@ pub enum BoardEvent {
     FileTreeAdded(Unlabelled<FileTreeRecord>),
     FileTreeUpdated(Unlabelled<FileTreeRecord>),
     FileTreeRemoved(Unlabelled<Uuid>),
+    ChatAdded(Unlabelled<ChatRecord>),
+    ChatUpdated(Unlabelled<ChatRecord>),
+    ChatRemoved(Unlabelled<Uuid>),
+    /// New chat messages, to every board, the one that sent them too; oldest first.
+    ChatMessages(Unlabelled<Vec<ChatMessage>>),
+    /// The chat's messages with `agent` are gone.
+    ChatCleared { chat: Uuid, agent: Uuid },
     /// Sent to every board, the one that added it too: only the core knows its secret.
     EventSourceAdded(Unlabelled<EventSourceRecord>),
     /// Its name, frame, channels, rules, history or secret changed.
@@ -498,6 +519,12 @@ pub struct BoardState {
     /// The file tree cards; none from a core that predates them (the board then keeps its own).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_trees: Option<Vec<FileTreeRecord>>,
+    /// The chat cards; none from a core that predates them (the board then keeps its own).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chats: Option<Vec<ChatRecord>>,
+    /// Every chat's messages, oldest first; none from a core that predates them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_messages: Option<Vec<ChatMessage>>,
     /// The event sources (local webhooks), deleted ones left out; none from a core that predates them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_sources: Option<Vec<EventSourceRecord>>,
@@ -598,6 +625,9 @@ impl BoardRequest {
             Self::UpdateImage(record) => named(&mut record.value.name, ""),
             Self::AddFileTree(record) => named(&mut record.value.name, "Files"),
             Self::UpdateFileTree(record) => named(&mut record.value.name, ""),
+            Self::AddChat(record) => named(&mut record.value.name, "Chat"),
+            Self::UpdateChat(record) => named(&mut record.value.name, ""),
+            Self::ImportChats { chats, .. } => chats.iter_mut().for_each(|chat| named(&mut chat.name, "Chat")),
             Self::AddEventSource(record) => named(&mut record.value.name, "Events"),
             Self::UpdateEventSource(record) => named(&mut record.value.name, ""),
             Self::Elements(list) => list.value.iter_mut().for_each(|info| info.name = BoardName::named(&info.name, &info.kind)),

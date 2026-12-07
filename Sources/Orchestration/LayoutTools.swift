@@ -249,6 +249,8 @@ final class LayoutTools: ToolProvider {
             store.updatePostIt(id) { $0.frame = CGRect(origin: frame.origin, size: size) }
         } else if store.fileTree(id) != nil {
             store.updateFileTree(id) { $0.frame = CGRect(origin: frame.origin, size: size) }
+        } else if store.chat(id) != nil {
+            store.updateChat(id) { $0.frame = CGRect(origin: frame.origin, size: size) }
         } else {
             // shortcut: browsers, simulators and event sources size themselves (device, channels), so they only move; add resizing if agents need it.
             if resizes { note = " It only moves: its size is its own." }
@@ -267,6 +269,6 @@ final class LayoutTools: ToolProvider {
 extension Orchestrator {
     /// Where an element sits on its board; nil for one without a card of its own (an event channel).
     func frame(of id: UUID) -> CGRect? {
-        record(id)?.frame ?? postIt(id)?.frame ?? image(id)?.frame ?? fileTree(id)?.frame ?? eventSource(id)?.frame ?? elementInfo(id)?.frame
+        record(id)?.frame ?? postIt(id)?.frame ?? image(id)?.frame ?? fileTree(id)?.frame ?? chat(id)?.frame ?? eventSource(id)?.frame ?? elementInfo(id)?.frame
     }
 }

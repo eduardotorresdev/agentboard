@@ -41,6 +41,9 @@ import UIKit
     /// The file tree cards, as the core sends them (never among `elements`); `tiles(in:organization:)` draws them.
     private(set) var fileTrees: [FileTreeRecord] = []
     private(set) var eventSources: [EventSourceRecord] = []
+    /// The chat cards the core keeps (a file tree's shape), and every chat's messages, oldest first.
+    private(set) var chats: [FileTreeRecord] = []
+    private(set) var chatMessages: [ChatMessage] = []
     /// What the running runners serve and cost; its stats change every second, so only runner cards read it.
     private(set) var runners = RunnerReport()
     /// Each card's last session status as the core reported it, as the Mac's `AgentStore.statuses`.
@@ -281,19 +284,20 @@ import UIKit
     /// What the canvas draws a tile for in `worktree`'s board of `organization` (nil: the default one): the Mac's
     /// browsers, chats and the like, and the file trees and event sources the core keeps.
     func tiles(in worktree: String, organization: UUID?) -> [Element] {
-        Self.tiles(elements: elements, fileTrees: fileTrees, eventSources: eventSources, in: worktree, organization: organization)
+        Self.tiles(elements: elements, fileTrees: fileTrees, eventSources: eventSources, chats: chats, in: worktree, organization: organization)
     }
 
-    nonisolated static func tiles(elements: [Element], fileTrees: [FileTreeRecord], eventSources: [EventSourceRecord], in worktree: String,
-                      organization: UUID?) -> [Element] {
+    nonisolated static func tiles(elements: [Element], fileTrees: [FileTreeRecord], eventSources: [EventSourceRecord], chats: [FileTreeRecord] = [],
+                      in worktree: String, organization: UUID?) -> [Element] {
         // A record wins over an element of the same id: its frame and name are the newer ones. An event
         // source's elements are its own id and its channels'.
-        let recorded = Set(fileTrees.map(\.id) + eventSources.flatMap { [$0.id] + ($0.channels ?? []).map(\.id) })
-        let listed = elements.filter { $0.worktree == worktree && $0.tiled && $0.isOn(organization: organization) && !(["filetree", "eventchannel"].contains($0.kind) && recorded.contains($0.id)) }
+        let recorded = Set(fileTrees.map(\.id) + chats.map(\.id) + eventSources.flatMap { [$0.id] + ($0.channels ?? []).map(\.id) })
+        let listed = elements.filter { $0.worktree == worktree && $0.tiled && $0.isOn(organization: organization) && !(["filetree", "eventchannel", "chat"].contains($0.kind) && recorded.contains($0.id)) }
         let board = organization ?? OrganizationHome.defaultID
         let trees = fileTrees.filter { $0.worktree == worktree && $0.organizationID == board }
         let sources = eventSources.filter { $0.worktree == worktree && $0.organizationID == board }
-        return listed + trees.map(\.tile) + sources.map(\.tile)
+        let chatTiles = chats.filter { $0.worktree == worktree && $0.organizationID == board }.map { $0.tile(kind: "chat") }
+        return listed + trees.map(\.tile) + chatTiles + sources.map(\.tile)
     }
 
     func move(_ id: UUID, to frame: CGRect) {
@@ -637,6 +641,8 @@ import UIKit
         sketches = state.sketches ?? []
         imageGroups = state.imageGroups ?? []
         fileTrees = state.fileTrees ?? []
+        chats = state.chats ?? []
+        chatMessages = state.chatMessages ?? []
         eventSources = state.eventSources ?? []
         runners = state.runners ?? RunnerReport()
         live = true
@@ -690,6 +696,14 @@ import UIKit
         case .sketchesRemoved(let ids): sketches.removeAll { ids.contains($0.id) }
         case .fileTreeAdded(let tree), .fileTreeUpdated(let tree): upsert(tree, in: &fileTrees)
         case .fileTreeRemoved(let id): fileTrees.removeAll { $0.id == id }
+        case .chatAdded(let chat), .chatUpdated(let chat): upsert(chat, in: &chats)
+        case .chatRemoved(let id):
+            chats.removeAll { $0.id == id }
+            chatMessages.removeAll { $0.chat == id }
+        case .chatMessages(let list):
+            let known = Set(chatMessages.map(\.id))
+            chatMessages = (chatMessages + list.filter { !known.contains($0.id) }).sorted { $0.time < $1.time }
+        case .chatCleared(let chat, let agent): chatMessages.removeAll { $0.chat == chat && $0.agent == agent }
         case .runners(let report): runners = report
         case .streamTicket(let card, let port, let token):
             let answer = port.flatMap { port in token.map { (port: port, token: $0) } }

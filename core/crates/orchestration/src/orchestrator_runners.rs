@@ -123,7 +123,8 @@ impl Turn<'_> {
         let post_its = self.post_its.iter().filter(|note| note.worktree == worktree).map(|note| other(note.id, note.frame));
         let images = self.images.iter().filter(|image| image.worktree == worktree).map(|image| other(image.id, image.frame));
         let file_trees = self.file_trees.iter().filter(|tree| tree.worktree == worktree).map(|tree| other(tree.id, tree.frame));
-        cards.chain(post_its).chain(images).chain(file_trees).chain(self.element_frames(worktree).map(|info| other(info.id, info.frame))).collect()
+        let chats = self.chats.iter().filter(|chat| chat.worktree == worktree).map(|chat| other(chat.id, chat.frame));
+        cards.chain(post_its).chain(images).chain(file_trees).chain(chats).chain(self.element_frames(worktree).map(|info| other(info.id, info.frame))).collect()
     }
 
     /// The addresses a runner serves, in port order: `localhost`, then the network address

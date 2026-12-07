@@ -15,6 +15,9 @@ extension HostLink {
         } else if var tree = fileTrees.first(where: { $0.id == id }) {
             tree.frame = frame
             shown(BoardSay.updateFileTree(tree), as: "fileTreeUpdated")
+        } else if var chat = chats.first(where: { $0.id == id }) {
+            chat.frame = frame
+            shown(BoardSay.updateChat(chat), as: "chatUpdated")
         } else {
             move(id, to: frame)
         }
@@ -33,6 +36,9 @@ extension HostLink {
         } else if var tree = fileTrees.first(where: { $0.id == id }) {
             tree.name = name
             shown(BoardSay.updateFileTree(tree), as: "fileTreeUpdated")
+        } else if var chat = chats.first(where: { $0.id == id }) {
+            chat.name = name
+            shown(BoardSay.updateChat(chat), as: "chatUpdated")
         } else {
             changeCard(id) { $0["name"] = name }
         }
@@ -51,6 +57,8 @@ extension HostLink {
             shown(BoardSay.removeImage(id), as: "imageRemoved")
         } else if fileTrees.contains(where: { $0.id == id }) {
             shown(BoardSay.removeFileTree(id), as: "fileTreeRemoved")
+        } else if chats.contains(where: { $0.id == id }) {
+            shown(BoardSay.removeChat(id), as: "chatRemoved")
         }
     }
 

@@ -1298,7 +1298,7 @@ fn agents_add_and_close_cards() {
     assert!(!failed && compacted.starts_with("Sent /compact"), "{compacted}");
     core.shows(helper.id, "/compact");
     assert!(core.call("agent_clear", json!({"agent": "nobody"}), a.id).1);
-    // With no board open the chats can't be told, and the clear still goes through.
+    // With no board open the clear still goes through (the core empties the chats' tabs itself).
     let (cleared, failed) = core.call("agent_clear", json!({"agent": "Helper"}), a.id);
     assert!(!failed && cleared.starts_with("Sent /clear"), "{cleared}");
 
@@ -1323,6 +1323,61 @@ fn agents_add_and_close_cards() {
     assert!(listed.contains("“Notes” (postit, id: ") && listed.contains("made by: you") && listed.contains("made by: the user"), "{listed}");
     core.call("postit_remove", json!({"postit": "Notes"}), a.id);
     core.call("runner_close", json!({}), a.id);
+}
+
+// MARK: Chats
+
+/// The core keeps chat cards and their messages: the user's reach the agent as a prompt,
+/// `chat_send` works with no board open, a board's old copy comes in once, and `agent_clear`
+/// empties the tabs.
+#[test]
+fn chats_live_in_the_core() {
+    let core = Core::new();
+    let mut board = Board::open(&core);
+    let (a, b) = pair(&core, &board);
+    let chat = ChatRecord { id: Uuid::new(), worktree: a.worktree.clone(), name: "Chat".into(), frame: Rect::new(0.0, 900.0, 560.0, 680.0), organization: None };
+    board.send(BoardRequest::AddChat(only(chat.clone())));
+    board.connect(chat.id, a.id);
+    wait_until("the chat", || core.ask(|orchestrator, _| orchestrator.chats().len()) == 1);
+
+    board.send(BoardRequest::SendChat { chat: chat.id, agent: a.id, text: "hi there".into() });
+    core.shows(a.id, "got Message from chat “Chat” (answer with chat_send):");
+    board.wait("the user's message", |events| events.iter().any(|event| matches!(event, BoardEvent::ChatMessages(list) if list.value.iter().any(|message| message.mine && message.text == "hi there"))));
+    // An agent that can't take it: back to the board, nothing kept.
+    board.send(BoardRequest::SendChat { chat: chat.id, agent: Uuid::new(), text: "lost".into() });
+    board.wait("given back", |events| events.iter().any(|event| matches!(event, BoardEvent::PromptReturned { id, .. } if *id == chat.id)));
+
+    board.disconnect();
+    let messages = || core.ask(|orchestrator, _| orchestrator.chat_messages().to_vec());
+    let (sent, failed) = core.call("chat_send", json!({"text": "hello from Ada"}), a.id);
+    assert!(!failed && sent == "Sent to chat “Chat”.", "{sent}");
+    assert!(core.call("chat_send", json!({"text": "no chat"}), b.id).1);
+    assert!(core.call("chat_send", json!({"text": "x".repeat(2001)}), a.id).1);
+    assert_eq!(messages().iter().map(|message| (message.mine, message.text.as_str())).collect::<Vec<_>>(), [(true, "hi there"), (false, "hello from Ada")]);
+
+    // A board's old copy: what the core has is not taken twice, and older ones go first.
+    let mut board = Board::open(&core);
+    assert_eq!(board.state.chat_messages.as_ref().map(Vec::len), Some(2));
+    let kept = messages()[0].clone();
+    let old = ChatMessage { id: Uuid::new(), chat: chat.id, agent: a.id, mine: true, text: "from the file".into(), time: kept.time - 60.0 };
+    let other = ChatRecord { id: Uuid::new(), name: "Old chat".into(), ..chat.clone() };
+    let elsewhere = ChatMessage { id: Uuid::new(), chat: other.id, agent: b.id, mine: false, text: "elsewhere".into(), time: 1.0 };
+    let import = BoardRequest::ImportChats { chats: vec![chat.clone(), other.clone()], messages: vec![kept.clone(), old.clone(), old.clone(), elsewhere.clone()] };
+    board.send(import.clone());
+    board.wait("the imported", |events| events.iter().any(|event| matches!(event, BoardEvent::ChatMessages(list) if list.value.len() == 2)));
+    board.send(import);
+    std::thread::sleep(Duration::from_millis(200));
+    let all = messages();
+    assert_eq!(all.len(), 4);
+    assert_eq!(all.iter().map(|message| message.text.as_str()).collect::<Vec<_>>(), ["elsewhere", "from the file", "hi there", "hello from Ada"]);
+    assert_eq!(core.ask(|orchestrator, _| orchestrator.chats().len()), 2);
+
+    let (cleared, failed) = core.call("agent_clear", json!({}), a.id);
+    assert!(!failed, "{cleared}");
+    board.wait("cleared", |events| events.iter().any(|event| matches!(event, BoardEvent::ChatCleared { chat: id, agent } if *id == chat.id && *agent == a.id)));
+    assert_eq!(messages(), [elsewhere.clone()]);
+    board.send(BoardRequest::RemoveChat(only(other.id)));
+    wait_until("the chat gone", || messages().is_empty());
 }
 
 // MARK: Images

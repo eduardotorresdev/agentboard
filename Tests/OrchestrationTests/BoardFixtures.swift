@@ -72,6 +72,12 @@ struct BoardFixtures {
     private static var bareFileTree: FileTreeRecord {
         FileTreeRecord(id: ids[6], worktree: "/work/tree", name: "Files 2", frame: CGRect(x: 0, y: 800, width: 1040, height: 680))
     }
+    private static var chat: ChatRecord {
+        ChatRecord(id: ids[3], worktree: "/work/tree", name: "Chat", frame: CGRect(x: 0, y: 900.5, width: 560, height: 680), organization: ids[7])
+    }
+    private static var chatMessage: ChatMessage {
+        ChatMessage(id: ids[4], chat: ids[3], agent: ids[0], mine: false, text: "Done: “all” tests pass ✅", time: date)
+    }
     private static var eventSource: EventSourceRecord {
         let rule = EventRule(instruction: "Note “urgent” ones", action: .notify, windowStart: 540, windowEnd: 1080, perHour: 3)
         var source = EventSourceRecord(id: ids[3], worktree: "/work/tree", name: "Inbox", frame: CGRect(x: 20, y: -300.5, width: 380, height: 340),
@@ -190,6 +196,12 @@ struct BoardFixtures {
             ("addFileTree", .addFileTree(Self.fileTree)),
             ("updateFileTree", .updateFileTree(Self.bareFileTree)),
             ("removeFileTree", .removeFileTree(ids[8])),
+            ("addChat", .addChat(Self.chat)),
+            ("updateChat", .updateChat(Self.chat)),
+            ("removeChat", .removeChat(ids[3])),
+            ("sendChat", .sendChat(chat: ids[3], agent: ids[0], text: "run the tests")),
+            ("clearChat", .clearChat(chat: ids[3], agent: ids[0])),
+            ("importChats", .importChats(chats: [Self.chat], messages: [Self.chatMessage])),
             ("addEventSource", .addEventSource(Self.bareEventSource)),
             ("updateEventSource", .updateEventSource(Self.eventSource)),
             ("removeEventSource", .removeEventSource(ids[3])),
@@ -232,6 +244,11 @@ struct BoardFixtures {
             ("fileTreeAdded", .fileTreeAdded(Self.fileTree)),
             ("fileTreeUpdated", .fileTreeUpdated(Self.bareFileTree)),
             ("fileTreeRemoved", .fileTreeRemoved(ids[8])),
+            ("chatAdded", .chatAdded(Self.chat)),
+            ("chatUpdated", .chatUpdated(Self.chat)),
+            ("chatRemoved", .chatRemoved(ids[3])),
+            ("chatMessages", .chatMessages([Self.chatMessage])),
+            ("chatCleared", .chatCleared(chat: ids[3], agent: ids[0])),
             ("eventSourceAdded", .eventSourceAdded(Self.bareEventSource)),
             ("eventSourceUpdated", .eventSourceUpdated(Self.eventSource)),
             ("eventSourceRemoved", .eventSourceRemoved(ids[3])),
@@ -270,7 +287,7 @@ struct BoardFixtures {
                                postIts: [Self.postIt, Self.emptyPostIt], attention: Self.attention, images: [Self.image, Self.video],
                                decisions: Self.decisions, elements: [element], fileTrees: [Self.fileTree, Self.bareFileTree],
                                eventSources: [Self.eventSource, Self.bareEventSource], imageGroups: [group],
-                               sketches: [Self.stroke, Self.sketch])
+                               sketches: [Self.stroke, Self.sketch], chats: [Self.chat], chatMessages: [Self.chatMessage])
         try write(state, "state")
         try write([Self.stroke, Self.sketch].map(LayoutTools.sketchLine), "layout_sketches")
         // What a core that predates post-its, attention and images sends.
@@ -315,6 +332,8 @@ struct BoardFixtures {
         for image in [Self.image, Self.video] { try database.saveImage(image) }
         for tree in [Self.fileTree, Self.bareFileTree] { try database.saveFileTree(tree) }
         for item in [Self.stroke, Self.sketch] { try database.saveSketch(item) }
+        try database.saveChat(Self.chat)
+        try database.saveChatMessage(Self.chatMessage)
         for source in [Self.eventSource, Self.bareEventSource, Self.deletedEventSource] { try database.saveEventSource(source) }
         try database.saveConnections(Self.lines)
     }
@@ -335,5 +354,7 @@ struct BoardFixtures {
         #expect(try database.sketches() == [Self.stroke, Self.sketch])
         #expect(try database.eventSources() == [Self.eventSource, Self.bareEventSource, Self.deletedEventSource])
         #expect(try database.connections() == Self.lines)
+        #expect(try database.chats() == [Self.chat])
+        #expect(try database.chatMessages() == [Self.chatMessage])
     }
 }

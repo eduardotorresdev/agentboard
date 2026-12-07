@@ -209,11 +209,13 @@ extension BoardState {
                 state.cards.append(record)
             case .updateCard(let record):
                 if let index = state.cards.firstIndex(where: { $0.id == record.id }) { state.cards[index] = record }
-            case .removeCard(let id), .removePostIt(let id), .removeImage(let id), .removeFileTree(let id):
+            case .removeCard(let id), .removePostIt(let id), .removeImage(let id), .removeFileTree(let id), .removeChat(let id):
                 state.cards.removeAll { $0.id == id }
                 state.postIts?.removeAll { $0.id == id }
                 state.images?.removeAll { $0.id == id }
                 state.fileTrees?.removeAll { $0.id == id }
+                state.chats?.removeAll { $0.id == id }
+                state.chatMessages?.removeAll { $0.chat == id }
                 state.connections.removeAll { $0.touches(id) }
             case .addPostIt(let record) where state.postIts?.contains { $0.id == record.id } != true:
                 state.postIts = (state.postIts ?? []) + [record]
@@ -234,6 +236,10 @@ extension BoardState {
                 state.fileTrees?.append(record)
             case .updateFileTree(let record):
                 if let index = state.fileTrees?.firstIndex(where: { $0.id == record.id }) { state.fileTrees?[index] = record }
+            case .addChat(let record) where state.chats?.contains { $0.id == record.id } == false:
+                state.chats?.append(record)
+            case .updateChat(let record):
+                if let index = state.chats?.firstIndex(where: { $0.id == record.id }) { state.chats?[index] = record }
             case .writePostIt(let id, let text):
                 if let index = state.postIts?.firstIndex(where: { $0.id == id }) { state.postIts?[index].write(text, by: nil) }
             case .setSketch(let item):
