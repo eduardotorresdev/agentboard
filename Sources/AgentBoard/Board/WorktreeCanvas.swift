@@ -49,8 +49,8 @@ struct WorktreeCanvas: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 // Narrow windows scroll the tools: nothing overlaps.
                 ViewThatFits(in: .horizontal) {
-                    CanvasToolbar(board: board, hasFiles: title == nil, onHost: worktree.host != nil)
-                    ScrollView(.horizontal, showsIndicators: false) { CanvasToolbar(board: board, hasFiles: title == nil, onHost: worktree.host != nil) }
+                    CanvasToolbar(board: board, hasFiles: title == nil, onHost: worktree.host != nil, hostName: agents.host?.name)
+                    ScrollView(.horizontal, showsIndicators: false) { CanvasToolbar(board: board, hasFiles: title == nil, onHost: worktree.host != nil, hostName: agents.host?.name) }
                 }
                 .layoutPriority(1)
                 VStack(alignment: .trailing, spacing: 8) {
@@ -123,7 +123,7 @@ struct WorktreeCanvas: View {
             }
         }
         .sheet(isPresented: Binding(get: { board.addingEventSource }, set: { board.addingEventSource = $0 })) {
-            EventSourceDialog { board.addEventSource(named: $0) }
+            EventSourceDialog(onHost: worktree.host != nil, hostName: agents.host?.name) { board.addEventSource(named: $0) }
         }
         .sheet(item: Binding(get: { board.importRequest }, set: { board.importRequest = $0 })) { request in
             let profile: UUID = if case .browser(let id) = request.target { browsers.record(id)?.profile ?? BrowserProfile.defaultID } else { BrowserProfile.defaultID }
@@ -160,6 +160,8 @@ private struct CanvasToolbar: View {
     var hasFiles = true
     /// On a host's worktree: iOS Simulators run on this Mac only, so only Android is offered.
     var onHost = false
+    /// The host's name, when known: an event source's webhook listens there, not on this Mac.
+    var hostName: String?
 
     var body: some View {
         HStack(spacing: 2) {
@@ -195,7 +197,7 @@ private struct CanvasToolbar: View {
                 .buttonStyle(ToolbarButtonStyle(icon: true))
                 .fixedSize()
                 .accessibilityLabel(L("Add event source"))
-                .help(L("A local webhook: programs on this Mac post events to it, and its channels wake the agents you draw lines to."))
+                .help(eventSourceHelp)
             Button { board.addChat() } label: { Image(systemName: "bubble.left.and.bubble.right") }
                 .buttonStyle(ToolbarButtonStyle(icon: true))
                 .fixedSize()
@@ -212,6 +214,12 @@ private struct CanvasToolbar: View {
         .font(.system(size: 18, weight: .medium))
         .padding(5)
         .modifier(CanvasPill())
+    }
+
+    private var eventSourceHelp: String {
+        guard onHost else { return L("A local webhook: programs on this Mac post events to it, and its channels wake the agents you draw lines to.") }
+        guard let hostName else { return L("A local webhook on the host: programs running on the host post events to it, and its channels wake the agents you draw lines to.") }
+        return String(format: L("A local webhook on %@: programs running on %@ post events to it, and its channels wake the agents you draw lines to."), hostName, hostName)
     }
 
     /// An iOS Simulator or an Android emulator; a host's worktree only runs Android.
@@ -248,7 +256,7 @@ private struct CanvasToolbar: View {
             Divider()
             Button { board.editDevice(.new) } label: {
                 Text(L("Custom…"))
-                Text(L("Choose the size, density, touch, and user agent."))
+                Text(L("Choose the size and user agent."))
             }
             Divider()
             Button { board.importData(into: .new) } label: {

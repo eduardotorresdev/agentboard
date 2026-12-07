@@ -2703,7 +2703,7 @@ extension BoardView {
         let custom = NSMenuItem(title: L("Custom…"), action: #selector(chooseDevice(_:)), keyEquivalent: "")
         custom.target = self
         custom.representedObject = DeviceChoice(browser: record.id, device: nil)
-        if #available(macOS 14.4, *) { custom.subtitle = L("Choose the size, density, touch, and user agent.") }
+        if #available(macOS 14.4, *) { custom.subtitle = L("Choose the size and user agent.") }
         custom.state = BrowserDevice.presets.contains(record.device) ? .off : .on
         menu.addItem(custom)
 
@@ -3096,7 +3096,7 @@ extension BoardView {
                 interaction = Interaction(id: record.id, kind: .move, start: start, frame: frame)
             }
         case nil:
-            // The title bar and the paper around the text move the card.
+            // The paper around the text moves the card.
             endPostItEditing()
             interaction = Interaction(id: record.id, kind: .move, start: start, frame: frame)
         }

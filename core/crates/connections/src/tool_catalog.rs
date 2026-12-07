@@ -126,7 +126,7 @@ impl<S> ToolCatalog<S> {
                 let answer = self.context(state, &request.body, request.caller);
                 request.reply(Some(answer));
             }
-            RequestKind::Question | RequestKind::Attention => return Some(request),
+            RequestKind::Question | RequestKind::Attention | RequestKind::Hook => return Some(request),
         }
         None
     }

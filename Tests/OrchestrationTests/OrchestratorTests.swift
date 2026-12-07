@@ -981,6 +981,9 @@ private func binaryCall(_ tool: String, _ arguments: [String: Any] = [:], as cal
     let second = try #require(CoreClient.connect(socketPath: path, timeout: 5))
     #expect(second.known[counter.id]?.processID == pid)
     #expect(kill(pid, 0) == 0)
+    // The old core's socket closing reaches the first client a moment later.
+    deadline = Date().addingTimeInterval(5)
+    while first.isConnected, Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
     #expect(!first.isConnected)
     mirror.host(on: second, id: counter.id)
     mirror.attach()

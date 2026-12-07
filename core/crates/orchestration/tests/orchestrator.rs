@@ -1043,7 +1043,7 @@ fn cards_outlive_the_core() {
     board.send(BoardRequest::UpdateCard(only(moved)));
     wait_until("the card moved", || core.card("Bob").is_some_and(|card| card.frame.min_x() == 900.0));
     let (token, endpoint) = core.ask(move |orchestrator, _| (orchestrator.tool_token(a.id), orchestrator.tools_endpoint().map(str::to_string)));
-    drop(board);
+    board.disconnect();
     drop(core);
 
     use std::os::unix::fs::PermissionsExt;
@@ -1180,7 +1180,7 @@ fn agents_share_post_its() {
     let (from_user, _) = core.call("postit_read", json!({}), b.id);
     assert!(from_user.starts_with("Post-it (last written by the user, ") && from_user.ends_with("Ship on Friday."), "{from_user}");
 
-    drop(board);
+    board.disconnect();
     drop(core);
     let core = Core::on(folder);
     let reloaded = core.post_its();
@@ -1501,7 +1501,7 @@ fn agents_lay_out_and_group_images() {
     assert!(!core.call("element_move", json!({"element": "Ada", "x": 5, "width": 10}), a.id).1);
     assert_eq!((core.card("Ada").unwrap().frame.min_x(), core.card("Ada").unwrap().frame.width()), (5.0, 160.0));
 
-    drop(board);
+    board.disconnect();
     drop(core);
     let core = Core::on(folder);
     let board = Board::open(&core);
@@ -1877,7 +1877,7 @@ fn decisions_are_for_agents_and_their_guide_is_the_skill() {
     core.call("runner_start", json!({"command": "sleep 30", "name": "web", "wait": false}), a.id);
     let runner = core.card("web").unwrap();
     assert_eq!(core.call("decision_guide", json!({}), runner.id).1, true);
-    drop(board);
+    board.disconnect();
 }
 
 // MARK: Questions without a board
@@ -2035,4 +2035,115 @@ fn relays_take_messages_for_the_board_to_carry() {
     board.disconnect();
     let (refused, failed) = core.call("send_message", json!({"to": "Bob (shop › checkout)", "message": "anyone?"}), a.id);
     assert!(failed && refused.contains("no board is open"), "{refused}");
+}
+
+/// POSTs `body` to an event source's webhook with `headers`; the response's status.
+fn post_hook(core: &Core, source: &str, method: &str, headers: &[(&str, String)], body: &str) -> u16 {
+    let url = core.ask(|orchestrator, _| orchestrator.tools_endpoint().map(str::to_string)).expect("the tool server runs");
+    let address = url.trim_start_matches("http://").trim_end_matches("/mcp").to_string();
+    let mut stream = TcpStream::connect(&address).unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let extra: String = headers.iter().map(|(name, value)| format!("{name}: {value}\r\n")).collect();
+    write!(stream, "{method} /hooks/{source} HTTP/1.1\r\nHost: {address}\r\n{extra}Connection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response.split(' ').nth(1).and_then(|status| status.parse().ok()).expect("an HTTP response")
+}
+
+/// The headers of a webhook signed with `secret`, sent now.
+fn signed(secret: &str, id: &str, body: &str) -> Vec<(&'static str, String)> {
+    let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs().to_string();
+    let signature = StandardWebhook::sign(secret, id, &timestamp, body.as_bytes());
+    vec![("Content-Type", "application/json".into()), ("webhook-id", id.into()), ("webhook-timestamp", timestamp), ("webhook-signature", signature)]
+}
+
+/// An event source on a host: the core makes its secret and URL (its own tools port), takes
+/// signed events, wakes the agents its lines reach, and answers 410 once deleted, across restarts.
+#[test]
+fn event_sources_take_webhooks_and_wake_agents() {
+    let core = Core::new();
+    let mut board = Board::open(&core);
+    // The core answers a board's own changes to the other boards only.
+    let mut other = Board::open(&core);
+    let a = agent("Ada", &core.folder);
+    board.add(&[&a]);
+    board.start(&[&a]);
+    core.shows(a.id, "ready");
+    let note = post_it("Notes", &core.folder);
+    board.send(BoardRequest::AddPostIt(only(note.clone())));
+    let record = EventSourceRecord::new(Uuid::new(), a.worktree.clone(), " ", Rect::new(0.0, 0.0, 380.0, 340.0));
+    board.send(BoardRequest::AddEventSource(only(EventSourceRecord { secret: "whsec_chosen".into(), ..record.clone() })));
+    board.wait("the source", |events| events.iter().any(|event| matches!(event, BoardEvent::EventSourceAdded(_))));
+    let added = board.events.iter().find_map(|event| if let BoardEvent::EventSourceAdded(source) = event { Some(source.value.clone()) } else { None }).unwrap();
+    let endpoint = core.ask(|orchestrator, _| orchestrator.tools_endpoint().map(str::to_string)).unwrap();
+    let id = record.id.to_string().to_lowercase();
+    assert_eq!(added.url, Some(format!("{}/hooks/{id}", endpoint.trim_end_matches("/mcp"))));
+    assert!(added.secret.starts_with("whsec_") && added.secret != "whsec_chosen", "{}", added.secret);
+    assert_eq!((added.name.as_str(), added.today_count), ("Events", 0));
+
+    // Lines from a source go to agents only.
+    board.connect(record.id, note.id);
+    let line = board.connect(record.id, a.id);
+    wait_until("the line to Ada", || core.lines().iter().map(|line| line.id).collect::<Vec<_>>() == [line.id]);
+
+    let body = r#"{"channel":{"key":"general","title":"General"},"items":[{"from":"Bea","text":"lunch at noon?"}]}"#;
+    assert_eq!(post_hook(&core, &id, "POST", &signed(&added.secret, "evt_1", body), body), 202);
+    core.shows(a.id, "got Event · Events · General");
+    let updated = |board: &Board| board.events.iter().rev().find_map(|event| if let BoardEvent::EventSourceUpdated(source) = event { Some(source.value.clone()) } else { None });
+    board.wait("the event in the history", |events| events.iter().any(|event| matches!(event, BoardEvent::EventSourceUpdated(source) if !source.value.history.is_empty())));
+    let source = updated(&board).unwrap();
+    assert_eq!((source.channels.len(), source.channels[0].title.as_str(), source.today_count), (1, "General", 1));
+    assert_eq!((source.history[0].summary.as_str(), source.history[0].delivered_to.clone()), ("lunch at noon?", vec!["Ada".to_string()]));
+    // A retry of the same id is taken once.
+    assert_eq!(post_hook(&core, &id, "POST", &signed(&added.secret, "evt_1", body), body), 200);
+
+    // Refused before the source is asked, then by it.
+    let json = || vec![("Content-Type", "application/json".to_string())];
+    assert_eq!(post_hook(&core, &id, "GET", &json(), ""), 405);
+    assert_eq!(post_hook(&core, &id, "OPTIONS", &json(), ""), 405);
+    assert_eq!(post_hook(&core, &id, "POST", &[json(), vec![("Origin", "https://example.com".into())]].concat(), body), 403);
+    assert_eq!(post_hook(&core, &id, "POST", &[], body), 415);
+    assert_eq!(post_hook(&core, &Uuid::new().to_string(), "POST", &signed(&added.secret, "evt_2", body), body), 404);
+    assert_eq!(post_hook(&core, "nope", "POST", &signed(&added.secret, "evt_2", body), body), 404);
+    assert_eq!(post_hook(&core, &id, "POST", &signed("whsec_AAAA", "evt_2", body), body), 401);
+    board.wait("the refusal on the card", |events| events.iter().any(|event| matches!(event, BoardEvent::EventSourceUpdated(source) if source.value.last_error.as_deref() == Some("The signature doesn't match."))));
+    assert_eq!(post_hook(&core, &id, "POST", &signed(&added.secret, "evt_3", "{}"), "{}"), 400);
+
+    // The rule of the line from the source.
+    let rule = EventRule { action: EventAction::Notify, per_hour: 0, window_start: Some(60), window_end: Some(5000), ..EventRule::default() };
+    board.send(BoardRequest::SetEventRule { source: record.id, channel: record.id, agent: a.id, rule });
+    other.wait("the rule", |events| events.iter().any(|event| matches!(event, BoardEvent::EventSourceUpdated(source) if !source.value.rules.is_empty())));
+    let set = updated(&other).unwrap().rules[&a.id].clone();
+    assert_eq!((set.action, set.per_hour, set.window_start, set.window_end), (EventAction::Notify, 1, None, None));
+
+    // A new secret: the old one stops working.
+    board.send(BoardRequest::RegenerateEventSecret(only(record.id)));
+    board.wait("a new secret", |events| events.iter().any(|event| matches!(event, BoardEvent::EventSourceUpdated(source) if source.value.secret != added.secret)));
+    assert_eq!(post_hook(&core, &id, "POST", &signed(&added.secret, "evt_4", body), body), 401);
+
+    board.send(BoardRequest::RemoveEventSource(only(record.id)));
+    other.wait("the removal", |events| events.contains(&BoardEvent::EventSourceRemoved(only(record.id))));
+    wait_until("its lines gone", || core.lines().is_empty());
+    assert_eq!(post_hook(&core, &id, "POST", &signed(&added.secret, "evt_5", body), body), 410);
+    let folder = core.folder.clone();
+    board.disconnect();
+    drop(core);
+    let core = Core::on(folder);
+    assert_eq!(post_hook(&core, &id, "POST", &signed(&added.secret, "evt_5", body), body), 410);
+    assert_eq!(Board::open(&core).state.event_sources, Some(Vec::new()));
+}
+
+/// Past 60 requests a minute, a source answers 429 with when to try again.
+#[test]
+fn event_sources_limit_their_requests() {
+    let core = Core::new();
+    let mut board = Board::open(&core);
+    let record = EventSourceRecord::new(Uuid::new(), core.folder.to_string_lossy(), "Events", Rect::new(0.0, 0.0, 380.0, 340.0));
+    board.send(BoardRequest::AddEventSource(only(record.clone())));
+    board.wait("the source", |events| events.iter().any(|event| matches!(event, BoardEvent::EventSourceAdded(_))));
+    let id = record.id.to_string();
+    let json = vec![("Content-Type", "application/json".to_string())];
+    let statuses: Vec<u16> = (0..61).map(|_| post_hook(&core, &id, "POST", &json, "{}")).collect();
+    assert!(statuses[..60].iter().all(|status| *status == 401), "{statuses:?}");
+    assert_eq!(statuses[60], 429);
 }

@@ -167,8 +167,9 @@ extension AgentStore {
     }
 
     /// Sends the image's annotations, with a copy of the picture that has them drawn on it, to
-    /// `agent` alone (connected to the image first when it isn't), then clears them.
-    func sendMarks(of id: UUID, to agent: UUID) async {
+    /// `agent` alone (connected to the image first when it isn't), then clears them. `remember` is
+    /// false for a one-off pick from the menu, so it doesn't become the next recommendation.
+    func sendMarks(of id: UUID, to agent: UUID, remember: Bool = true) async {
         guard let record = image(id), let state = imageMarks[id], !state.sending, let name = self.record(agent)?.name else { return }
         let marks = state.kept
         guard !marks.isEmpty else { return }
@@ -188,10 +189,13 @@ extension AgentStore {
                 return
             }
         }
+        if remember { state.oneOff.remove(agent) }
+        else if !connections.contains(where: { $0.other(than: id) == agent }) { state.oneOff.insert(agent) }
         connect(id, agent)
         send(.deliver(from: id, text: ImageMarks.message(for: marks, on: BoardMention(name: record.name, type: ElementKind.image.rawValue, id: id),
                                                          pixelSize: record.pixelSize, marked: stored.file), to: agent))
-        lastMarkedAgent = agent
+        if remember { lastMarkedAgent = agent }
+        state.agent = nil
         state.marks = []
         state.selected = nil
         state.marking = false

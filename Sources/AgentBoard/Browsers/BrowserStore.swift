@@ -2,15 +2,18 @@ import AgentRuntime
 import Connections
 import Foundation
 import Observation
+import Network
 import Orchestration
+import WebKit
 
-/// The screen a browser card emulates: its size and density, whether it is a touch screen and a
-/// mobile browser, and the user agent pages see. Built from one of Playwright's device presets,
-/// as is or changed.
+/// The screen a browser card shows its page at: the viewport's size and the user agent pages
+/// see. Phone and tablet presets only approximate those devices (desktop WebKit, no touch).
+/// `scale`, `mobile` and `touch` are kept from cards saved before; only `mobile` still counts,
+/// picking a mobile user agent.
 struct BrowserDevice: Hashable, Codable {
     /// What the card is named after ("Phone", "Custom").
     var title: String
-    /// The Playwright preset it starts from; its user agent applies unless `userAgent` is set.
+    /// The preset it starts from; a mobile one picks the user agent unless `userAgent` is set.
     var preset: String?
     /// Viewport, in CSS pixels.
     var width: Int
@@ -24,20 +27,9 @@ struct BrowserDevice: Hashable, Codable {
 
     var viewport: CGSize { CGSize(width: width, height: height) }
 
-    /// One line describing it, e.g. "iPhone 17 · 402 × 681 · 3× · touch".
+    /// One line describing it, e.g. "iPhone 17 · 402 × 681".
     var summary: String {
-        var parts = ["\(width) × \(height)", "\(scale.formatted())×"]
-        if let preset { parts.insert(preset, at: 0) }
-        if touch { parts.append(L("touch")) }
-        return parts.joined(separator: " · ")
-    }
-
-    /// How the sidecar takes it.
-    var wire: [String: Any] {
-        var wire: [String: Any] = ["width": width, "height": height, "scale": scale, "mobile": mobile, "touch": touch]
-        if let preset { wire["preset"] = preset }
-        if let userAgent { wire["userAgent"] = userAgent }
-        return wire
+        ([preset].compactMap { $0 } + ["\(width) × \(height)"]).joined(separator: " · ")
     }
 
     static let phone = BrowserDevice(title: "Phone", preset: "iPhone 17", width: 402, height: 681, scale: 3, mobile: true, touch: true)
@@ -50,8 +42,8 @@ struct BrowserDevice: Hashable, Codable {
     /// What a preset gives, for the menus.
     var help: String {
         switch self {
-        case .phone: L("iPhone 17 screen with touch, 402 × 681.")
-        case .tablet: L("iPad Pro 11″ screen with touch, 834 × 1194.")
+        case .phone: L("iPhone 17 size and user agent, 402 × 681. An approximation: no touch.")
+        case .tablet: L("iPad Pro 11″ size and user agent, 834 × 1194. An approximation: no touch.")
         case .desktop: L("Desktop Safari window, 1280 × 720.")
         default: summary
         }
@@ -102,7 +94,7 @@ struct BrowserRecord: Identifiable, Hashable {
     var host: UUID?
 }
 
-/// A browser card's live page in the sidecar.
+/// What the board shows of a browser card's page (its `BrowserTab`).
 struct BrowserPage: Equatable {
     enum Phase: Equatable {
         case opening
@@ -111,7 +103,7 @@ struct BrowserPage: Equatable {
     }
 
     var phase = Phase.opening
-    /// The Core Animation context drawing the page, once WebKit reports it.
+    /// The Core Animation context of the page's off-screen window, which the card hosts.
     var contextID: UInt32?
     /// The size WebKit draws the page at, in points.
     var surface: CGSize?
@@ -119,8 +111,8 @@ struct BrowserPage: Equatable {
     var title = ""
 }
 
-/// Owns every browser card and its page. Pages live in one shared sidecar (Playwright's WebKit,
-/// one context per card); a page opens the first time its card is shown or an agent drives it.
+/// Owns every browser card and its page: a WKWebView of this process per card (`BrowserTab`),
+/// opened the first time its card is shown or an agent drives it.
 @MainActor
 @Observable
 final class BrowserStore {
@@ -130,7 +122,9 @@ final class BrowserStore {
     @ObservationIgnored var onPageChange: ((UUID) -> Void)?
 
     @ObservationIgnored private let database: Database?
-    @ObservationIgnored let host = BrowserHost()
+    @ObservationIgnored private(set) var tabs: [UUID: BrowserTab] = [:]
+    /// Where each profile keeps its cookies and storage (see `dataStore`).
+    @ObservationIgnored private var dataStores: [UUID: WKWebsiteDataStore] = [:]
     /// Card streams (StreamServer) watching each page.
     @ObservationIgnored let taps = StreamTaps()
     /// The stores the cards are on, by their worktree's host (nil: this Mac's).
@@ -142,9 +136,6 @@ final class BrowserStore {
     /// only has this Mac's worktrees never listens.
     @ObservationIgnored var makeProxy: (() -> HostProxy)?
     @ObservationIgnored private var opening: [UUID: Task<Void, Error>] = [:]
-    /// Pointer moves waiting for the one in flight, per card: only the latest is sent.
-    @ObservationIgnored private var pendingMoves: [UUID: [String: Any]] = [:]
-    @ObservationIgnored private var movesInFlight: Set<UUID> = []
 
     /// Every profile cards can browse with, Default first.
     private(set) var profiles: [BrowserProfile] = [.defaultProfile]
@@ -154,8 +145,12 @@ final class BrowserStore {
         browsers = (try? database?.browsers()) ?? []
         let saved = (try? database?.browserProfiles()) ?? []
         profiles = [.defaultProfile] + saved.filter { !$0.isDefault }
-        host.onEvent = { [weak self] event in self?.received(event) }
-        host.onStateChange = { [weak self] state in self?.hostChanged(state) }
+    }
+
+    static var folder: URL {
+        let base = (try? Database.defaultURL().deletingLastPathComponent())
+            ?? FileManager.default.temporaryDirectory.appendingPathComponent("AgentBoard")
+        return base.appendingPathComponent("Browsers", isDirectory: true)
     }
 
     private struct Board { weak var store: AgentStore? }
@@ -166,11 +161,51 @@ final class BrowserStore {
         profiles.first { $0.id == id } ?? .defaultProfile
     }
 
-    /// Where a profile keeps its cookies and local storage.
+    /// Where a profile kept its cookies and local storage before pages ran in this process.
     private func profileState(_ id: UUID) -> URL {
-        let folder = BrowserHost.folder.appendingPathComponent("Profiles", isDirectory: true)
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        return folder.appendingPathComponent("\(id.uuidString).json")
+        Self.folder.appendingPathComponent("Profiles", isDirectory: true).appendingPathComponent("\(id.uuidString).json")
+    }
+
+    /// WebKit's store for a profile's cookies and storage, kept by WebKit across launches. A
+    /// worktree on another host gets a store of its own per profile, since its pages go through
+    /// that host's proxy (`proxyConfigurations` belongs to the store).
+    private func dataStore(_ profile: UUID, host: UUID?) -> WKWebsiteDataStore {
+        let id = host.map { Self.mix(profile, $0) } ?? profile
+        if let store = dataStores[id] { return store }
+        let store = WKWebsiteDataStore(forIdentifier: id)
+        if let host, let proxy, let port = NWEndpoint.Port(rawValue: proxy.port) {
+            let settings = proxy.settings(for: host)
+            var configuration = ProxyConfiguration(httpCONNECTProxy: .hostPort(host: "127.0.0.1", port: port))
+            configuration.applyCredential(username: settings["username"] ?? "", password: settings["password"] ?? "")
+            store.proxyConfigurations = [configuration]
+        }
+        dataStores[id] = store
+        // A profile's logins from before (Playwright's file): into WebKit's store, once.
+        let legacy = profileState(profile)
+        if host == nil, let file = try? CookieFile.read(legacy) {
+            Task {
+                for store in stores(of: profile) { await Self.setCookies(file, in: store) }
+                try? FileManager.default.removeItem(at: legacy)
+            }
+        }
+        return store
+    }
+
+    /// The profile's own store and its stores on the hosts its cards are on.
+    private func stores(of profile: UUID) -> [WKWebsiteDataStore] {
+        let hosts = Set(browsers.filter { $0.profile == profile }.compactMap(\.host))
+        return [dataStore(profile, host: nil)] + hosts.map { dataStore(profile, host: $0) }
+    }
+
+    /// A store id for a profile's pages on a host, apart from the profile's own.
+    private static func mix(_ a: UUID, _ b: UUID) -> UUID {
+        var (x, y) = (a.uuid, b.uuid)
+        withUnsafeMutableBytes(of: &x) { left in withUnsafeBytes(of: &y) { right in for i in 0..<16 { left[i] ^= right[i] } } }
+        return UUID(uuid: x)
+    }
+
+    private static func setCookies(_ file: CookieFile, in store: WKWebsiteDataStore) async {
+        for cookie in file.httpCookies { await store.httpCookieStore.setCookie(cookie) }
     }
 
     /// Adds a profile with a unique name and returns it.
@@ -189,24 +224,7 @@ final class BrowserStore {
         browsers[index].profile = profileID
         try? database?.saveBrowser(browsers[index])
         agents(browsers[index].host)?.elementsChanged()
-        guard pages[id] != nil, opening[id] == nil else { return }
-        pages[id]?.phase = .opening
-        pages[id]?.contextID = nil
-        pages[id]?.surface = nil
-        onPageChange?(id)
-        let task = Task { @MainActor in
-            defer { onPageChange?(id) }
-            do {
-                _ = try await host.request("setProfile", ["block": id.uuidString, "profileState": profileState(profileID).path])
-                pages[id]?.phase = .open
-                resumeStream(id)
-            } catch {
-                pages[id]?.phase = .failed(error.localizedDescription)
-                throw error
-            }
-        }
-        opening[id] = task
-        Task { _ = try? await task.value; opening[id] = nil }
+        reopenPage(id)
     }
 
     private static func uniqueProfileName(_ base: String, among others: [BrowserProfile]) -> String {
@@ -219,7 +237,6 @@ final class BrowserStore {
 
     struct ImportResult: Sendable {
         let cookies: Int
-        var origins: Int = 0
         /// Google sign-in cookies left out so the source browser stays signed in.
         var skippedGoogle: Int = 0
     }
@@ -233,16 +250,16 @@ final class BrowserStore {
     /// read blocks on the Keychain (macOS asks once), so it runs off the main thread.
     @discardableResult
     func importFromBrowser(_ source: ChromiumProfile, into profileID: UUID) async throws -> ImportResult {
-        let path = profileState(profileID)
-        let result = try await Task.detached(priority: .userInitiated) {
+        let read = try await Task.detached(priority: .userInitiated) {
             let read = try ChromiumImport.read(source)
             guard !read.file.cookies.isEmpty else { throw ImportError.noCookies }
-            let existing = (try? CookieFile.read(path)) ?? CookieFile(cookies: [], origins: [])
-            try existing.merging(read.file).write(to: path)
-            return ImportResult(cookies: read.file.cookies.count, skippedGoogle: read.skippedGoogle)
+            return (read.file.httpCookies, read.skippedGoogle)
         }.value
+        for store in stores(of: profileID) {
+            for cookie in read.0 { await store.httpCookieStore.setCookie(cookie) }
+        }
         reloadProfile(profileID)
-        return result
+        return ImportResult(cookies: read.0.count, skippedGoogle: read.1)
     }
 
     enum ImportError: LocalizedError {
@@ -257,42 +274,21 @@ final class BrowserStore {
         }
     }
 
-    /// Imports cookies and local storage from an exported JSON file into a profile, merging them
-    /// with what the profile already has. Accepts a Playwright `storageState` file or a bare
-    /// array of cookies (what most "export cookies" extensions produce).
+    /// Imports cookies from an exported JSON file into a profile, over what it already has.
+    /// Accepts a Playwright `storageState` file or a bare array of cookies (what most "export
+    /// cookies" extensions produce); a file's local storage isn't imported.
     @discardableResult
-    func importCookieFile(_ url: URL, into profileID: UUID) throws -> ImportResult {
+    func importCookieFile(_ url: URL, into profileID: UUID) async throws -> ImportResult {
         let incoming = try CookieFile.read(url)
-        guard !incoming.cookies.isEmpty || !incoming.origins.isEmpty else { throw ImportError.noCookies }
-        let path = profileState(profileID)
-        let existing = (try? CookieFile.read(path)) ?? CookieFile(cookies: [], origins: [])
-        let merged = existing.merging(incoming)
-        try merged.write(to: path)
+        guard !incoming.cookies.isEmpty else { throw ImportError.noCookies }
+        for store in stores(of: profileID) { await Self.setCookies(incoming, in: store) }
         reloadProfile(profileID)
-        return ImportResult(cookies: incoming.cookies.count, origins: incoming.origins.count)
+        return ImportResult(cookies: incoming.cookies.count)
     }
 
-    /// Reopens every open card on a profile so it picks up the profile's new cookies.
+    /// Reloads every open card on a profile so its pages use the profile's new cookies.
     func reloadProfile(_ profileID: UUID) {
-        for record in browsers where record.profile == profileID && pages[record.id] != nil && opening[record.id] == nil {
-            pages[record.id]?.phase = .opening
-            pages[record.id]?.contextID = nil
-            onPageChange?(record.id)
-            let id = record.id
-            let task = Task { @MainActor in
-                defer { onPageChange?(id) }
-                do {
-                    _ = try await host.request("setProfile", ["block": id.uuidString, "profileState": profileState(profileID).path])
-                    pages[id]?.phase = .open
-                    resumeStream(id)
-                } catch {
-                    pages[id]?.phase = .failed(error.localizedDescription)
-                    throw error
-                }
-            }
-            opening[id] = task
-            Task { _ = try? await task.value; opening[id] = nil }
-        }
+        for record in browsers where record.profile == profileID { tabs[record.id]?.webView.reload() }
     }
 
     var ids: Set<UUID> { Set(browsers.map(\.id)) }
@@ -368,7 +364,8 @@ final class BrowserStore {
         browsers.removeAll { $0.id == id }
         opening[id]?.cancel()
         opening[id] = nil
-        if pages.removeValue(forKey: id) != nil { host.post("close", ["block": id.uuidString]) }
+        pages[id] = nil
+        closeTab(id)
         try? database?.deleteBrowser(id: id)
         agents?.elementsChanged()
     }
@@ -403,47 +400,16 @@ final class BrowserStore {
         }
         try? database?.saveBrowser(browsers[index])
         agents(browsers[index].host)?.elementsChanged()
-        guard pages[id] != nil, opening[id] == nil else { return }
-        pages[id]?.phase = .opening
-        pages[id]?.contextID = nil
-        pages[id]?.surface = nil
-        onPageChange?(id)
-        let task = Task { @MainActor in
-            defer { onPageChange?(id) }
-            do {
-                _ = try await host.request("reconfigure", ["block": id.uuidString, "device": device.wire])
-                pages[id]?.phase = .open
-                resumeStream(id)
-            } catch {
-                pages[id]?.phase = .failed(error.localizedDescription)
-                throw error
-            }
-        }
-        opening[id] = task
-        Task {
-            _ = try? await task.value
-            opening[id] = nil
-        }
+        reopenPage(id)
     }
 
-    @ObservationIgnored private var playwrightDevices: [BrowserDevice]?
-
-    /// Every Playwright device preset WebKit can emulate, to start a custom device from.
-    func playwrightPresets() async -> [BrowserDevice] {
-        if let playwrightDevices { return playwrightDevices }
-        guard let list = (try? await host.request("devices", [:]))?["devices"] as? [[String: Any]] else { return Self.presetsFallback }
-        let devices = list.compactMap { item -> BrowserDevice? in
-            guard let name = item["name"] as? String, let width = item["width"] as? Int, let height = item["height"] as? Int else { return nil }
-            return BrowserDevice(title: name, preset: name, width: width, height: height, scale: item["scale"] as? Double ?? 1,
-                                 mobile: item["mobile"] as? Bool ?? false, touch: item["touch"] as? Bool ?? false,
-                                 userAgent: item["userAgent"] as? String)
-        }
-        playwrightDevices = devices
-        return devices
-    }
-
-    private static var presetsFallback: [BrowserDevice] {
-        BrowserDevice.presets.map { var device = $0; device.title = $0.preset ?? $0.title; return device }
+    /// Opens the card's page anew (another device or profile), at the address it showed.
+    private func reopenPage(_ id: UUID) {
+        guard pages[id] != nil else { return }
+        opening.removeValue(forKey: id)?.cancel()
+        closeTab(id)
+        pages[id] = nil
+        show(id)
     }
 
     private static func uniqueName(_ base: String, among others: [BrowserRecord]) -> String {
@@ -465,7 +431,7 @@ final class BrowserStore {
     /// Opens a page that failed or crashed again.
     func reopen(_ id: UUID) {
         guard case .failed = pages[id]?.phase else { return }
-        host.retry()
+        closeTab(id)
         pages[id] = nil
         opening[id] = nil
         show(id)
@@ -474,37 +440,48 @@ final class BrowserStore {
     /// Waits until the card's page is open, opening it if needed.
     func ready(_ id: UUID) async throws {
         if pages[id]?.phase == .open { return }
-        if case .failed(let reason) = pages[id]?.phase { throw BrowserHost.Failure(message: reason) }
+        if case .failed(let reason) = pages[id]?.phase { throw BrowserTab.Failure(message: reason) }
         if let task = opening[id] { return try await task.value }
-        guard let record = record(id) else { throw BrowserHost.Failure(message: "This browser is no longer on the board.") }
+        guard let record = record(id) else { throw BrowserTab.Failure(message: "This browser is no longer on the board.") }
         pages[id] = BrowserPage()
         onPageChange?(id)
         let task = Task { @MainActor in
-            do {
-                var params: [String: Any] = ["block": id.uuidString, "device": record.device.wire, "url": record.url,
-                                             "profileState": profileState(record.profile).path]
-                // A worktree on another host: its pages' localhost is that host's.
-                if let remote = record.host, let proxy {
-                    params["proxy"] = proxy.settings(for: remote)
-                    params["loopbackAlias"] = HostProxy.alias(for: agents(remote)?.host?.name ?? "")
-                }
-                _ = try await host.request("open", params)
-                guard pages[id] != nil else { return }
-                pages[id]?.phase = .open
-                resumeStream(id)
-                if pages[id]?.url.isEmpty == true { pages[id]?.url = record.url }
-                onPageChange?(id)
-            } catch {
-                guard pages[id] != nil else { throw error }
+            // A worktree on another host: its pages' localhost is that host's.
+            let alias = record.host.map { HostProxy.alias(for: agents($0)?.host?.name ?? "") }
+            let tab = BrowserTab(device: record.device, store: dataStore(record.profile, host: record.host), loopbackAlias: alias,
+                                 artifacts: Self.folder.appendingPathComponent("\(id.uuidString)/screenshots", isDirectory: true))
+            tabs[id] = tab
+            tab.onState = { [weak self] url, title in self?.pageState(id, url: url, title: title) }
+            tab.onCrash = { [weak self] in self?.crashed(id) }
+            // The window server gives the window its context a moment after it is ordered in.
+            for _ in 0..<40 where tab.contextID == nil { try await Task.sleep(for: .milliseconds(25)) }
+            guard tabs[id] === tab, pages[id] != nil else { return }
+            guard let context = tab.contextID else {
+                closeTab(id)
+                throw BrowserTab.Failure(message: L("The page couldn't be shown. Click to try again."))
+            }
+            pages[id]?.contextID = context
+            pages[id]?.surface = tab.size
+            pages[id]?.phase = .open
+            resumeStream(id)
+            // Queued now, so a tool that waited on `ready` runs after it, not before.
+            if !record.url.isEmpty { tab.enqueue("navigate", ["url": record.url]) }
+            if pages[id]?.url.isEmpty == true { pages[id]?.url = record.url }
+            onPageChange?(id)
+        }
+        opening[id] = task
+        // A reopen may have replaced this attempt meanwhile; leave the new one alone.
+        defer { if opening[id] == task { opening[id] = nil } }
+        do {
+            try await task.value
+        } catch {
+            if pages[id] != nil, opening[id] == task {
                 pages[id]?.phase = .failed(error.localizedDescription)
                 onPageChange?(id)
                 recoverStream(id)
-                throw error
             }
+            throw error
         }
-        opening[id] = task
-        defer { opening[id] = nil }
-        try await task.value
     }
 
     /// Goes to what the developer typed in the address field.
@@ -516,95 +493,49 @@ final class BrowserStore {
         Task { _ = try? await call("navigate", on: id, ["action": action]) }
     }
 
-    /// Runs a sidecar method on the card's page, opening it first.
+    /// Runs a browser tool (its name without `browser_`) on the card's page, opening it first.
     func call(_ method: String, on id: UUID, _ params: [String: Any]) async throws -> [String: Any] {
         try await ready(id)
-        var params = params
-        params["block"] = id.uuidString
-        return try await host.request(method, params)
+        guard let tab = tabs[id] else { throw BrowserTab.Failure(message: "This browser is not open.") }
+        return try await tab.call(method, params)
     }
 
     /// The developer's pointer and keys on the card, in page coordinates.
     func input(_ id: UUID, _ params: [String: Any]) {
         guard pages[id]?.phase == .open else { return }
-        var params = params
-        params["block"] = id.uuidString
-        let kind = params["kind"] as? String
-        if kind == "move" || kind == "wheel" {
-            // Moves and scrolls come faster than WebKit takes them: while one is in flight, keep
-            // only the latest move, and add scrolls up.
-            guard !movesInFlight.contains(id) else {
-                if kind == "wheel", let waiting = pendingMoves[id], waiting["kind"] as? String == "wheel" {
-                    for axis in ["dx", "dy"] {
-                        params[axis] = (waiting[axis] as? CGFloat ?? 0) + (params[axis] as? CGFloat ?? 0)
-                    }
-                } else if kind == "move", pendingMoves[id]?["kind"] as? String == "wheel" {
-                    return
-                }
-                pendingMoves[id] = params
-                return
-            }
-            movesInFlight.insert(id)
-            Task {
-                _ = try? await host.request("input", params)
-                movesInFlight.remove(id)
-                if let next = pendingMoves.removeValue(forKey: id) { input(id, next) }
-            }
-            return
-        }
-        pendingMoves[id] = nil
-        host.post("input", params)
+        tabs[id]?.input(params)
     }
 
     /// The text selected on the card's page.
     func copySelection(_ id: UUID) async -> String? {
         guard pages[id]?.phase == .open else { return nil }
-        return (try? await host.request("copySelection", ["block": id.uuidString]))?["text"] as? String
+        return try? await tabs[id]?.webView.evaluateJavaScript("getSelection().toString()") as? String
     }
 
-    // MARK: Sidecar
+    // MARK: Tabs
 
-    private func received(_ event: [String: Any]) {
-        guard let block = (event["block"] as? String).flatMap(UUID.init(uuidString:)), pages[block] != nil else { return }
-        switch event["event"] as? String {
-        case "frame":
-            if let width = event["width"] as? Double, let height = event["height"] as? Double {
-                taps.send(block, .header(.init(kind: "jpeg", width: width, height: height, units: "points")))
-            }
-            if let data = (event["data"] as? String).flatMap({ Data(base64Encoded: $0) }) { taps.send(block, .jpeg(data)) }
-            return
-        case "surface":
-            pages[block]?.contextID = (event["contextID"] as? NSNumber)?.uint32Value
-            if let width = event["width"] as? Double, let height = event["height"] as? Double {
-                pages[block]?.surface = CGSize(width: width, height: height)
-            }
-        case "state":
-            let url = event["url"] as? String ?? ""
-            pages[block]?.url = url
-            pages[block]?.title = event["title"] as? String ?? ""
-            if let index = browsers.firstIndex(where: { $0.id == block }), browsers[index].url != url, !url.isEmpty, url != "about:blank" {
-                browsers[index].url = url
-                try? database?.saveBrowser(browsers[index])
-            }
-        case "crashed":
-            pages[block]?.phase = .failed(L("The page crashed. Click to reload it."))
-            pages[block]?.contextID = nil
-            recoverStream(block)
-        default:
-            return
-        }
-        onPageChange?(block)
+    private func closeTab(_ id: UUID) {
+        tabs.removeValue(forKey: id)?.close()
     }
 
-    private func hostChanged(_ state: BrowserHost.State) {
-        if case .failed(let reason) = state {
-            for id in pages.keys {
-                pages[id]?.phase = .failed(reason)
-                pages[id]?.contextID = nil
-                recoverStream(id)
-            }
+    private func pageState(_ id: UUID, url: String, title: String) {
+        guard pages[id] != nil else { return }
+        pages[id]?.url = url
+        pages[id]?.title = title
+        if let index = browsers.firstIndex(where: { $0.id == id }), browsers[index].url != url, !url.isEmpty, url != "about:blank" {
+            browsers[index].url = url
+            try? database?.saveBrowser(browsers[index])
         }
-        pages.keys.forEach { onPageChange?($0) }
+        onPageChange?(id)
+    }
+
+    private func crashed(_ id: UUID) {
+        guard pages[id] != nil else { return }
+        closeTab(id)
+        pages[id]?.phase = .failed(L("The page crashed. Click to reload it."))
+        pages[id]?.contextID = nil
+        recoverStream(id)
+        onPageChange?(id)
     }
 
     /// What the card says over its page while it isn't showing one, or nil.
@@ -612,8 +543,7 @@ final class BrowserStore {
         switch pages[id]?.phase {
         case .open: nil
         case .failed(let reason): reason
-        case .opening, nil:
-            if case .preparing(let step) = host.state { step } else { L("Opening…") }
+        case .opening, nil: L("Opening…")
         }
     }
 }

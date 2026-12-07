@@ -147,6 +147,31 @@ fn bare_file_tree() -> FileTreeRecord {
     FileTreeRecord { id: id(7), worktree: "/work/tree".into(), name: "Files 2".into(), frame: Rect::new(0.0, 800.0, 1040.0, 680.0), organization: None }
 }
 
+fn event_source() -> EventSourceRecord {
+    let rule = EventRule { instruction: "Note “urgent” ones".into(), action: EventAction::Notify, window_start: Some(540), window_end: Some(1080), per_hour: 3 };
+    EventSourceRecord {
+        organization: Some(id(8)),
+        secret: "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw".into(),
+        url: Some("http://127.0.0.1:4242/hooks/00000004-abcd-4ef0-8a1b-000000000004".into()),
+        channels: vec![EventChannel { id: id(5), key: "general".into(), title: "General".into(), rules: [(id(1), rule)].into() }],
+        rules: [(id(3), EventRule::default())].into(),
+        history: vec![EventLogEntry { date: DATE, channel: "General".into(), summary: "lunch at noon?".into(), delivered_to: vec!["Ada".into()], error: Some("Bob isn't running; it gets the event once it is.".into()) }],
+        today_count: 4,
+        count_day: Some("2025-11-07".into()),
+        last_event: Some(DATE),
+        last_error: Some("The signature doesn't match.".into()),
+        ..EventSourceRecord::new(id(4), "/work/tree", "Inbox", Rect::new(20.0, -300.5, 380.0, 340.0))
+    }
+}
+
+fn bare_event_source() -> EventSourceRecord {
+    EventSourceRecord::new(id(6), "/work/tree", "Events", Rect::new(0.0, 0.0, 380.0, 340.0))
+}
+
+fn deleted_event_source() -> EventSourceRecord {
+    EventSourceRecord { deleted: Some(true), ..EventSourceRecord::new(id(7), "/work/tree", "Old", Rect::new(0.0, 0.0, 0.0, 0.0)) }
+}
+
 fn lines() -> Vec<Connection> {
     vec![Connection { id: id(8), a: id(1), b: id(2), a_side: Some(Side::Right), b_side: Some(Side::Left) }, Connection { id: id(9), a: id(1), b: id(4), a_side: None, b_side: None }]
 }
@@ -161,11 +186,17 @@ fn requests_encode_as_swift_does() {
         "setSketch", "removeSketches", "intent_worktree.list", "intent_worktree.check", "intent_worktree.create", "intent_worktree.remove",
         "intent_worktree.pendingWork", "intent_git.status", "intent_git.pull", "intent_git.commitAndPush", "intent_fs.list", "intent_fs.stat", "intent_fs.read",
         "intent_fs.write", "intent_media.get", "watchRunners", "wantMedia",
-        "intent_fs.write_piece", "intent_fs.index",
+        "intent_fs.write_piece", "intent_fs.index", "addEventSource", "updateEventSource", "removeEventSource", "regenerateEventSecret", "setEventRule",
     ];
     let requests: Vec<BoardRequest> = names.iter().map(|name| round_trip(&format!("request_{name}"))).collect();
     let at = |name: &str| names.iter().position(|each| *each == name).unwrap();
     assert_eq!(requests[at("setSketch")], BoardRequest::SetSketch(only(sketch())));
+    assert_eq!(requests[at("addEventSource")], BoardRequest::AddEventSource(only(bare_event_source())));
+    assert_eq!(requests[at("updateEventSource")], BoardRequest::UpdateEventSource(only(event_source())));
+    assert_eq!(requests[at("removeEventSource")], BoardRequest::RemoveEventSource(only(id(4))));
+    assert_eq!(requests[at("regenerateEventSecret")], BoardRequest::RegenerateEventSecret(only(id(4))));
+    let rule = EventRule { instruction: "Only the boss".into(), per_hour: 10, ..EventRule::default() };
+    assert_eq!(requests[at("setEventRule")], BoardRequest::SetEventRule { source: id(4), channel: id(5), agent: id(1), rule });
     assert_eq!(requests[at("watchRunners")], BoardRequest::WatchRunners(only(vec![id(2), id(4)])));
     assert_eq!(requests[at("removeSketches")], BoardRequest::RemoveSketches(only(vec![id(7), id(6)])));
     assert_eq!(requests[at("setImageGroup")], BoardRequest::SetImageGroup(only(group())));
@@ -224,9 +255,13 @@ fn events_encode_as_swift_does() {
         "cardAdded", "cardUpdated", "cardRemoved", "connections", "message", "runners", "runners_none", "toolCall", "postItAdded", "postItUpdated", "postItRemoved", "imageAdded", "imageUpdated",
         "imageRemoved", "attention", "held", "promptReturned", "elements", "decisions", "created", "created_refused", "fileTreeAdded", "fileTreeUpdated", "fileTreeRemoved", "imageGroups",
         "sketch", "sketchesRemoved", "progress", "answer_check", "answer_status", "answer_index", "answer_piece", "answer_pendingWork", "answer_list", "answer_media", "answer_error", "worktrees", "git", "image", "mediaFile", "mediaFile_too_large",
+        "eventSourceAdded", "eventSourceUpdated", "eventSourceRemoved",
     ];
     let events: Vec<BoardEvent> = names.iter().map(|name| round_trip(&format!("event_{name}"))).collect();
     let at = |name: &str| &events[names.iter().position(|each| *each == name).unwrap()];
+    assert_eq!(at("eventSourceAdded"), &BoardEvent::EventSourceAdded(only(bare_event_source())));
+    assert_eq!(at("eventSourceUpdated"), &BoardEvent::EventSourceUpdated(only(event_source())));
+    assert_eq!(at("eventSourceRemoved"), &BoardEvent::EventSourceRemoved(only(id(4))));
     assert_eq!(at("progress"), &BoardEvent::Progress { id: id(8), progress: IntentProgress { step: "cloning".into(), share: Some(0.5) } });
     let BoardEvent::Answer { id: answered, ok: Some(check), error: None } = at("answer_check") else { panic!("not an answer") };
     assert_eq!(*answered, id(8));
@@ -292,6 +327,7 @@ fn the_state_encodes_as_swift_does() {
     assert_eq!(state.post_its, Some(vec![post_it(), empty_post_it()]));
     assert_eq!(state.images, Some(vec![image(), video()]));
     assert_eq!(state.file_trees, Some(vec![file_tree(), bare_file_tree()]));
+    assert_eq!(state.event_sources, Some(vec![event_source(), bare_event_source()]));
     assert_eq!(state.attention.map(|queue| queue.len()), Some(3));
     assert_eq!(state.elements.map(|list| list.iter().map(|info| info.id).collect::<Vec<_>>()), Some(vec![id(5)]));
     assert_eq!(state.decisions.map(|list| list.len()), Some(3));
@@ -324,6 +360,7 @@ fn a_database_written_by_swift_reads() {
     assert_eq!(database.images().unwrap(), [image(), video()]);
     assert_eq!(database.file_trees().unwrap(), [file_tree(), bare_file_tree()]);
     assert_eq!(database.sketches().unwrap(), [stroke(), sketch()]);
+    assert_eq!(database.event_sources().unwrap(), [event_source(), bare_event_source(), deleted_event_source()]);
     assert_eq!(database.connections().unwrap(), lines());
     assert!(database.browser_ids().unwrap().is_empty());
 }
@@ -341,6 +378,7 @@ fn a_database_round_trips() {
         [image(), video()].iter().for_each(|image| database.save_image(image).unwrap());
         [file_tree(), bare_file_tree()].iter().for_each(|tree| database.save_file_tree(tree).unwrap());
         [stroke(), sketch()].iter().for_each(|item| database.save_sketch(item).unwrap());
+        [event_source(), bare_event_source(), deleted_event_source()].iter().for_each(|source| database.save_event_source(source).unwrap());
         database.save_connections(&lines()).unwrap();
     }
     let mut database = CardDatabase::open(&path).unwrap();
@@ -349,6 +387,7 @@ fn a_database_round_trips() {
     assert_eq!(database.images().unwrap(), [image(), video()]);
     assert_eq!(database.file_trees().unwrap(), [file_tree(), bare_file_tree()]);
     assert_eq!(database.sketches().unwrap(), [stroke(), sketch()]);
+    assert_eq!(database.event_sources().unwrap(), [event_source(), bare_event_source(), deleted_event_source()]);
     assert_eq!(database.connections().unwrap(), lines());
 
     let scratch = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("scratch.sqlite");

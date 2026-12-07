@@ -680,57 +680,6 @@ private func pass(_ proxy: HostProxy, host: UUID = builder) -> String {
     #expect(answer(anew)?.body == "port 3000: GET / HTTP/1.1")
 }
 
-/// A real page in the browser cards' WebKit, through the proxy: run with
-/// `AGENTBOARD_WEBKIT_PROBE=<folder holding node_modules/playwright-core>` and
-/// `AGENTBOARD_NODE=<node>` (and `PLAYWRIGHT_BROWSERS_PATH` when the home isn't the user's).
-@Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTBOARD_WEBKIT_PROBE"] != nil))
-func aRealPageReachesWhatOnlyTheHostServes() throws {
-    let environment = ProcessInfo.processInfo.environment
-    let host = Loopback()
-    let proxy = HostProxy(open: host.open)
-    let folder = try temporaryFolder("webkit")
-    defer { try? FileManager.default.removeItem(at: folder) }
-    // Nothing listens on these ports on this Mac: only the stand-in host answers them.
-    try write("""
-        import { createRequire } from 'node:module';
-        const { webkit } = createRequire(process.argv[2] + '/')('playwright-core');
-        const browser = await webkit.launch();
-        const out = [];
-        // Many pages, each in a context of its own as a card is: WebKit's first request in a
-        // context is the one that strays when it does.
-        for (let i = 0; i < 12; i++) {
-          const context = await browser.newContext({ proxy: JSON.parse(process.argv[3]) });
-          const page = await context.newPage();
-          // What the sidecar navigates to for `localhost:45173` on a host called builder (`onHost`).
-          await page.goto('http://builder.localhost:45173/index.html');
-          out.push(await page.textContent('body') + ' at ' + page.url());
-          out.push(await page.evaluate(() => fetch('/api', { method: 'POST', body: 'from the page' }).then(r => r.text())));
-          await page.goto('http://builder.localhost:43000/');
-          out.push(await page.textContent('body'));
-          await context.close();
-        }
-        const direct = await browser.newContext();
-        const lost = await (await direct.newPage()).goto('http://builder.localhost:45173/', { timeout: 5000 }).then(() => 'reached', () => 'unreachable');
-        console.log(JSON.stringify({ out, lost }));
-        await browser.close();
-        """, to: folder.appendingPathComponent("probe.mjs"))
-    let node = Process()
-    node.executableURL = URL(fileURLWithPath: try #require(environment["AGENTBOARD_NODE"]))
-    node.arguments = [folder.appendingPathComponent("probe.mjs").path, try #require(environment["AGENTBOARD_WEBKIT_PROBE"]),
-                      String(decoding: try JSONSerialization.data(withJSONObject: proxy.settings(for: builder)), as: UTF8.self)]
-    let output = Pipe()
-    node.standardOutput = output
-    try node.run()
-    let printed = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-    node.waitUntilExit()
-    for text in ["port 45173: GET /index.html HTTP/1.1 at http://builder.localhost:45173/index.html", "port 45173: POST /api HTTP/1.1 [from the page]",
-                 "port 43000: GET / HTTP/1.1"] {
-        #expect(printed.components(separatedBy: text).count - 1 == 12, "\(text): \(printed) \(host.opened)")
-    }
-    #expect(host.requests.contains { $0.contains("Host: builder.localhost:45173") }, "the server sees a localhost name")
-    #expect(printed.contains("\"lost\":\"unreachable\""), "a page without the proxy doesn't reach the host: \(printed)")
-}
-
 @Test func aCallToAHostIsWaitedForByWhatItSendsAndNoLonger() async {
     #expect(AgentStore.patience(sending: 0) == 30 && AgentStore.patience(sending: 5_000_000) == 130)
     #expect(AgentStore.patience(sending: 1 << 40) == 16 * 60)
