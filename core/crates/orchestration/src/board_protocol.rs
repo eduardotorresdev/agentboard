@@ -273,6 +273,48 @@ pub struct IntentArgs {
     /// `git.status`: also each changed file's state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<bool>,
+    // Mac build (docs/mac-build.md). `build.run` reads `project` as the Xcode project path in the repo.
+    /// `build.*`: the run's id (also `build.cancel`'s target).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
+    /// `git diff --binary` of the caller's worktree against `base`, untracked files included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch: Option<Data>,
+    /// sha256 of base + patch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// `build`, `test` or `archive`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    /// `device` or `macos`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration: Option<String>,
+    /// `build.sign`: an archive id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<String>,
+    /// `development`, `ad-hoc` or `app-store`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// `release.upload`: an ipa id or a path in the worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipa: Option<String>,
+    /// `release.submit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// `release.submit`: the build number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+    /// `build.run`: the queue's slot (mirror worktree, DerivedData, simulator).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -286,6 +328,9 @@ pub struct IntentProgress {
     pub step: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<f64>,
+    /// `build.*`: one output line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<String>,
 }
 
 /// `invalid` (bad arguments), `failed` (git or the disk said no), `unknown` (no such intent).
@@ -357,6 +402,63 @@ pub struct IntentResult {
     /// `fs.write` in pieces: the bytes in so far.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<Vec<BuildDiagnostic>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests: Option<Vec<BuildTest>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifacts: Option<Vec<BuildArtifact>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xcode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profiles: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processing: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BuildDiagnostic {
+    /// Relative to the repo root.
+    pub file: String,
+    pub line: i64,
+    pub column: i64,
+    /// `error`, `warning` or `note`.
+    pub severity: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BuildTest {
+    pub name: String,
+    pub file: String,
+    pub line: i64,
+    pub message: String,
+    /// An artifact id: the UI test's screenshot at the failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BuildArtifact {
+    pub id: String,
+    /// `xcresult`, `archive`, `ipa`, `app`, `screenshot`, `log`.
+    pub kind: String,
+    pub path: String,
+    pub size: i64,
 }
 
 /// The one unlabelled value of a Swift enum case: `{"_0": value}`.

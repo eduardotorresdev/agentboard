@@ -51,7 +51,7 @@ pub fn perform_with(intent: &str, args: &IntentArgs, home: &Path, data_folder: &
             let repository = find(args, home, true, progress)?.ok_or_else(|| invalid("The project isn't on this machine."))?;
             let is_clone = args.project.as_deref() != Some(&*text(&repository));
             if is_clone {
-                progress(IntentProgress { step: "fetching".into(), share: None });
+                progress(IntentProgress { step: "fetching".into(), share: None, line: None });
                 git(Some(&repository), &["fetch", "origin"]).map_err(failed)?;
             }
             let (path, warning) = make_worktree(&repository, branch, args.base.as_deref(), is_clone).map_err(failed)?;
@@ -201,7 +201,7 @@ fn find(args: &IntentArgs, home: &Path, making: bool, progress: &dyn Fn(IntentPr
     if let Some(parent) = clone.parent() {
         std::fs::create_dir_all(parent).map_err(|error| failed(error.to_string()))?;
     }
-    progress(IntentProgress { step: "cloning".into(), share: None });
+    progress(IntentProgress { step: "cloning".into(), share: None, line: None });
     git(None, &["clone", "--", origin, &text(&clone)]).map_err(failed)?;
     Ok(Some(clone))
 }

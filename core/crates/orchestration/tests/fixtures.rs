@@ -262,7 +262,7 @@ fn events_encode_as_swift_does() {
     assert_eq!(at("eventSourceAdded"), &BoardEvent::EventSourceAdded(only(bare_event_source())));
     assert_eq!(at("eventSourceUpdated"), &BoardEvent::EventSourceUpdated(only(event_source())));
     assert_eq!(at("eventSourceRemoved"), &BoardEvent::EventSourceRemoved(only(id(4))));
-    assert_eq!(at("progress"), &BoardEvent::Progress { id: id(8), progress: IntentProgress { step: "cloning".into(), share: Some(0.5) } });
+    assert_eq!(at("progress"), &BoardEvent::Progress { id: id(8), progress: IntentProgress { step: "cloning".into(), share: Some(0.5), line: None } });
     let BoardEvent::Answer { id: answered, ok: Some(check), error: None } = at("answer_check") else { panic!("not an answer") };
     assert_eq!(*answered, id(8));
     assert_eq!((check.start.as_deref(), check.problem.as_deref(), check.result.as_deref()), (Some("remote"), Some("open"), Some("origin")));
