@@ -35,6 +35,7 @@ struct AgentBoardApp: App {
         hosts.prepare = { [unowned hosts] in
             $0.projectTools = ProjectTools(projects: store, agents: $0, hosts: hosts)
             links.attach(to: $0)
+            $0.macBuildTools = MacBuildTools(agents: $0, local: agents)
             // Another host's store gets the board's browsers and file trees as this Mac's did above.
             if $0.host != nil {
                 browsers.attach(to: $0)
@@ -66,6 +67,7 @@ struct AgentBoardApp: App {
                 .preferredColorScheme(.dark)
                 .tint(Theme.accent)
         }
+        Settings { MacBuildSettingsView(hosts: hosts) }
         // ⌘N makes a worktree (see ContentView's shortcuts), not a second window.
         .commands {
             CommandGroup(replacing: .newItem) {}

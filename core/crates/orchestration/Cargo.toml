@@ -21,6 +21,11 @@ blurhash = "0.2"
 # Event sources' Standard Webhooks signatures (both already in the workspace).
 hmac = "0.12"
 base64 = "0.22"
+# App Store Connect (release.rs): the API over HTTPS, its ES256 token, and the .ipa's Info.plist.
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+ring = "0.17"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+plist = { version = "1", default-features = false }
 
 [dev-dependencies]
 libc.workspace = true

@@ -61,6 +61,9 @@ struct CoreResumeTests {
         #expect(resumed === watcher)
         #expect(watcher.resumed)
         try await waitUntil { watcher.known[id]?.state == .exited }
+        // `known` is updated before `onStatus` runs: wait for the callback, then give a duplicate time to show.
+        try await waitUntil { seen.withLock { $0.contains(.exited) } }
+        try await Task.sleep(for: .milliseconds(200))
         #expect(watcher.known[id]?.exitCode == 4)
         #expect(seen.withLock { $0.filter { $0 == .exited }.count } == 1)
         #expect(seen.withLock { $0.filter { $0 == .running }.count } == 1)

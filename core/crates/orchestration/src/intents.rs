@@ -168,6 +168,10 @@ pub fn perform_with(intent: &str, args: &IntentArgs, home: &Path, data_folder: &
             let data = std::fs::read(&path).map_err(|error| failed(error.to_string()))?;
             Ok(IntentResult { data: Some(Data(data)), local_path: Some(text(&path)), ..Default::default() })
         }
+        "build.run" => crate::mac_build::run(args, data_folder, progress),
+        "build.cancel" => crate::mac_build::cancel(args),
+        "build.sign" => crate::build_sign::perform(args, home, data_folder, progress),
+        "release.upload" | "release.submit" => crate::release::perform(intent, args, home, data_folder),
         _ => Err(IntentError { code: "unknown".into(), message: format!("This core can't do “{intent}”.") }),
     }
 }

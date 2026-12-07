@@ -1202,8 +1202,10 @@ impl Turn<'_> {
         catalog.add(ImageTools::VIDEO);
         catalog.add(BrowserRelay);
         catalog.add(SimulatorRelay);
+        catalog.add(crate::mac_build_relay::MacBuildRelay);
         catalog.add(ProjectRelay);
         catalog.add(WorktreeTools);
+        catalog.add(crate::release::AppStoreTools);
         catalog.add(CardTools);
         catalog.add(LayoutTools);
         catalog.add(DecisionTools);

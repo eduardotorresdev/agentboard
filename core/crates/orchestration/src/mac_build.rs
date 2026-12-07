@@ -1,0 +1,449 @@
+//! `build.run` and `build.cancel` on the Mac (docs/mac-build.md): a mirror slot synced to the
+//! caller's base and patch, one fixed `xcodebuild` command built from fields only, its lines as
+//! progress, and what the result bundle says as the answer.
+
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use runtime::LaunchSpec;
+
+use crate::board_protocol::{BuildArtifact, BuildDiagnostic, BuildTest, IntentArgs, IntentError, IntentProgress, IntentResult};
+use crate::projects::git;
+
+/// Running builds by id: the process group `build.cancel` kills.
+static RUNNING: Mutex<Option<HashMap<String, i32>>> = Mutex::new(None);
+static CANCELLED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+pub fn cancel(args: &IntentArgs) -> Result<IntentResult, IntentError> {
+    let id = args.id.as_deref().ok_or_else(|| invalid("Missing “id”."))?;
+    let group = RUNNING.lock().unwrap().as_ref().and_then(|running| running.get(id).copied()).ok_or_else(|| invalid("No such build is running."))?;
+    CANCELLED.lock().unwrap().get_or_insert_with(HashSet::new).insert(id.to_string());
+    // SAFETY: signals a process group this core started.
+    unsafe { libc::kill(-group, libc::SIGKILL) };
+    Ok(IntentResult::default())
+}
+
+pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) -> Result<IntentResult, IntentError> {
+    validate(args)?;
+    let id = args.id.as_deref().unwrap_or_default();
+    let remote = args.remote.as_deref().ok_or_else(|| invalid("Missing “remote”."))?;
+    let base = args.base.as_deref().ok_or_else(|| invalid("Missing “base”."))?;
+    let slot_number = args.slot.unwrap_or(0);
+    let mirror = data.join("build-mirrors").join(hex(&Sha256::digest(remote.as_bytes())));
+    let slot = mirror.join("slots").join(slot_number.to_string());
+    let out = data.join("build-outputs").join(id);
+    std::fs::create_dir_all(&out).map_err(|error| failed(error.to_string()))?;
+
+    let say = |step: &str, line: String| progress(IntentProgress { step: step.into(), share: None, line: Some(line) });
+    say("sync", format!("Syncing {base}"));
+    sync(remote, base, args.patch.as_ref().map(|patch| patch.0.as_slice()).unwrap_or_default(), &mirror, &slot, &out)?;
+
+    let container = container(args, &slot)?;
+    let destination = match (args.action.as_deref(), args.destination.as_deref()) {
+        (_, Some("macos")) => "platform=macOS".to_string(),
+        (Some("test"), _) => format!("id={}", simulator(slot_number)?),
+        _ => "generic/platform=iOS".to_string(),
+    };
+    let derived = mirror.join("DerivedData").join(slot_number.to_string());
+    let command = command(args, container.as_ref().map(|(flag, path)| (*flag, path.as_str())), &destination, &derived, &out);
+    let _ = std::fs::remove_dir_all(out.join("result.xcresult"));
+
+    let step = if args.action.as_deref() == Some("test") { "test" } else { "build" };
+    let spec = crate::sandbox::wrap(
+        LaunchSpec { executable: command[0].clone(), arguments: command[1..].to_vec(), environment: HashMap::new(), directory: text(&slot) },
+        &text(&slot),
+        data,
+    );
+    let exit = execute(id, &spec, &|line| say(step, line))?;
+
+    say("collect", "Reading the result bundle".into());
+    let bundle = out.join("result.xcresult");
+    let files = git(Some(&slot), &["ls-files"]).unwrap_or_default();
+    let diagnostics = xcresult(&["get", "build-results"], &bundle).map(|json| diagnostics(&json, &slot)).unwrap_or_default();
+    let mut artifacts = Vec::new();
+    let mut tests = Vec::new();
+    if step == "test" {
+        let shots = screenshots(&bundle, &out);
+        tests = xcresult(&["get", "test-results", "tests"], &bundle).map(|json| failing_tests(&json, &slot, &files)).unwrap_or_default();
+        for test in &mut tests {
+            if let Some(file) = test.screenshot.take().and_then(|identifier| shots.get(&identifier).cloned()) {
+                let artifact = artifact(id, "screenshot", &out, &file);
+                test.screenshot = Some(artifact.id.clone());
+                artifacts.push(artifact);
+            }
+        }
+    }
+    if bundle.exists() {
+        artifacts.push(artifact(id, "xcresult", &out, &bundle));
+    }
+    let archive = out.join("App.xcarchive");
+    if archive.exists() {
+        artifacts.push(artifact(id, "archive", &out, &archive));
+    }
+    let xcode = Command::new("xcodebuild").arg("-version").output().ok().map(|output| String::from_utf8_lossy(&output.stdout).lines().next().unwrap_or_default().to_string());
+    Ok(IntentResult {
+        id: Some(id.into()),
+        exit: Some(exit),
+        diagnostics: Some(diagnostics),
+        tests: Some(tests),
+        artifacts: Some(artifacts),
+        command: Some(command),
+        state: args.state.clone(),
+        xcode,
+        ..Default::default()
+    })
+}
+
+/// The fields that become paths or arguments, checked before anything runs.
+fn validate(args: &IntentArgs) -> Result<(), IntentError> {
+    let id = args.id.as_deref().ok_or_else(|| invalid("Missing “id”."))?;
+    if id.is_empty() || id.starts_with('.') || !id.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
+        return Err(invalid("Invalid “id”."));
+    }
+    let scheme = args.scheme.as_deref().ok_or_else(|| invalid("Missing “scheme”."))?;
+    for (name, value) in [("scheme", Some(scheme)), ("configuration", args.configuration.as_deref()), ("project", args.project.as_deref()), ("workspace", args.workspace.as_deref())] {
+        if value.is_some_and(|value| !plain(value)) {
+            return Err(invalid(format!("Invalid “{name}”.")));
+        }
+    }
+    for (name, value) in [("project", args.project.as_deref()), ("workspace", args.workspace.as_deref())] {
+        if value.is_some_and(|value| value.starts_with('/') || value.split('/').any(|part| part == "..")) {
+            return Err(invalid(format!("“{name}” must be a path inside the repository.")));
+        }
+    }
+    if !matches!(args.action.as_deref(), Some("build" | "test" | "archive")) {
+        return Err(invalid("“action” must be build, test or archive."));
+    }
+    if !matches!(args.destination.as_deref(), None | Some("device" | "macos")) {
+        return Err(invalid("“destination” must be device or macos."));
+    }
+    // `ext::` and `fd::` run commands; a leading dash would be an option.
+    if args.remote.as_deref().is_some_and(|remote| remote.starts_with('-') || remote.contains("::")) {
+        return Err(invalid("Invalid “remote”."));
+    }
+    Ok(())
+}
+
+fn plain(value: &str) -> bool {
+    !value.is_empty() && !value.starts_with('-') && value.chars().all(|c| c.is_ascii_alphanumeric() || " ._/-".contains(c))
+}
+
+/// `xcodebuild <action> …` as an argument array; `destination` is the resolved `-destination`.
+fn command(args: &IntentArgs, container: Option<(&str, &str)>, destination: &str, derived: &Path, out: &Path) -> Vec<String> {
+    let action = args.action.as_deref().unwrap_or("build");
+    let configuration = args.configuration.clone().unwrap_or_else(|| if action == "archive" { "Release" } else { "Debug" }.into());
+    let mut list: Vec<String> = vec!["xcodebuild".into(), action.into(), "-scheme".into(), args.scheme.clone().unwrap_or_default()];
+    if let Some((flag, path)) = container {
+        list.extend([flag.to_string(), path.to_string()]);
+    }
+    list.extend(["-configuration".into(), configuration, "-destination".into(), destination.into()]);
+    list.extend(["-derivedDataPath".into(), text(derived), "-resultBundlePath".into(), text(&out.join("result.xcresult"))]);
+    if action == "archive" {
+        list.extend(["-archivePath".into(), text(&out.join("App.xcarchive"))]);
+    }
+    list.push(if destination.starts_with("id=") { "CODE_SIGN_IDENTITY=-" } else { "CODE_SIGNING_ALLOWED=NO" }.into());
+    list
+}
+
+/// The workspace or project to build: the one given, else the only one at the repo root.
+fn container(args: &IntentArgs, slot: &Path) -> Result<Option<(&'static str, String)>, IntentError> {
+    if let Some(workspace) = &args.workspace {
+        return Ok(Some(("-workspace", workspace.clone())));
+    }
+    if let Some(project) = &args.project {
+        return Ok(Some(("-project", project.clone())));
+    }
+    let names: Vec<String> = std::fs::read_dir(slot).map(|read| read.filter_map(|entry| entry.ok()).map(|entry| entry.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+    for (flag, suffix) in [("-workspace", ".xcworkspace"), ("-project", ".xcodeproj")] {
+        let found: Vec<&String> = names.iter().filter(|name| name.ends_with(suffix)).collect();
+        match found.len() {
+            0 => continue,
+            1 => return Ok(Some((flag, found[0].clone()))),
+            _ => return Err(invalid(format!("More than one {suffix} at the repository root; name one."))),
+        }
+    }
+    // None at the root: xcodebuild finds a Swift package itself.
+    Ok(None)
+}
+
+/// The slot checked out at `base` with `patch` applied.
+fn sync(remote: &str, base: &str, patch: &[u8], mirror: &Path, slot: &Path, out: &Path) -> Result<(), IntentError> {
+    if base.starts_with('-') {
+        return Err(invalid("Invalid “base”."));
+    }
+    if !mirror.join("HEAD").exists() {
+        std::fs::create_dir_all(mirror.parent().unwrap_or(mirror)).map_err(|error| failed(error.to_string()))?;
+        git(None, &["clone", "--bare", "--", remote, &text(mirror)]).map_err(failed)?;
+    }
+    git(Some(mirror), &["fetch", "origin", base]).map_err(failed)?;
+    if !slot.join(".git").exists() {
+        let _ = git(Some(mirror), &["worktree", "prune"]);
+        git(Some(mirror), &["worktree", "add", "--force", "--detach", &text(slot), base]).map_err(failed)?;
+    }
+    git(Some(slot), &["checkout", "--force", "--detach", base]).map_err(failed)?;
+    git(Some(slot), &["clean", "-ffdx", "-e", "DerivedData"]).map_err(failed)?;
+    if !patch.is_empty() {
+        let file = out.join("patch.diff");
+        std::fs::write(&file, patch).map_err(|error| failed(error.to_string()))?;
+        git(Some(slot), &["apply", "--binary", &text(&file)]).map_err(|message| IntentError { code: "patch".into(), message })?;
+    }
+    Ok(())
+}
+
+/// The hidden simulator of `slot`, made once on the newest iOS runtime.
+fn simulator(slot: i64) -> Result<String, IntentError> {
+    let name = format!("agentboard-test-{slot}");
+    let json = |arguments: &[&str]| -> Result<Value, IntentError> {
+        let output = Command::new("xcrun").args(arguments).output().map_err(|error| failed(error.to_string()))?;
+        serde_json::from_slice(&output.stdout).map_err(|_| failed("simctl gave no list."))
+    };
+    let devices = json(&["simctl", "list", "devices", "-j"])?;
+    let existing = devices["devices"].as_object().into_iter().flat_map(|all| all.values()).filter_map(Value::as_array).flatten().find(|device| device["name"] == name.as_str());
+    if let Some(udid) = existing.and_then(|device| device["udid"].as_str()) {
+        return Ok(udid.into());
+    }
+    let runtimes = json(&["simctl", "list", "runtimes", "-j"])?;
+    let runtime = runtimes["runtimes"].as_array().into_iter().flatten().filter(|runtime| runtime["platform"] == "iOS" && runtime["isAvailable"] == true).last().ok_or_else(|| failed("No iOS simulator runtime is installed."))?;
+    let device_type = runtime["supportedDeviceTypes"].as_array().into_iter().flatten().find(|kind| kind["productFamily"] == "iPhone").and_then(|kind| kind["identifier"].as_str()).ok_or_else(|| failed("No iPhone simulator is available."))?;
+    let output = Command::new("xcrun").args(["simctl", "create", &name, device_type, runtime["identifier"].as_str().unwrap_or_default()]).output().map_err(|error| failed(error.to_string()))?;
+    let udid = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !output.status.success() || udid.is_empty() {
+        return Err(failed(String::from_utf8_lossy(&output.stderr).trim().to_string()));
+    }
+    Ok(udid)
+}
+
+/// Runs `spec` in a process group of its own, each output line to `line`; its exit code.
+fn execute(id: &str, spec: &LaunchSpec, line: &dyn Fn(String)) -> Result<i64, IntentError> {
+    let mut child = Command::new(&spec.executable)
+        .args(&spec.arguments)
+        .envs(&spec.environment)
+        .current_dir(&spec.directory)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(|error| failed(format!("{} didn't run: {error}", spec.executable)))?;
+    RUNNING.lock().unwrap().get_or_insert_with(HashMap::new).insert(id.into(), child.id() as i32);
+    let (send, lines) = std::sync::mpsc::channel();
+    let readers: Vec<_> = [child.stdout.take().map(|out| Box::new(out) as Box<dyn std::io::Read + Send>), child.stderr.take().map(|err| Box::new(err) as Box<dyn std::io::Read + Send>)]
+        .into_iter()
+        .flatten()
+        .map(|stream| {
+            let send = send.clone();
+            std::thread::spawn(move || BufReader::new(stream).lines().map_while(Result::ok).for_each(|text| drop(send.send(text))))
+        })
+        .collect();
+    drop(send);
+    lines.iter().for_each(line);
+    readers.into_iter().for_each(|reader| drop(reader.join()));
+    let status = child.wait();
+    RUNNING.lock().unwrap().as_mut().map(|running| running.remove(id));
+    if CANCELLED.lock().unwrap().as_mut().is_some_and(|cancelled| cancelled.remove(id)) {
+        return Err(IntentError { code: "cancelled".into(), message: "The build was cancelled.".into() });
+    }
+    Ok(status.map_err(|error| failed(error.to_string()))?.code().unwrap_or(-1) as i64)
+}
+
+fn xcresult(subcommand: &[&str], bundle: &Path) -> Option<Value> {
+    let output = Command::new("xcrun").arg("xcresulttool").args(subcommand).args(["--path", &text(bundle), "--compact"]).output().ok()?;
+    serde_json::from_slice(&output.stdout).ok()
+}
+
+/// `build-results` issues; a `sourceURL` is `file:///…#StartingLineNumber=…&StartingColumnNumber=…` (0-based).
+fn diagnostics(json: &Value, slot: &Path) -> Vec<BuildDiagnostic> {
+    let mut list = Vec::new();
+    for (key, severity) in [("errors", "error"), ("warnings", "warning"), ("analyzerWarnings", "warning")] {
+        for issue in json[key].as_array().into_iter().flatten() {
+            let url = issue["sourceURL"].as_str().unwrap_or_default();
+            let (path, fragment) = url.split_once('#').unwrap_or((url, ""));
+            let number = |name: &str| fragment.split('&').find_map(|pair| pair.strip_prefix(name)?.strip_prefix('=')?.parse::<i64>().ok()).map(|n| n + 1).unwrap_or(0);
+            list.push(BuildDiagnostic {
+                file: relative(path.strip_prefix("file://").unwrap_or(path), slot),
+                line: number("StartingLineNumber"),
+                column: number("StartingColumnNumber"),
+                severity: severity.into(),
+                message: issue["message"].as_str().unwrap_or_default().into(),
+            });
+        }
+    }
+    list
+}
+
+/// Failed test cases of `test-results tests`; `screenshot` holds the test identifier of a UI
+/// test until it is swapped for its attachment's artifact id. `files` is `git ls-files`.
+fn failing_tests(json: &Value, slot: &Path, files: &str) -> Vec<BuildTest> {
+    fn walk(node: &Value, ui: bool, slot: &Path, files: &str, list: &mut Vec<BuildTest>) {
+        let ui = ui || node["nodeType"] == "UI test bundle";
+        let children = node["children"].as_array().map(Vec::as_slice).unwrap_or_default();
+        if node["nodeType"] == "Test Case" && node["result"] == "Failed" {
+            let identifier = node["nodeIdentifier"].as_str().or(node["name"].as_str()).unwrap_or_default();
+            for failure in children.iter().filter(|child| child["nodeType"] == "Failure Message") {
+                let text = failure["name"].as_str().unwrap_or_default();
+                let (file, line, message) = located(text).unwrap_or(("", 0, text));
+                let file = if file.contains('/') { relative(file, slot) } else { files.lines().find(|path| *path == file || path.ends_with(&format!("/{file}"))).unwrap_or(file).to_string() };
+                list.push(BuildTest { name: identifier.into(), file, line, message: message.into(), screenshot: ui.then(|| identifier.to_string()) });
+            }
+            return;
+        }
+        children.iter().for_each(|child| walk(child, ui, slot, files, list));
+    }
+    let mut list = Vec::new();
+    json["testNodes"].as_array().into_iter().flatten().for_each(|node| walk(node, false, slot, files, &mut list));
+    list
+}
+
+/// `File.swift:42: message` split in three.
+fn located(text: &str) -> Option<(&str, i64, &str)> {
+    text.match_indices(':').find_map(|(at, _)| {
+        let rest = &text[at + 1..];
+        let (number, message) = rest.split_once(": ")?;
+        Some((&text[..at], number.parse().ok()?, message))
+    })
+}
+
+/// The failure screenshots, by test identifier.
+fn screenshots(bundle: &Path, out: &Path) -> HashMap<String, PathBuf> {
+    let folder = out.join("attachments");
+    let exported = Command::new("xcrun").args(["xcresulttool", "export", "attachments", "--only-failures", "--path", &text(bundle), "--output-path", &text(&folder)]).output();
+    let manifest: Value = exported.ok().and_then(|_| std::fs::read(folder.join("manifest.json")).ok()).and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+    let mut found = HashMap::new();
+    for test in manifest.as_array().into_iter().flatten() {
+        let image = test["attachments"].as_array().into_iter().flatten().filter_map(|attachment| attachment["exportedFileName"].as_str()).find(|name| name.ends_with(".png") || name.ends_with(".jpeg") || name.ends_with(".jpg"));
+        if let (Some(identifier), Some(image)) = (test["testIdentifier"].as_str(), image) {
+            found.insert(identifier.to_string(), folder.join(image));
+        }
+    }
+    found
+}
+
+fn artifact(id: &str, kind: &str, out: &Path, path: &Path) -> BuildArtifact {
+    let inside = path.strip_prefix(out).map(text).unwrap_or_default();
+    BuildArtifact { id: format!("{id}/{inside}"), kind: kind.into(), path: text(path), size: size(path) as i64 }
+}
+
+fn size(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return 0 };
+    if !meta.is_dir() {
+        return meta.len();
+    }
+    std::fs::read_dir(path).map(|read| read.filter_map(|entry| entry.ok()).map(|entry| size(&entry.path())).sum()).unwrap_or(0)
+}
+
+/// `path` relative to the repo root, as the host maps it onto its own worktree.
+fn relative(path: &str, slot: &Path) -> String {
+    let real = std::fs::canonicalize(slot).unwrap_or_else(|_| slot.to_path_buf());
+    [slot, real.as_path()].iter().find_map(|root| Path::new(path).strip_prefix(root).ok()).map(text).unwrap_or_else(|| path.to_string())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn invalid(message: impl Into<String>) -> IntentError {
+    IntentError { code: "invalid".into(), message: message.into() }
+}
+
+fn failed(message: impl Into<String>) -> IntentError {
+    IntentError { code: "failed".into(), message: message.into() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(action: &str) -> IntentArgs {
+        IntentArgs { id: Some("b1".into()), action: Some(action.into()), scheme: Some("App".into()), remote: Some("git@github.com:a/b.git".into()), ..Default::default() }
+    }
+
+    #[test]
+    fn commands_per_action_and_destination() {
+        let (derived, out) = (Path::new("/d"), Path::new("/o"));
+        let build = command(&args("build"), Some(("-project", "App.xcodeproj")), "generic/platform=iOS", derived, out);
+        assert_eq!(build.join(" "), "xcodebuild build -scheme App -project App.xcodeproj -configuration Debug -destination generic/platform=iOS -derivedDataPath /d -resultBundlePath /o/result.xcresult CODE_SIGNING_ALLOWED=NO");
+        let archive = command(&args("archive"), Some(("-workspace", "App.xcworkspace")), "platform=macOS", derived, out);
+        assert_eq!(archive.join(" "), "xcodebuild archive -scheme App -workspace App.xcworkspace -configuration Release -destination platform=macOS -derivedDataPath /d -resultBundlePath /o/result.xcresult -archivePath /o/App.xcarchive CODE_SIGNING_ALLOWED=NO");
+        let test = command(&args("test"), None, "id=ABC", derived, out);
+        assert_eq!(test.join(" "), "xcodebuild test -scheme App -configuration Debug -destination id=ABC -derivedDataPath /d -resultBundlePath /o/result.xcresult CODE_SIGN_IDENTITY=-");
+    }
+
+    #[test]
+    fn rejects_unsafe_fields() {
+        assert!(validate(&args("build")).is_ok());
+        let cases: [fn(&mut IntentArgs); 8] = [
+            |a| a.scheme = Some("App;rm".into()),
+            |a| a.scheme = Some("-quiet".into()),
+            |a| a.project = Some("../x.xcodeproj".into()),
+            |a| a.workspace = Some("/etc/x.xcworkspace".into()),
+            |a| a.action = Some("clean".into()),
+            |a| a.destination = Some("tvos".into()),
+            |a| a.id = Some("../x".into()),
+            |a| a.remote = Some("ext::sh -c x".into()),
+        ];
+        for change in cases {
+            let mut bad = args("build");
+            change(&mut bad);
+            assert_eq!(validate(&bad).unwrap_err().code, "invalid", "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_patch_that_does_not_apply_is_code_patch() {
+        let root = std::env::temp_dir().join(format!("mac-build-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let origin = root.join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        let run = |dir: &Path, list: &[&str]| git(Some(dir), list).unwrap();
+        run(&origin, &["init", "-q"]);
+        std::fs::write(origin.join("a.txt"), "one\n").unwrap();
+        run(&origin, &["add", "."]);
+        run(&origin, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "a"]);
+        let base = run(&origin, &["rev-parse", "HEAD"]);
+        let (mirror, out) = (root.join("mirror"), root.join("out"));
+        std::fs::create_dir_all(&out).unwrap();
+        let patch = b"--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-nope\n+two\n";
+        let error = sync(&text(&origin), &base, patch, &mirror, &mirror.join("slots/0"), &out).unwrap_err();
+        assert_eq!(error.code, "patch", "{error:?}");
+        let good = b"--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+two\n";
+        sync(&text(&origin), &base, good, &mirror, &mirror.join("slots/0"), &out).unwrap();
+        assert_eq!(std::fs::read_to_string(mirror.join("slots/0/a.txt")).unwrap(), "two\n");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reads_the_result_bundle() {
+        let slot = Path::new("/m/slots/0");
+        let build: Value = serde_json::json!({"errors": [{"issueType": "Swift Compiler Error", "message": "cannot find 'x' in scope",
+            "sourceURL": "file:///m/slots/0/App/View.swift#EndingColumnNumber=9&EndingLineNumber=11&StartingColumnNumber=4&StartingLineNumber=11"}],
+            "warnings": [{"issueType": "Warning", "message": "linker said so"}], "analyzerWarnings": []});
+        assert_eq!(diagnostics(&build, slot), vec![
+            BuildDiagnostic { file: "App/View.swift".into(), line: 12, column: 5, severity: "error".into(), message: "cannot find 'x' in scope".into() },
+            BuildDiagnostic { file: "".into(), line: 0, column: 0, severity: "warning".into(), message: "linker said so".into() },
+        ]);
+        let tests: Value = serde_json::json!({"testNodes": [{"nodeType": "Test Plan", "name": "App", "children": [
+            {"nodeType": "Unit test bundle", "name": "AppTests", "children": [{"nodeType": "Test Suite", "name": "MathTests", "children": [
+                {"nodeType": "Test Case", "name": "testAdd()", "nodeIdentifier": "MathTests/testAdd()", "result": "Failed", "children": [
+                    {"nodeType": "Failure Message", "name": "MathTests.swift:7: XCTAssertEqual failed: (\"1\") is not equal to (\"2\")"}]},
+                {"nodeType": "Test Case", "name": "testOk()", "result": "Passed"}]}]},
+            {"nodeType": "UI test bundle", "name": "AppUITests", "children": [
+                {"nodeType": "Test Case", "name": "testTap()", "nodeIdentifier": "UITests/testTap()", "result": "Failed", "children": [
+                    {"nodeType": "Failure Message", "name": "UITests.swift:3: No button"}]}]}]}]});
+        let found = failing_tests(&tests, slot, "AppTests/MathTests.swift\nAppUITests/UITests.swift\n");
+        assert_eq!(found, vec![
+            BuildTest { name: "MathTests/testAdd()".into(), file: "AppTests/MathTests.swift".into(), line: 7, message: "XCTAssertEqual failed: (\"1\") is not equal to (\"2\")".into(), screenshot: None },
+            BuildTest { name: "UITests/testTap()".into(), file: "AppUITests/UITests.swift".into(), line: 3, message: "No button".into(), screenshot: Some("UITests/testTap()".into()) },
+        ]);
+    }
+}

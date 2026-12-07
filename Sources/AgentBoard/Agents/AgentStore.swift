@@ -130,6 +130,7 @@ final class AgentStore {
     @ObservationIgnored var chatTools: ((String, [String: Any], UUID) -> ToolResult)?
     /// Runs the simulator tools agents call through the core.
     @ObservationIgnored var simulatorTools: SimulatorTools?
+    @ObservationIgnored var macBuildTools: MacBuildTools?
     @ObservationIgnored var projectTools: ProjectTools?
     /// Where the board's other elements come from (browsers, file trees), by family; the core
     /// keeps lines to them.
@@ -544,6 +545,7 @@ final class AgentStore {
                     : name.hasPrefix("project_") || name.hasPrefix("worktree_") || name.hasPrefix("host_")
                     ? await projectTools?.call(name, arguments: parsed, caller: caller)
                     : name.hasPrefix("simulator_") ? await simulatorTools?.call(name, arguments: parsed, caller: caller)
+                    : name.hasPrefix("mac_") ? await macBuildTools?.call(name, arguments: parsed, caller: caller)
                     : await browserTools?.call(name, arguments: parsed, caller: caller)
                 link.send(.toolResult(call: call, result: WireToolResult(result
                     ?? .error("This board can't run “\(name)”."))))
