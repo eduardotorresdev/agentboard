@@ -189,6 +189,57 @@ final class Database {
         try addColumn("simulators", "host TEXT")
         // Where the user dragged a project in the sidebar; null (never moved) sorts after, by name.
         try addColumn("projects", "position INTEGER")
+        try recoverOldBoards(file: url)
+    }
+
+    /// Once (user_version 0 -> 1): project boards and organization boards from before loose
+    /// workspaces that still have elements, but that the sidebar doesn't list, become loose
+    /// workspaces where they are. Copies the database aside first when there is something to add.
+    private func recoverOldBoards(file: URL) throws {
+        guard try userVersion() < 1 else { return }
+        let tables = ["agents", "postits", "images", "sketches", "browsers", "simulators", "chats", "filetrees", "file_trees"]
+        let union = try tables.filter(tableExists).map { "SELECT worktree FROM \($0)" }.joined(separator: " UNION ")
+        var found: [String] = []
+        if !union.isEmpty {
+            let stmt = try prepare("SELECT worktree FROM (\(union)) WHERE worktree NOT IN (SELECT path FROM loose_workspaces)")
+            defer { sqlite3_finalize(stmt) }
+            while sqlite3_step(stmt) == SQLITE_ROW { found.append(String(cString: sqlite3_column_text(stmt, 0))) }
+        }
+        let boards = found.filter { ($0.hasSuffix("/board")) && LooseWorkspace.organization(of: $0) != nil }
+        if !boards.isEmpty {
+            let backup = file.deletingLastPathComponent().appendingPathComponent(file.lastPathComponent + ".before-board-recovery")
+            if !FileManager.default.fileExists(atPath: backup.path) {
+                let stmt = try prepare("VACUUM INTO ?")
+                defer { sqlite3_finalize(stmt) }
+                bind(stmt, 1, backup.path)
+                guard sqlite3_step(stmt) == SQLITE_DONE else { throw error() }
+            }
+        }
+        // Immediate: the core may write to this file too; take the lock up front, within the busy timeout.
+        try execute("BEGIN IMMEDIATE")
+        do {
+            for board in boards {
+                guard let organization = LooseWorkspace.organization(of: board) else { continue }
+                try addLooseWorkspace(board, to: organization)
+                if let id = LooseWorkspace.projectBoardID(board) {
+                    let stmt = try prepare("INSERT OR IGNORE INTO worktree_aliases (path, alias) SELECT ?, name FROM projects WHERE id = ?")
+                    defer { sqlite3_finalize(stmt) }
+                    bind(stmt, 1, board)
+                    sqlite3_bind_int64(stmt, 2, id)
+                    guard sqlite3_step(stmt) == SQLITE_DONE else { throw error() }
+                }
+            }
+            try execute("PRAGMA user_version = 1; COMMIT")
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
+    }
+
+    private func userVersion() throws -> Int32 {
+        let stmt = try prepare("PRAGMA user_version")
+        defer { sqlite3_finalize(stmt) }
+        return sqlite3_step(stmt) == SQLITE_ROW ? sqlite3_column_int(stmt, 0) : 0
     }
 
     /// Adds a column unless it is there. Another process adding it at the same moment (both

@@ -23,7 +23,24 @@ enum LooseWorkspace {
     static func contains(_ path: String) -> Bool {
         guard path.hasPrefix(root) else { return false }
         let parts = Array(path.dropFirst(root.count).split(separator: "/", omittingEmptySubsequences: false).dropFirst())
-        return parts == ["board"] || (parts.count == 2 && parts[0] == "workspaces" && !parts[1].isEmpty)
+        return parts == ["board"] || (parts.count == 2 && parts[0] == "workspaces" && !parts[1].isEmpty) || isProjectBoard(parts)
+    }
+
+    /// A project's own board from before loose workspaces (`projects/<id>/board`): kept where it is.
+    static func projectBoardID(_ path: String) -> Int64? {
+        guard path.hasPrefix(root) else { return nil }
+        let parts = Array(path.dropFirst(root.count).split(separator: "/", omittingEmptySubsequences: false).dropFirst())
+        return isProjectBoard(parts) ? Int64(parts[1]) : nil
+    }
+
+    private static func isProjectBoard(_ parts: [Substring]) -> Bool {
+        parts.count == 3 && parts[0] == "projects" && Int64(parts[1]) != nil && parts[2] == "board"
+    }
+
+    /// The organization whose folder holds `path`, if it is a loose workspace's.
+    static func organization(of path: String) -> UUID? {
+        guard contains(path) else { return nil }
+        return path.dropFirst(root.count).split(separator: "/").first.flatMap { UUID(uuidString: String($0)) }
     }
 
     static let symbol = "scribble.variable"

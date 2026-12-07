@@ -330,3 +330,35 @@ private func waitUntil(_ condition: () -> Bool) async throws {
     let made = try Git.createWorktree(branch: "fresh", in: repository.path)
     #expect(Git.headCommit(in: made.path) == main)
 }
+
+/// Project boards from before loose workspaces that still have elements come back once, as loose
+/// workspaces titled by their project; empty ones don't, and a second run adds nothing.
+@Test func oldProjectBoardsWithElementsBecomeLooseWorkspacesOnce() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("agentboard.sqlite")
+    let organization = OrganizationHome.defaultID
+    let projects = OrganizationHome.folder(organization).appendingPathComponent("projects").path
+    let full = projects + "/1/board", empty = projects + "/2/board"
+    _ = try Database(url: url)
+    var raw: OpaquePointer?
+    #expect(sqlite3_open(url.path, &raw) == SQLITE_OK)
+    #expect(sqlite3_exec(raw, """
+        INSERT INTO projects (id, name, path, organization) VALUES (1, 'pbs', '/p/pbs', '\(organization.uuidString)'), (2, 'other', '/p/other', '\(organization.uuidString)');
+        CREATE TABLE sketches (id TEXT PRIMARY KEY, worktree TEXT NOT NULL);
+        INSERT INTO sketches VALUES ('s', '\(full)');
+        PRAGMA user_version = 0;
+        """, nil, nil, nil) == SQLITE_OK)
+    sqlite3_close(raw)
+    #expect(LooseWorkspace.contains(full))
+
+    let database = try Database(url: url)
+    #expect(try database.looseWorkspaces(in: organization) == [full])
+    #expect(try database.aliases()[full] == "pbs")
+    #expect(try database.aliases()[empty] == nil)
+    #expect(FileManager.default.fileExists(atPath: url.path + ".before-board-recovery"))
+
+    try database.removeLooseWorkspace(full)
+    #expect(try Database(url: url).looseWorkspaces(in: organization).isEmpty)
+}
