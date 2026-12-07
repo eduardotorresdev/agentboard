@@ -1014,8 +1014,8 @@ fn the_tools_are_listed_with_their_instructions() {
     let expected = "list_peers list_foreign_agents send_message runner_start runner_list runner_logs runner_stop runner_restart runner_input runner_close postit_create postit_read postit_write postit_edit \
                     image_create image_read image_replace image_resize image_remove video_create video_read video_replace video_resize video_remove browser_open browser_list browser_navigate browser_snapshot \
                     browser_screenshot browser_click browser_type browser_press browser_scroll browser_evaluate browser_console browser_wait simulator_open simulator_list \
-                    simulator_snapshot simulator_screenshot simulator_tap simulator_swipe simulator_type simulator_press simulator_wait simulator_close project_list project_create chat_send \
-                    worktree_set_title host_list worktree_create worktree_remove agent_start agent_close agent_clear agent_compact terminal_open postit_remove element_connect browser_close \
+                    simulator_snapshot simulator_screenshot simulator_tap simulator_swipe simulator_type simulator_press simulator_wait simulator_close mac_build mac_sign mac_build_status mac_build_cancel project_list project_create chat_send \
+                    worktree_set_title host_list worktree_create worktree_remove app_store_upload app_store_submit agent_start agent_close agent_clear agent_compact terminal_open postit_remove element_connect browser_close \
                     element_layout board_screenshot element_move group_create group_edit group_remove \
                     decision_guide decision_open decision_echo decision_withdraw";
     assert_eq!(names, expected.split_whitespace().collect::<Vec<_>>());
