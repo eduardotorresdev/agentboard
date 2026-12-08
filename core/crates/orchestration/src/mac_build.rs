@@ -170,6 +170,9 @@ fn command(args: &IntentArgs, container: Option<(&str, &str)>, destination: &str
     if action == "archive" {
         list.extend(["-archivePath".into(), text(&out.join("App.xcarchive"))]);
     }
+    // SwiftPM sandboxes manifest evaluation and macOS refuses a sandbox inside ours (`seatbelt`);
+    // this per-run default turns that off without touching the user's Xcode preferences.
+    list.push("-IDEPackageSupportDisableManifestSandbox=YES".into());
     list.push(if destination.starts_with("id=") { "CODE_SIGN_IDENTITY=-" } else { "CODE_SIGNING_ALLOWED=NO" }.into());
     list
 }
@@ -441,11 +444,11 @@ mod tests {
     fn commands_per_action_and_destination() {
         let (derived, out) = (Path::new("/d"), Path::new("/o"));
         let build = command(&args("build"), Some(("-project", "App.xcodeproj")), "generic/platform=iOS", derived, out);
-        assert_eq!(build.join(" "), "xcodebuild build -scheme App -project App.xcodeproj -configuration Debug -destination generic/platform=iOS -derivedDataPath /d -resultBundlePath /o/result.xcresult CODE_SIGNING_ALLOWED=NO");
+        assert_eq!(build.join(" "), "xcodebuild build -scheme App -project App.xcodeproj -configuration Debug -destination generic/platform=iOS -derivedDataPath /d -resultBundlePath /o/result.xcresult -IDEPackageSupportDisableManifestSandbox=YES CODE_SIGNING_ALLOWED=NO");
         let archive = command(&args("archive"), Some(("-workspace", "App.xcworkspace")), "platform=macOS", derived, out);
-        assert_eq!(archive.join(" "), "xcodebuild archive -scheme App -workspace App.xcworkspace -configuration Release -destination platform=macOS -derivedDataPath /d -resultBundlePath /o/result.xcresult -archivePath /o/App.xcarchive CODE_SIGNING_ALLOWED=NO");
+        assert_eq!(archive.join(" "), "xcodebuild archive -scheme App -workspace App.xcworkspace -configuration Release -destination platform=macOS -derivedDataPath /d -resultBundlePath /o/result.xcresult -archivePath /o/App.xcarchive -IDEPackageSupportDisableManifestSandbox=YES CODE_SIGNING_ALLOWED=NO");
         let test = command(&args("test"), None, "id=ABC", derived, out);
-        assert_eq!(test.join(" "), "xcodebuild test -scheme App -configuration Debug -destination id=ABC -derivedDataPath /d -resultBundlePath /o/result.xcresult CODE_SIGN_IDENTITY=-");
+        assert_eq!(test.join(" "), "xcodebuild test -scheme App -configuration Debug -destination id=ABC -derivedDataPath /d -resultBundlePath /o/result.xcresult -IDEPackageSupportDisableManifestSandbox=YES CODE_SIGN_IDENTITY=-");
     }
 
     #[test]
