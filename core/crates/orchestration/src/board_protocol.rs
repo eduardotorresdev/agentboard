@@ -336,6 +336,27 @@ pub struct IntentArgs {
     /// `build.run`: the queue's slot (mirror worktree, DerivedData, simulator).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<i64>,
+    /// `build.sign` on the Mac: the App Store Connect key the app read from its Keychain; only the
+    /// app reads the Keychain, so the core never runs a tool an agent could also run to read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_store_key: Option<AppStoreKey>,
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppStoreKey {
+    pub key_id: String,
+    pub issuer_id: String,
+    pub team_id: String,
+    /// The `.p8` contents.
+    pub p8: String,
+}
+
+/// Redacted: the key never reaches a log, a panic message or a failed assertion.
+impl std::fmt::Debug for AppStoreKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AppStoreKey(redacted)")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

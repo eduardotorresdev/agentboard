@@ -392,7 +392,7 @@ fn seatbelt(home: &Path, data: &Path, writable: &[&Path]) -> String {
         real(&home.join("Library/Preferences")),
     ]);
     format!(
-        "(version 1)\n(allow default)\n(deny file-read* file-write*{})\n(deny file-write* (require-not (require-any{})))\n",
+        "(version 1)\n(allow default)\n(deny file-read* file-write*{})\n(deny file-write* (require-not (require-any{})))\n(deny mach-lookup (global-name \"com.apple.SecurityServer\") (global-name \"com.apple.securityd\"))\n",
         subpaths(secret),
         subpaths(allowed)
     )
@@ -429,6 +429,8 @@ mod tests {
         let writes = profile.lines().find(|line| line.starts_with("(deny file-write* (require-not")).unwrap();
         assert!(writes.contains("(subpath \"/nowhere/slot\")") && writes.contains("(subpath \"/nowhere/out\\\"x\")"), "{profile}");
         assert!(!writes.contains("/nowhere/data\"") && !writes.contains("\"/nowhere/u\""));
+        // The Keychain answers over mach, not files: no lookup of its daemon.
+        assert!(profile.contains("(deny mach-lookup (global-name \"com.apple.SecurityServer\") (global-name \"com.apple.securityd\"))"), "{profile}");
     }
 
     fn args(action: &str) -> IntentArgs {

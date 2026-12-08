@@ -38,7 +38,8 @@ final class MacBuildTools {
             let lane: MacBuildQueue.Lane
             if sign {
                 guard let archive = text("archive") else { return .error("mac_sign needs `archive` (an archive id).") }
-                args = IntentArgs(id: id, archive: archive, method: text("method") ?? "app-store")
+                guard let key = AppStoreConnectKey.load() else { return .error("Add an App Store Connect key in Settings.") }
+                args = IntentArgs(id: id, archive: archive, method: text("method") ?? "app-store", appStoreKey: key)
                 lane = .sign
             } else {
                 guard let remote = text("remote"), let state = text("state") else { return .error("This core sent no source with the build.") }

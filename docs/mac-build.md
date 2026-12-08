@@ -168,15 +168,18 @@ Where it lives, so no agent reads it:
 
 - On the Mac: the login Keychain, generic password, service `AgentBoard App Store Connect`,
   account `app-store-connect` (the JSON `{keyId, issuerId, teamId, p8}`). The app saves it with
-  SecItem; the core reads it with `security find-generic-password -w -s <service> -a <account>`.
+  SecItem and only the app reads it: `mac_sign` sends it with `build.sign` over the local bus
+  (`appStoreKey`, redacted in any Debug output). The core never runs `security`.
 - On a host: `<data folder>/secrets/app-store-connect.json` (file 0600, folder 0700). The vault
   carries it there under the path `secrets/app-store-connect.json`, the one vault path outside
   `~/.claude`. Agents' sandboxes hide the data folder (tmpfs) and never bind `secrets/` back.
 - `build.run` runs `xcodebuild` under `sandbox-exec` (`seatbelt` in `mac_build.rs`): no reads of
-  `~/Library/Keychains`, `~/.ssh`, `~/.claude` or `secrets/`; writes only to the slot, its
+  `~/Library/Keychains`, `~/.ssh`, `~/.claude` or `secrets/`, and no mach lookup of the Keychain
+  daemon (`com.apple.SecurityServer`, `com.apple.securityd`); writes only to the slot, its
   DerivedData, `build-outputs/<id>`, temp folders and what Xcode needs (`~/Library/Developer`,
   `~/Library/Caches`, SwiftPM's folders, `~/Library/Preferences`). `build.sign` runs unsandboxed:
-  it needs the key, which it hands to `xcodebuild` only as a 0600 temporary file.
+  it needs the key, which it hands to `xcodebuild` only as a 0600 file in a 0700 folder under
+  `<data folder>/secrets/tmp/`, removed when the call ends.
 
 A stage that needs the key and finds none fails with "Add an App Store Connect key in Settings."
 

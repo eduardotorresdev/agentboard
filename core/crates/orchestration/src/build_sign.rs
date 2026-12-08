@@ -3,31 +3,19 @@
 
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use serde::Deserialize;
 use serde_json::Value;
 
+pub use crate::board_protocol::AppStoreKey;
 use crate::board_protocol::{BuildArtifact, IntentArgs, IntentError, IntentProgress, IntentResult};
 
 /// On a host: where the vault puts the key, inside the data folder, which agents' sandboxes hide.
+/// On the Mac the app reads it from its Keychain and sends it with `build.sign`.
 pub const KEY_FILE: &str = "secrets/app-store-connect.json";
-/// On the Mac: the Keychain item the app saves the key in (a generic password).
-pub const KEYCHAIN_SERVICE: &str = "AgentBoard App Store Connect";
-pub const KEYCHAIN_ACCOUNT: &str = "app-store-connect";
 const NO_KEY: &str = "Add an App Store Connect key in Settings.";
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AppStoreKey {
-    pub key_id: String,
-    pub issuer_id: String,
-    pub team_id: String,
-    /// The `.p8` contents.
-    pub p8: String,
-}
 
 fn invalid(message: impl Into<String>) -> IntentError {
     IntentError { code: "invalid".into(), message: message.into() }
@@ -84,19 +72,16 @@ pub fn command(archive: &Path, export: &Path, plist: &Path, key_path: &Path, key
     ]
 }
 
-/// The key: from the Keychain on macOS, from `<data folder>/secrets/` elsewhere.
+/// A host's key, from `<data folder>/secrets/` (the vault puts it there).
 pub fn load_key(data_folder: &Path) -> Result<AppStoreKey, IntentError> {
-    let text = if cfg!(target_os = "macos") {
-        let output = Command::new("security").args(["find-generic-password", "-w", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT]).output().map_err(|_| failed(NO_KEY))?;
-        output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned()).ok_or_else(|| failed(NO_KEY))?
-    } else {
-        fs::read_to_string(data_folder.join(KEY_FILE)).map_err(|_| failed(NO_KEY))?
-    };
-    parse_key(&text)
+    parse_key(&fs::read_to_string(data_folder.join(KEY_FILE)).map_err(|_| failed(NO_KEY))?)
 }
 
 fn parse_key(text: &str) -> Result<AppStoreKey, IntentError> {
-    let key: AppStoreKey = serde_json::from_str(text.trim()).map_err(|_| failed(NO_KEY))?;
+    checked_key(serde_json::from_str(text.trim()).map_err(|_| failed(NO_KEY))?)
+}
+
+fn checked_key(key: AppStoreKey) -> Result<AppStoreKey, IntentError> {
     let blank = [&key.key_id, &key.issuer_id, &key.team_id, &key.p8].iter().any(|part| part.trim().is_empty());
     if blank {
         return Err(failed(NO_KEY));
@@ -104,22 +89,32 @@ fn parse_key(text: &str) -> Result<AppStoreKey, IntentError> {
     Ok(key)
 }
 
-/// A file removed when dropped, so the key never outlives the call, failures included.
-struct TempFile(PathBuf);
+/// A private 0700 folder under `<data>/secrets/tmp/`, removed with what's in it when dropped, so
+/// the key never outlives the call, failures included, and never sits in a shared temp folder.
+struct PrivateDir(PathBuf);
 
-impl TempFile {
-    fn create(path: PathBuf, bytes: &[u8]) -> Result<Self, IntentError> {
-        let _ = fs::remove_file(&path);
+impl PrivateDir {
+    fn create(data_folder: &Path, name: &str) -> Result<Self, IntentError> {
+        let parent = data_folder.join("secrets/tmp");
+        let could_not = |error: std::io::Error| failed(format!("Could not make a private folder in {}: {error}", parent.display()));
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&parent).map_err(could_not)?;
+        let path = parent.join(name);
+        let _ = fs::remove_dir_all(&path);
+        fs::DirBuilder::new().mode(0o700).create(&path).map_err(could_not)?;
+        Ok(PrivateDir(path))
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) -> Result<PathBuf, IntentError> {
+        let path = self.0.join(name);
         let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).map_err(|error| failed(format!("Could not write {}: {error}", path.display())))?;
-        let guard = TempFile(path);
-        file.write_all(bytes).map_err(|error| failed(format!("Could not write {}: {error}", guard.0.display())))?;
-        Ok(guard)
+        file.write_all(bytes).map_err(|error| failed(format!("Could not write {}: {error}", path.display())))?;
+        Ok(path)
     }
 }
 
-impl Drop for TempFile {
+impl Drop for PrivateDir {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -133,19 +128,23 @@ pub fn perform(args: &IntentArgs, data_folder: &Path, progress: &dyn Fn(IntentPr
     if !archive.is_dir() {
         return Err(invalid(format!("No archive “{archive_id}” on this Mac.")));
     }
-    let key = load_key(data_folder)?;
+    // The Mac's key comes with the intent, from the app's Keychain; a host keeps its own.
+    let key = match &args.app_store_key {
+        Some(key) => checked_key(key.clone())?,
+        None if cfg!(target_os = "macos") => return Err(failed(NO_KEY)),
+        None => load_key(data_folder)?,
+    };
     let export = outputs.join(id);
     fs::create_dir_all(&export).map_err(|error| failed(format!("Could not make {}: {error}", export.display())))?;
 
-    let unique = format!("agentboard-sign-{id}-{}", std::process::id());
-    let temp = std::env::temp_dir();
-    let key_file = TempFile::create(temp.join(format!("{unique}.p8")), key.p8.as_bytes())?;
-    let plist = TempFile::create(temp.join(format!("{unique}.plist")), export_options(method, &key.team_id).as_bytes())?;
-    let command = command(&archive, &export, &plist.0, &key_file.0, &key);
+    let private = PrivateDir::create(data_folder, &format!("sign-{id}-{}", std::process::id()))?;
+    let key_file = private.write("key.p8", key.p8.as_bytes())?;
+    let plist = private.write("options.plist", export_options(method, &key.team_id).as_bytes())?;
+    let command = command(&archive, &export, &plist, &key_file, &key);
 
     // shortcut: output arrives as progress after the run, not live; stream it if signing gets slow.
     let output = Command::new(&command[0]).args(&command[1..]).output().map_err(|error| failed(format!("Could not run xcodebuild: {error}")))?;
-    drop((key_file, plist));
+    drop(private);
     let log = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     log.lines().for_each(|line| progress(IntentProgress { step: "sign".into(), share: None, line: Some(line.into()) }));
 
@@ -252,7 +251,41 @@ mod tests {
         assert!(!KEY_FILE.contains(".claude"));
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn build_sign_key_debug_is_redacted() {
+        let args = IntentArgs { app_store_key: Some(key()), ..Default::default() };
+        let printed = format!("{args:?} {:?}", key());
+        assert!(!printed.contains("secret") && !printed.contains("KEY123") && !printed.contains("issuer-uuid"), "{printed}");
+    }
+
+    #[test]
+    fn build_sign_private_dir_is_0700_and_goes_away() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = folder("private");
+        let dir = PrivateDir::create(&root, "sign-x").unwrap();
+        let file = dir.write("key.p8", b"secret").unwrap();
+        assert_eq!(fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(root.join("secrets/tmp")).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        let path = dir.0.clone();
+        drop(dir);
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_sign_intent_key_is_checked() {
+        let root = folder("intentkey");
+        let blank = AppStoreKey { p8: " ".into(), ..key() };
+        let args = IntentArgs { id: Some("s1".into()), archive: Some("a1".into()), method: Some("app-store".into()), app_store_key: Some(blank), ..Default::default() };
+        assert_eq!(perform(&args, &root, &|_| {}).unwrap_err().message, NO_KEY);
+        if cfg!(target_os = "macos") {
+            let args = IntentArgs { app_store_key: None, ..args };
+            assert_eq!(perform(&args, &root, &|_| {}).unwrap_err().message, NO_KEY);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn build_sign_host_reads_the_key_from_the_data_folder() {
         let root = folder("hostkey");

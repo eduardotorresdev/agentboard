@@ -1,3 +1,4 @@
+import Orchestration
 import Security
 import SwiftUI
 import UniformTypeIdentifiers
@@ -180,6 +181,12 @@ enum AppStoreConnectKey {
         var found: CFTypeRef?
         let query = item.merging([kSecReturnData: true, kSecMatchLimit: kSecMatchLimitOne]) { $1 }
         return SecItemCopyMatching(query as CFDictionary, &found) == errSecSuccess ? found as? Data : nil
+    }
+
+    /// The saved key, or nil when there is none or a part is blank.
+    static func load() -> AppStoreKey? {
+        guard let data = read(), let key = try? JSONDecoder().decode(AppStoreKey.self, from: data) else { return nil }
+        return [key.keyId, key.issuerId, key.teamId, key.p8].contains { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ? nil : key
     }
 
     static func save(_ data: Data) -> Bool {

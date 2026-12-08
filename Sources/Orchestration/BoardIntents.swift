@@ -42,11 +42,13 @@ public struct IntentArgs: Codable, Sendable, Equatable {
     public var build: String?
     public var patch: Data?
     public var slot: Int?
+    /// `build.sign` on the Mac: the key the app read from its Keychain (only the app reads it).
+    public var appStoreKey: AppStoreKey?
 
     public init(project: String? = nil, origin: String? = nil, name: String? = nil, branch: String? = nil, base: String? = nil,
                 worktree: String? = nil, force: Bool? = nil, message: String? = nil, path: String? = nil, paths: [String]? = nil,
                 depth: Int? = nil, range: IntentRange? = nil, hash: String? = nil, data: Data? = nil, offset: Int? = nil,
-                size: Int? = nil, files: Bool? = nil, id: String? = nil, remote: String? = nil, state: String? = nil, action: String? = nil, scheme: String? = nil, workspace: String? = nil, destination: String? = nil, configuration: String? = nil, archive: String? = nil, method: String? = nil, ipa: String? = nil, version: String? = nil, build: String? = nil, patch: Data? = nil, slot: Int? = nil) {
+                size: Int? = nil, files: Bool? = nil, id: String? = nil, remote: String? = nil, state: String? = nil, action: String? = nil, scheme: String? = nil, workspace: String? = nil, destination: String? = nil, configuration: String? = nil, archive: String? = nil, method: String? = nil, ipa: String? = nil, version: String? = nil, build: String? = nil, patch: Data? = nil, slot: Int? = nil, appStoreKey: AppStoreKey? = nil) {
         self.project = project; self.origin = origin; self.name = name; self.branch = branch; self.base = base
         self.worktree = worktree; self.force = force; self.message = message; self.path = path; self.paths = paths
         self.depth = depth; self.range = range; self.hash = hash; self.data = data; self.offset = offset; self.size = size
@@ -66,7 +68,20 @@ public struct IntentArgs: Codable, Sendable, Equatable {
         self.build = build
         self.patch = patch
         self.slot = slot
+        self.appStoreKey = appStoreKey
     }
+}
+
+/// The App Store Connect key; its description is redacted so it never reaches a log.
+public struct AppStoreKey: Codable, Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible {
+    public var keyId: String
+    public var issuerId: String
+    public var teamId: String
+    /// The `.p8` contents.
+    public var p8: String
+    public init(keyId: String, issuerId: String, teamId: String, p8: String) { self.keyId = keyId; self.issuerId = issuerId; self.teamId = teamId; self.p8 = p8 }
+    public var description: String { "AppStoreKey(redacted)" }
+    public var debugDescription: String { description }
 }
 
 public struct IntentRange: Codable, Sendable, Equatable {
