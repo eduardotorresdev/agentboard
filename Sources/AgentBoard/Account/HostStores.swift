@@ -205,7 +205,7 @@ final class HostStores {
         let first = OSAllocatedUnfairLock(initialState: true)
         network.pathUpdateHandler = { [weak self] _ in
             // The first call is the network at start, not a change.
-            if first.withLock({ defer { $0 = false }; return $0 }) { return }
+            if first.withLock({ isFirst in defer { isFirst = false }; return isFirst }) { return }
             HostChannel.networkChanged()
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.networkChanged() } }
         }
