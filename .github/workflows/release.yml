@@ -1,0 +1,49 @@
+# Builds, signs, notarizes and publishes a Mac release from GitHub, without a Mac of ours.
+# Run it from the Actions tab (or `gh workflow run release -f version=x.y.z`) on a pushed commit
+# whose core/ tree CI already built (core.yml). Secrets: MAC_CERT_P12 (base64 .p12),
+# MAC_CERT_PASSWORD, KEYCHAIN_PASSWORD, NOTARY_KEY_P8 (base64 .p8), NOTARY_KEY_ID, NOTARY_ISSUER_ID.
+name: release
+on:
+  workflow_dispatch:
+    inputs:
+      version: { description: "x.y.z", required: true }
+      publish: { description: "Publish the GitHub release", type: boolean, default: true }
+permissions:
+  contents: write
+  actions: read
+jobs:
+  release:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Import the Developer ID certificate into a throwaway keychain
+        env:
+          MAC_CERT_P12: ${{ secrets.MAC_CERT_P12 }}
+          MAC_CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          KC="$RUNNER_TEMP/release.keychain-db"
+          echo "$MAC_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KC"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KC" -P "$MAC_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/cert.p12"
+      - name: Write the notary key
+        env: { NOTARY_KEY_P8: "${{ secrets.NOTARY_KEY_P8 }}" }
+        run: echo "$NOTARY_KEY_P8" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTARY_KEY: ${{ runner.temp }}/notary.p8
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: scripts/release "${{ inputs.version }}" ${{ inputs.publish && ' ' || '--no-publish' }}
+      - if: ${{ !inputs.publish }}
+        uses: actions/upload-artifact@v4
+        with: { name: AgentBoard-dmg, path: dist/AgentBoard.dmg, retention-days: 7 }
+      - if: always()
+        run: security delete-keychain "$RUNNER_TEMP/release.keychain-db" || true; rm -f "$RUNNER_TEMP/notary.p8"

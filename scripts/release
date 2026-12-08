@@ -11,10 +11,16 @@
 # Usage: scripts/release <x.y.z> [--no-publish]
 # The version is the app's and the tag's (vx.y.z); the app's updater offers a higher one.
 # NOTARY_PROFILE picks another stored profile; --no-publish stops after the dmg (in dist/).
+# CI (.github/workflows/release.yml) passes an App Store Connect API key instead of a profile:
+# NOTARY_KEY (path to the .p8), NOTARY_KEY_ID and NOTARY_ISSUER_ID.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 unset AGENTBOARD_TEST AGENTBOARD_LOCAL AGENTBOARD_BENCH_DB
-PROFILE="${NOTARY_PROFILE:-agentboard}"
+if [ -n "${NOTARY_KEY:-}" ]; then
+    NOTARY=(--key "$NOTARY_KEY" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID")
+else
+    NOTARY=(--keychain-profile "${NOTARY_PROFILE:-agentboard}")
+fi
 export VERSION=${1:-}
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "usage: scripts/release <x.y.z> [--no-publish]" >&2; exit 1; }
 PUBLISH=true; [ "${2:-}" = "--no-publish" ] && PUBLISH=false
@@ -22,7 +28,7 @@ PUBLISH=true; [ "${2:-}" = "--no-publish" ] && PUBLISH=false
 # By hash: codesign doesn't find a name with accents (é) as find-identity prints it.
 IDENTITY=$(security find-identity -v -p codesigning | grep '"Developer ID Application: ' | head -1 | awk '{print $2}')
 [ -n "$IDENTITY" ] || { echo "release: no Developer ID Application certificate in the keychain (see the top of this script)." >&2; exit 1; }
-xcrun notarytool history --keychain-profile "$PROFILE" >/dev/null 2>&1 || { echo "release: no notarytool profile \"$PROFILE\" (see the top of this script)." >&2; exit 1; }
+xcrun notarytool history "${NOTARY[@]}" >/dev/null 2>&1 || { echo "release: notarytool can't sign in (see the top of this script)." >&2; exit 1; }
 if $PUBLISH; then
     git diff --quiet HEAD || { echo "release: commit your changes first; the release is tagged on HEAD." >&2; exit 1; }
     git fetch -q origin
@@ -48,7 +54,7 @@ DMG=dist/AgentBoard.dmg
 rm -f "$DMG"
 hdiutil create -volname AgentBoard -srcfolder "$STAGE/dmg" -format UDZO "$DMG"
 codesign --sign "$IDENTITY" --timestamp "$DMG"
-xcrun notarytool submit "$DMG" --keychain-profile "$PROFILE" --wait
+xcrun notarytool submit "$DMG" "${NOTARY[@]}" --wait
 xcrun stapler staple "$DMG"
 spctl --assess --type open --context context:primary-signature -v "$DMG"
 
