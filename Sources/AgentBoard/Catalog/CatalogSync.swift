@@ -179,6 +179,10 @@ enum CatalogSync {
             let added = list.map { Worktree(path: $0.path, branch: $0.branch, host: host) }
             let clone = kept.isEmpty ? list.filter(\.isMain).map(\.path) : []
             try database.setHostWorktrees(kept + added.filter { clone.contains($0.path) } + added.filter { !clone.contains($0.path) }, host: host, project: key[1])
+            // Added on another device: a workspace there, so one here too, or the next round drops it.
+            for project in try database.organizations().flatMap({ try database.projects(in: $0.id) }) where project.path == key[1] {
+                for worktree in added where !clone.contains(worktree.path) { try database.addWorkspace(worktree.id, to: project.id) }
+            }
             changed = true
         }
         return changed

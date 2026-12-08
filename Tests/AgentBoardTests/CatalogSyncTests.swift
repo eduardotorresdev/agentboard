@@ -238,6 +238,9 @@ private struct Mac {
         #expect(try mac.database.projects(in: organization).map(\.name) == ["web", "api", "app"])
 
         let listing: (String) -> [Worktree]? = { [Worktree(path: $0, branch: "main"), Worktree(path: $0 + "-a", branch: "a"), Worktree(path: $0 + "-b", branch: "b")] }
+        // Only workspaces go up: both are the user's.
+        let appProject = try #require(mac.database.projects(in: organization).first { $0.path == "/p/app" })
+        for path in ["/p/app-a", "/p/app-b"] { try mac.database.addWorkspace(Worktree(path: path, branch: nil).id, to: appProject.id) }
         try mac.database.setWorktreeOrder(["/p/app-b", "/p/app"])
         #expect(ProjectStore.ordered(listing("/p/app")!, by: try mac.database.worktreePositions()).map(\.path) == ["/p/app-b", "/p/app", "/p/app-a"])
 
