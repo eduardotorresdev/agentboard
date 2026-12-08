@@ -1,0 +1,48 @@
+# Builds the phone app and uploads it to TestFlight from GitHub, without a Mac of ours.
+# Run it from the Actions tab (or `gh workflow run phone-release`). Secrets: PHONE_CERT_P12 (base64
+# .p12 of the Apple Distribution certificate), PHONE_CERT_PASSWORD, KEYCHAIN_PASSWORD, ASC_KEY_P8
+# (base64 .p8 of an App Store Connect API key with the Admin role, which lets Xcode make the
+# App Store profile), ASC_KEY_ID and NOTARY_ISSUER_ID (the account's issuer).
+name: phone-release
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  phone-release:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Import the Apple Distribution certificate into a throwaway keychain
+        env:
+          PHONE_CERT_P12: ${{ secrets.PHONE_CERT_P12 }}
+          PHONE_CERT_PASSWORD: ${{ secrets.PHONE_CERT_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          KC="$RUNNER_TEMP/phone.keychain-db"
+          echo "$PHONE_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KC"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KC" -P "$PHONE_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/cert.p12"
+      - name: Write the App Store Connect key
+        env: { ASC_KEY_P8: "${{ secrets.ASC_KEY_P8 }}" }
+        run: echo "$ASC_KEY_P8" | base64 --decode > "$RUNNER_TEMP/asc.p8"
+      - run: brew install xcodegen
+      - name: Build and upload
+        env:
+          ASC_KEY: ${{ runner.temp }}/asc.p8
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: scripts/phone-release
+      - name: Log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with: { name: xcodebuild-log, path: iOS/build/release/xcodebuild.log }
+      - name: Clean up
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/phone.keychain-db" || true
+          rm -f "$RUNNER_TEMP/asc.p8"

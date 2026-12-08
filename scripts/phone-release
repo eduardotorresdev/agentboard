@@ -4,7 +4,12 @@
 # Signs with the Xcode account's team; the build number is the current UTC time, so every upload is new.
 # Exports with the local Apple Distribution identity, by hash: Xcode's cloud signing writes a designated
 # requirement App Store Connect refuses when the certificate's name has an accent (José).
+# CI (.github/workflows/phone-release.yml) signs in with an App Store Connect API key instead of
+# the Xcode account: ASC_KEY (path to the .p8), ASC_KEY_ID and ASC_ISSUER_ID.
 set -euo pipefail
+
+auth=()
+[[ -n ${ASC_KEY:-} ]] && auth=(-authenticationKeyPath $ASC_KEY -authenticationKeyID $ASC_KEY_ID -authenticationKeyIssuerID $ASC_ISSUER_ID)
 
 root=${0:A:h:h}
 team=${PHONE_TEAM:-K3HGB23928}
@@ -19,7 +24,7 @@ xcodegen generate --quiet
 echo "Archiving build $build"
 xcodebuild -project AgentBoardPhone.xcodeproj -scheme AgentBoardPhone -configuration Release \
   -destination 'generic/platform=iOS' -archivePath $out/Phone.xcarchive \
-  -allowProvisioningUpdates CODE_SIGN_STYLE=Automatic DEVELOPMENT_TEAM=$team CODE_SIGN_IDENTITY="Apple Development" \
+  -allowProvisioningUpdates $auth CODE_SIGN_STYLE=Automatic DEVELOPMENT_TEAM=$team CODE_SIGN_IDENTITY="Apple Development" \
   CURRENT_PROJECT_VERSION=$build archive >$log 2>&1 || { grep -E "error:" $log | head -20; echo "Archive failed; see $log"; exit 1; }
 
 distribution=$(security find-identity -v -p codesigning | grep '"Apple Distribution: ' | head -1 | awk '{print $2}')
@@ -40,7 +45,7 @@ EOF
 
 echo "Uploading to TestFlight"
 xcodebuild -exportArchive -archivePath $out/Phone.xcarchive -exportOptionsPlist $out/export.plist \
-  -exportPath $out/export -allowProvisioningUpdates >>$log 2>&1 || { grep -E "error:" $log | tail -20; echo "Upload failed; see $log"; exit 1; }
+  -exportPath $out/export -allowProvisioningUpdates $auth >>$log 2>&1 || { grep -E "error:" $log | tail -20; echo "Upload failed; see $log"; exit 1; }
 echo "Uploaded build $build; TestFlight shows it after Apple finishes processing"
 
 if [[ ${1:-} == --install ]]; then
