@@ -265,12 +265,14 @@ extension AgentStore {
         guard let host, Self.isPlainName(file), !FileManager.default.fileExists(atPath: ImageFiles.url(of: file, in: dataFolder).path) else { return }
         if let blurHash { ImageCardLayer.blurHashes[file] = blurHash }
         mediaNotes[file] = L("Fetching from \(host.name)…")
-        let destination = ImageFiles.previewURL(of: file, in: dataFolder)
+        let destination = ImageFiles.previewURL(of: file, in: dataFolder), whole = ImageFiles.url(of: file, in: dataFolder)
         Task {
             if let preview {
                 _ = await Task.detached {
                     try? FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
                     try? preview.write(to: destination, options: .atomic)
+                    // The whole file can land while this wrote: then the preview is stale.
+                    if FileManager.default.fileExists(atPath: whole.path) { try? FileManager.default.removeItem(at: destination) }
                 }.value
             }
             onMediaChange?(file)
