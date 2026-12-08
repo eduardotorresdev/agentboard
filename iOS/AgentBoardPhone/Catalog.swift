@@ -270,18 +270,15 @@ struct AccountCatalog: CatalogSource {
         // What the host's board shows (and the catalog lists for it) that git didn't: its loose
         // workspaces, and cards in a folder outside any clone.
         let host = link.host.id.lowercased()
-        // git also lists agents' own worktrees: only the checkout and the workspaces the catalog lists show.
-        let gitFound = Set(found.map(\.path))
-        if let document {
-            let workspaces = Set(document.worktrees.filter { $0.host.lowercased() == host }.map(\.path))
-            found = found.filter { $0.isMain || workspaces.contains($0.path) }
-        }
         let loose = await LooseWorkspace.list(on: link).map { Worktree(path: $0.path, organization: $0.organization, host: host, name: $0.name) }
-        for extra in loose + Self.listed(on: host, in: document) + link.worktrees.filter({ !gitFound.contains($0) }).map({ Worktree(path: $0, host: host) })
+        for extra in loose + Self.listed(on: host, in: document) + link.worktrees.map({ Worktree(path: $0, host: host) })
         where !found.contains(where: { $0.path == extra.path }) {
             found.append(extra)
         }
         let listed = Self.listed(on: host, in: document)
+        // git and the cards also find agents' own worktrees: only the checkout, loose workspaces
+        // and the workspaces the catalog lists show, as in the Mac's sidebar.
+        if document != nil { found = found.filter { worktree in worktree.isMain || worktree.isLoose || listed.contains { $0.path == worktree.path } } }
         for index in found.indices {
             found[index].host = host
             let entry = listed.first { $0.path == found[index].path }
