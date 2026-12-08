@@ -499,12 +499,12 @@ struct BrowseView: View {
             ForEach(group.projects) { project in
                 let waiting = project.worktrees.reduce(0) { $0 + hosts.waiting(in: $1) }
                 NavigationLink(value: project) {
-                    ListRow(title: project.name, detail: project.worktrees.count == 1 ? "1 worktree" : "\(project.worktrees.count) worktrees",
+                    ListRow(title: project.name, detail: project.workspaces.count == 1 ? "1 workspace" : "\(project.workspaces.count) workspaces",
                             state: waiting == 0 ? nil : ("\(waiting) waiting for you", Theme.you), tile: true)
                 }
             }
             if group.projects.isEmpty {
-                Text("No worktrees in this organization on your hosts yet.").font(Theme.Font.body).foregroundStyle(Theme.inkMuted)
+                Text("No projects in this organization on your hosts yet.").font(Theme.Font.body).foregroundStyle(Theme.inkMuted)
             }
             workspaces(of: group).padding(.top, 14)
         }
@@ -654,9 +654,9 @@ struct ProjectView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
-                Text("WORKTREES").font(Theme.Font.eyebrow).tracking(Theme.Font.eyebrowTracking).foregroundStyle(Theme.inkMuted)
+                Text("WORKSPACES").font(Theme.Font.eyebrow).tracking(Theme.Font.eyebrowTracking).foregroundStyle(Theme.inkMuted)
                 if let problem { Text(problem).font(Theme.Font.caption).foregroundStyle(Theme.danger) }
-                ForEach(project.worktrees.filter { !removed.contains($0.id) }) { worktree in
+                ForEach(project.workspaces.filter { !removed.contains($0.id) }) { worktree in
                     let link = hosts.link(id: worktree.host)
                     let state = busy.contains(worktree.id) ? ("Working…", Theme.accentText) : link.map { hosts.state($0.host) } ?? ("Offline", Theme.inkMuted)
                     let row = ListRow(title: worktree.title, detail: link?.host.name, state: state)

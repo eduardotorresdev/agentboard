@@ -91,6 +91,8 @@ struct OrganizationGroup: Identifiable, Equatable {
     struct Project: Identifiable, Hashable {
         let name: String
         var worktrees: [Worktree]
+        /// What the project page lists, as the Mac's sidebar: the checkout is only where workspaces are made from.
+        var workspaces: [Worktree] { worktrees.filter { !$0.isMain } }
         var id: String { name }
     }
     let organization: Organization
