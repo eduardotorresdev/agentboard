@@ -190,18 +190,18 @@ struct CanvasView: View {
         let atX: CGFloat = (point.x + origin.x) / scale
         let atY: CGFloat = (point.y + origin.y) / scale
         let at = CGPoint(x: atX, y: atY)
-        // Drawn bottom to top; the Mac's browsers, simulators and chats stay where the Mac puts them.
+        // Drawn bottom to top; the Mac's browsers and simulators stay where the Mac puts them, but still lift for their actions.
         var layers: [(id: UUID, frame: CGRect, movable: Bool)] = []
         for n in notes { layers.append((id: n.id, frame: n.frame, movable: true)) }
         for m in media { layers.append((id: m.id, frame: m.frame, movable: true)) }
-        for e in streamed { layers.append((id: e.id, frame: e.frame, movable: e.kind == "filetree")) }
+        for e in streamed { layers.append((id: e.id, frame: e.frame, movable: e.kind == "filetree" || e.kind == "chat")) }
         for c in cards { layers.append((id: c.id, frame: c.frame, movable: true)) }
         guard connecting == nil else { return false }
         let hit = layers.last { (layer: (id: UUID, frame: CGRect, movable: Bool)) -> Bool in layer.frame.contains(at) }
-        guard let top = hit, top.movable else { return false }
+        guard let top = hit else { return false }
         let grab = CGPoint(x: at.x - top.frame.minX, y: at.y - top.frame.minY)
         lifted = (top.id, grab, top.frame)
-        dragging = (top.id, top.frame)
+        if top.movable { dragging = (top.id, top.frame) }
         return true
     }
 
@@ -274,6 +274,8 @@ struct CanvasView: View {
                     let live: CGFloat = zoom == 0 ? fit : zoom
                     let shift: CGFloat = hypot(dx, dy) * live
                     if shift < 8 { acting = .init(id: lifted.id) } else { link.place(dragging.id, at: dragging.frame) }
+                } else if let lifted {
+                    acting = .init(id: lifted.id)
                 }
                 dragging = nil
                 withAnimation(.spring) { lifted = nil }
