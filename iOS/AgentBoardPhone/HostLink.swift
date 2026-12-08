@@ -371,6 +371,16 @@ import UIKit
                                 text: text, organization: organization(in: worktree)), as: "postItAdded")
     }
 
+    /// A chat card in `worktree`, kept by the core with its messages; returns its id so a line can be drawn from it.
+    @discardableResult func addChat(to worktree: String) -> UUID {
+        let name = Self.unique("Chat", among: chats.filter { $0.worktree == worktree }.map(\.name))
+        let chat = FileTreeRecord(id: UUID(), worktree: worktree, name: name,
+                                  frame: CGRect(origin: freeSpot(in: worktree), size: CGSize(width: 560, height: 680)),
+                                  organization: organization(in: worktree).flatMap(UUID.init(uuidString:)))
+        add(BoardSay.addChat(chat), as: "chatAdded")
+        return chat.id
+    }
+
     #if DEBUG
     /// A picture card for a phone-test board: a small PNG drawn here, written into the host's
     /// images folder, then added as the Mac adds a pasted picture.

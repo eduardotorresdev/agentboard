@@ -739,6 +739,13 @@ struct CanvasView: View {
                 Text("Runner")
                 Text("Keeps a command running, like a dev server.")
             }
+            Button {
+                let chat = link.addChat(to: worktree.path)
+                withAnimation(.snappy) { connecting = chat }
+            } label: {
+                Text("Chat")
+                Text("Talk to connected agents here; tap an agent next to connect it.")
+            }
             Button { draft = ""; addingPostIt = true } label: {
                 Text("Post-it")
                 Text("A note every connected agent can read.")

@@ -480,6 +480,8 @@ enum BoardSay {
 
     static func removeFileTree(_ id: UUID) -> Data { json(["removeFileTree": ["_0": id.uuidString]]) }
 
+    static func addChat(_ chat: FileTreeRecord) -> Data { json(["addChat": ["_0": object(chat)]]) }
+
     static func updateChat(_ chat: FileTreeRecord) -> Data { json(["updateChat": ["_0": object(chat)]]) }
 
     static func removeChat(_ id: UUID) -> Data { json(["removeChat": ["_0": id.uuidString]]) }
