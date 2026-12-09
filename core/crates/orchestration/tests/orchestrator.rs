@@ -680,7 +680,9 @@ fn agents_run_servers() {
     let (again, _) = core.call("runner_start", json!({"command": "printf 'name? '; read name; echo hello $name; sleep 30", "name": "WEB", "wait": false}), a.id);
     assert!(again.starts_with("Restarted the runner you already had under that name. web: "), "{again}");
     core.shows(web.id, "name?");
-    assert!(core.screen(web.id).contains("── restarted ──"), "{}", core.screen(web.id));
+    // The marker follows the machine's language (pt-BR: "reiniciado").
+    let screen = core.screen(web.id);
+    assert!(screen.contains("── restarted ──") || screen.contains("── reiniciado ──"), "{screen}");
     let (typed, _) = core.call("runner_input", json!({"text": "Ada"}), a.id);
     assert_eq!(typed, "Typed into web. Its output follows with runner_logs.");
     core.shows(web.id, "hello Ada");
