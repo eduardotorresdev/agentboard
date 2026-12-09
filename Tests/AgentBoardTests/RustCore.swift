@@ -1,5 +1,6 @@
 import AgentRuntime
 import Foundation
+import TestEnvironment
 
 /// The Rust core (`core/`) run as its own process on a socket of its own, for tests that need a
 /// core to talk to. Its data folder and its user's home are temporary folders. Needs its binary
@@ -7,6 +8,7 @@ import Foundation
 final class RustCore: @unchecked Sendable {
     /// `AGENTBOARD_RUST_CORE`, else the repository's helper build, a debug build of `core/`, or the installed app's.
     static let binary: String? = {
+        _ = testEnvironmentHome()
         let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let candidates: [String?] = [ProcessInfo.processInfo.environment["AGENTBOARD_RUST_CORE"],
                           repo.appendingPathComponent(".build/Helpers/agentboard").path,

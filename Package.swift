@@ -40,11 +40,13 @@ let package = Package(
             dependencies: ["TerminalCore", "TerminalRenderer", "AgentRuntime", "Connections", "Orchestration"],
             resources: [.process("Resources")]
         ),
+        // Gives a test run without AGENTBOARD_HOME (xcodebuild) a temporary data folder, before any test.
+        .target(name: "TestEnvironment", path: "Tests/TestEnvironment"),
         .testTarget(name: "TerminalCoreTests", dependencies: ["TerminalCore"]),
-        .testTarget(name: "AgentRuntimeTests", dependencies: ["AgentRuntime", "TerminalCore"]),
+        .testTarget(name: "AgentRuntimeTests", dependencies: ["AgentRuntime", "TerminalCore", "TestEnvironment"]),
         .testTarget(name: "ConnectionsTests", dependencies: ["Connections"]),
-        .testTarget(name: "OrchestrationTests", dependencies: ["Orchestration", "AgentRuntime", "Connections"]),
+        .testTarget(name: "OrchestrationTests", dependencies: ["Orchestration", "AgentRuntime", "Connections", "TestEnvironment"]),
         .testTarget(name: "TerminalRendererTests", dependencies: ["TerminalRenderer", "TerminalCore"]),
-        .testTarget(name: "AgentBoardTests", dependencies: ["AgentBoard", "AgentRuntime", "Orchestration", "simulator-host"]),
+        .testTarget(name: "AgentBoardTests", dependencies: ["AgentBoard", "AgentRuntime", "Orchestration", "simulator-host", "TestEnvironment"]),
     ]
 )
