@@ -25,7 +25,8 @@ const TIMESCALE: i32 = 600;
 pub(crate) fn bounded<T: Send + 'static>(limit: Duration, work: impl FnOnce() -> Option<T> + Send + 'static) -> Option<T> {
     let (sender, received) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = sender.send(work());
+        // A thread of our own has no autorelease pool: without one, AVFoundation's autoreleased objects leak.
+        let _ = sender.send(objc2::rc::autoreleasepool(|_| work()));
     });
     received.recv_timeout(limit).ok().flatten()
 }
