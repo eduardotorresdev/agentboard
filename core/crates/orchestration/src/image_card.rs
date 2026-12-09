@@ -248,14 +248,15 @@ impl ImageFiles {
         }
         #[cfg(target_os = "macos")]
         if matches!(imagesize::image_type(data), Ok(imagesize::ImageType::Heif(_))) {
-            let folder = std::env::temp_dir().join(format!("agentboard-heic-{}", std::process::id()));
+            // One folder per conversion: previews and reads run on several threads at once.
+            let folder = std::env::temp_dir().join(format!("agentboard-heic-{}", Uuid::new()));
             std::fs::create_dir_all(&folder).ok()?;
             let (input, output) = (folder.join("in.heic"), folder.join("out.jpg"));
-            let converted = std::fs::write(&input, data).is_ok()
+            let ran = std::fs::write(&input, data).is_ok()
                 && std::process::Command::new("/usr/bin/sips")
                     .args(["-s", "format", "jpeg"]).arg(&input).arg("--out").arg(&output)
-                    .output().is_ok_and(|result| result.status.success())
-                && std::fs::read(&output).ok();
+                    .output().is_ok_and(|result| result.status.success());
+            let converted = if ran { std::fs::read(&output).ok() } else { None };
             let _ = std::fs::remove_dir_all(&folder);
             return Self::decode(&converted?);
         }
