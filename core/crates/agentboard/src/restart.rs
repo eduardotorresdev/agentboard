@@ -82,10 +82,27 @@ fn hello(path: &str, deadline: Instant) -> Option<Line> {
     Some(Line { socket, closed, pid })
 }
 
+/// The executable `pid` runs, when the system tells.
+fn executable(pid: i32) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut buffer = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        // SAFETY: the buffer is the size proc_pidpath asks for.
+        let count = unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+        (count > 0).then(|| String::from_utf8_lossy(&buffer[..count as usize]).into_owned())
+    }
+    #[cfg(not(target_os = "macos"))]
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(|path| path.to_string_lossy().into_owned())
+}
+
 /// Restarts the core on `path`: Ok once a new one answers there.
 pub fn restart(path: &str) -> Result<(), String> {
     let line = open(path, ANSWER_WAIT).ok_or_else(|| format!("no core answers on {path}"))?;
     let pid = line.pid.ok_or("can't tell which process serves the socket")?;
+    // The Swift core dies of SIGUSR2, and its programs with it: it is replaced by `--take-over`.
+    if executable(pid).is_some_and(|path| path.ends_with("/AgentBoardCore")) {
+        return Err("the running core is the Swift one; replace it with `agentboard core --take-over`".into());
+    }
     // SAFETY: signals the process serving the socket, which handles SIGUSR2 by exec'ing itself.
     if unsafe { libc::kill(pid, libc::SIGUSR2) } != 0 {
         return Err(format!("couldn't signal the core (pid {pid}): {}", std::io::Error::last_os_error()));
