@@ -143,7 +143,7 @@ impl Turn<'_> {
 
     pub(crate) fn launch_runner(&mut self, record: &AgentRecord, runner: &RunnerSpec, session: &AgentSession, search_path: &str) {
         if !Path::new(&runner.directory).exists() {
-            return session.fail(l("This folder no longer exists on disk."));
+            return session.fail(l("This folder no longer exists on disk.", &[]));
         }
         // Markers of the core's own launcher (Claude Code) don't belong to the user's programs.
         let mut environment = environment();
@@ -157,7 +157,7 @@ impl Turn<'_> {
         environment.retain(|key, _| !key.starts_with("AGENTBOARD_"));
         if self.runner_starts.contains_key(&record.id) {
             // Ran before: mark where the new run's output begins.
-            session.annotate(&format!("\x1b[2m── {} ──\x1b[0m\r\n", l("restarted")), true);
+            session.annotate(&format!("\x1b[2m── {} ──\x1b[0m\r\n", l("restarted", &[])), true);
         }
         // What the last run served and cost no longer applies.
         self.clear_stats(record.id);

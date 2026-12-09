@@ -197,11 +197,11 @@ pub fn make_worktree(repository: &Path, branch: &str, base: Option<&str>, from_o
                 let head = if from_origin {
                     base.and_then(|base| at(format!("refs/remotes/origin/{base}")))
                         .or_else(|| at("refs/remotes/origin/HEAD".into()))
-                        .ok_or_else(|| format!("origin has no branch to start {branch} from. Push one, then try again."))?
+                        .ok_or_else(|| crate::l10n::l("origin has no branch to start %@ from. Push one, then try again.", &[&branch]))?
                 } else {
                     base.and_then(|base| at(format!("refs/heads/{base}")))
                         .or_else(|| at("HEAD".into()))
-                        .ok_or_else(|| "The repository has no commits yet. Make a first commit, then add worktrees.".to_string())?
+                        .ok_or_else(|| crate::l10n::l("The repository has no commits yet. Make a first commit, then add worktrees.", &[]))?
                 };
                 make_branch(head, &mut made_branch)?;
             }
@@ -225,13 +225,13 @@ pub fn make_worktree(repository: &Path, branch: &str, base: Option<&str>, from_o
     }
     if let Some(commit) = made_branch {
         if git(Some(&repository), &["update-ref", "-d", &format!("refs/heads/{branch}"), &commit]).is_err() && !refs(&repository, &format!("refs/heads/{branch}")).is_empty() {
-            left.push(format!("the branch {branch}"));
+            left.push(crate::l10n::l("the branch %@", &[&branch]));
         }
     }
     if left.is_empty() {
         Err(error)
     } else {
-        Err(format!("{error}\nLeft in place: {}.", left.join(", ")))
+        Err(format!("{error}\n{}", crate::l10n::l("Left in place: %@.", &[&left.join(", ")])))
     }
 }
 

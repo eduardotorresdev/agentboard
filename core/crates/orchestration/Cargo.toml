@@ -26,6 +26,8 @@ ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 ring = "0.17"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 plist = { version = "1", default-features = false }
+# Transliteration for `intents::slug` (Swift uses ICU Any-Latin; Latin-ASCII).
+deunicode = "1"
 
 [dev-dependencies]
 libc.workspace = true
