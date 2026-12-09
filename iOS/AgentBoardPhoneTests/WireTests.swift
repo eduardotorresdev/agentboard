@@ -317,7 +317,7 @@ final class WireTests: XCTestCase {
         XCTAssertEqual(state.imageGroups?.first?.members.count, 2)
         XCTAssertEqual(state.fileTrees?.map(\.name), ["Files", "Files 2"])
         XCTAssertEqual(state.fileTrees?.first?.frame, CGRect(x: -1100, y: 0.5, width: 1040, height: 680))
-        XCTAssertEqual(state.eventSources, [])
+        XCTAssertEqual(state.eventSources?.map(\.name), ["Inbox", "Events"])
         // A core that predates them leaves them out.
         let older = try JSONDecoder().decode(BoardSnapshot.self, from: fixture("state_of_an_older_core"))
         XCTAssertNil(older.sketches)

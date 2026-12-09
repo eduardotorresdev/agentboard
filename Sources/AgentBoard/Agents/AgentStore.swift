@@ -301,25 +301,51 @@ final class AgentStore {
         return .failure(.noCore)
         #else
         guard ProcessInfo.processInfo.environment["AGENTBOARD_LOCAL"] != "1", let executable = coreExecutable else { return .failure(.noCore) }
-        leaveSwiftCore(for: executable)
+        replaceOlderCore(with: executable)
         let result = CoreClient.open(launching: executable, arguments: ["core"])
         if case .failure(let failure) = result { NSLog("AgentBoard: no core at \(CoreProtocol.socketPath): \(failure)") }
         return result
         #endif
     }
 
-    /// Moves the agents of a Swift core this bundle still ships (`AgentBoardCore`, from before the
-    /// Rust core) to the Rust one, before connecting: an update by an older app's update.sh, or a
-    /// drag from the dmg, leaves it running, and it speaks the same protocol.
-    // shortcut: matched by this bundle's path; drop it with AgentBoardCore once every Mac switched.
-    nonisolated private static func leaveSwiftCore(for executable: URL) {
-        guard let swift = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("AgentBoardCore"),
-              !ProcessInspector.processes(running: swift).isEmpty else { return }
-        NSLog("AgentBoard: the Swift core runs; the Rust core takes its agents over")
+    /// Hands the running core's agents to this app's core when that one was installed after it
+    /// started: a drag from the dmg or an older app's update.sh replaces the files but leaves the
+    /// old core (Rust or Swift) running. `core --take-over` restarts a Rust one in place.
+    nonisolated private static func replaceOlderCore(with executable: URL) {
+        var file = stat()
+        // ctime, not mtime: a copy keeps the build's mtime but is changed when it lands here.
+        guard stat(executable.path, &file) == 0, let pid = corePeer(), let started = startTime(of: pid),
+              started < file.st_ctimespec.tv_sec else { return }
+        NSLog("AgentBoard: the running core (pid \(pid)) predates this app's; it takes over")
         let replace = Process()
         replace.executableURL = executable
         replace.arguments = ["core", "--take-over"]
         if (try? replace.run()) != nil { replace.waitUntilExit() }
+    }
+
+    /// The process serving the core's socket, if one answers.
+    nonisolated private static func corePeer() -> pid_t? {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        let path = CoreProtocol.socketPath.utf8CString
+        guard path.count <= MemoryLayout.size(ofValue: address.sun_path) else { return nil }
+        withUnsafeMutableBytes(of: &address.sun_path) { bytes in path.withUnsafeBytes { bytes.copyMemory(from: $0) } }
+        let connected = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        }
+        guard connected == 0 else { return nil }
+        var pid: pid_t = 0
+        var length = socklen_t(MemoryLayout<pid_t>.size)
+        return getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &length) == 0 && pid > 0 ? pid : nil
+    }
+
+    nonisolated private static func startTime(of pid: pid_t) -> Int? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        return proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size ? Int(info.pbi_start_tvsec) : nil
     }
 
     nonisolated private static var coreExecutable: URL? {
