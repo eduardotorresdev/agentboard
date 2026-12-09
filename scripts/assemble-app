@@ -8,7 +8,12 @@ cd "$(dirname "$0")/.."
 BIN=$1 HOST=$2 APP=$3
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Helpers" "$APP/Contents/Resources"
 cp Assets/AppIcon.icns "$APP/Contents/Resources/"
-cp "$BIN/AgentBoard" "$BIN/AgentBoardCore" "$BIN/simulator-host" "$APP/Contents/MacOS/"
+cp "$BIN/AgentBoard" "$BIN/simulator-host" "$APP/Contents/MacOS/"
+# What an older app's update.sh runs once the new app is in place (`AgentBoardCore --take-over`),
+# from when the core was Swift: it hands the running core to this app's.
+# shortcut: kept for apps up to 0.3.9; drop it once no installed copy can update from those.
+printf '#!/bin/sh\nexec "$(dirname "$0")/../Helpers/agentboard" core "$@"\n' > "$APP/Contents/MacOS/AgentBoardCore"
+chmod 755 "$APP/Contents/MacOS/AgentBoardCore"
 # The core and host program, named as on Linux: apart from MacOS/, where "agentboard" would be
 # the app executable "AgentBoard" on a case-insensitive disk.
 cp "$HOST" "$APP/Contents/Helpers/agentboard"
