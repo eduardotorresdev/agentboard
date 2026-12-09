@@ -74,7 +74,13 @@ installed copy has switched. Docs (`docs/core.md`, `GOAL.md`) follow.
 
 - Phase 0 done (G1-G9 on `teste-2`, CI green on Linux and macOS). Also: clone progress for
   projects made from the phone (`createProject` sends git's lines as `progress`).
-- Phase 1 running: G10, G11, G12, G13.
+- Phase 1 done (G10-G13, CI green on Linux and macOS): videos through AVFoundation on a Mac;
+  Keychain login per organization; `agentboard core --restart` (exec in place, no service
+  manager; refuses a Swift core); `agentboard core --take-over` (adopts a running Swift core's
+  programs, lock, listener and state; tested against a Rust-written fake Swift sender only).
+- Phase 2 next. It is Swift work and needs Mac builds. The app and scripts call
+  `Contents/MacOS/agentboard-host core --take-over --socket <s>` once to leave the Swift core, and
+  `... core --restart --socket <s>` after every update from then on.
 
 ## How the work runs
 
