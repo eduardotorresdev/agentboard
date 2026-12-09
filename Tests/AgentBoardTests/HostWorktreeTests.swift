@@ -79,8 +79,9 @@ struct Rig {
     let hosts: HostStores
     let project: Project
 
-    /// `localCore`: this Mac's store connects to that same core too (`CoreMode.thisMac`).
-    init(localCore: Bool = false) async throws {
+    /// `localCore`: this Mac's store connects to that same core too, so this Mac has a core as the
+    /// app does (`CoreMode.thisMac`); a host's store always has it.
+    init(localCore: Bool = true) async throws {
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("agentboard-rig-\(UUID().uuidString.prefix(8))")
         let origin = folder.appendingPathComponent("origin.git")
         core = try RustCore()

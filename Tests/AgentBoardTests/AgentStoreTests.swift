@@ -41,14 +41,15 @@ func theBoardAddsImages() async throws {
     let core = try RustCore()
     defer { core.stop() }
     let store = AgentStore(connect: core.connect)
-    store.dataFolder = folder
+    // The core reads the picture's file from its own data folder.
+    store.dataFolder = core.data
     let other = AgentStore(connect: core.connect)
     try await waitUntil { store.isLoaded && other.isLoaded }
 
     let record = try await store.addImage(.data(picture(800, 400)), named: "Image", to: folder.path, at: CGPoint(x: 10, y: 20))
     #expect(store.images == [record])
     #expect(record.frame == CGRect(origin: CGPoint(x: 10, y: 20), size: ImageRecord.cardSize(for: CGSize(width: 800, height: 400))))
-    #expect(FileManager.default.fileExists(atPath: ImageFiles.url(of: record.file, in: folder).path))
+    #expect(FileManager.default.fileExists(atPath: ImageFiles.url(of: record.file, in: core.data).path))
     try await waitUntil { other.image(record.id) != nil }
     #expect(other.image(record.id) == record)
     await #expect(throws: ImageFiles.Failure.notAnImage) { try await store.addImage(.data(Data("text".utf8)), named: "x", to: folder.path, at: .zero) }

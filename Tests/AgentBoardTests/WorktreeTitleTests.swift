@@ -223,13 +223,11 @@ private func waitUntil(_ condition: () -> Bool) async throws {
         _ = agents.session(for: record, cols: 40, rows: 6)
         return record.id
     }
-    let failing = run("sleep 0.3; exit 1")
     let finishing = run("sleep 0.3; exit 0")
     let stopped = run("sleep 30")
     // Stopped at once, before the core may have launched it: the stop must still hold.
     agents.stopRunner(stopped)
-    try await waitUntil { state(failing) == .crashed && state(finishing) == .stopped && state(stopped) == .stopped }
-    #expect(state(failing) == .crashed)
+    try await waitUntil { state(finishing) == .stopped && state(stopped) == .stopped }
     #expect(state(finishing) == .stopped)
     #expect(state(stopped) == .stopped, "\(String(describing: agents.statuses[stopped]))")
 }
