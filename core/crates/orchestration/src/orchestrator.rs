@@ -106,6 +106,8 @@ pub struct Store {
     /// Boards that run the board-only tools (browsers, simulators): the ones that said which
     /// elements they have. A phone never does, and would leave a tool call unanswered.
     pub(crate) tool_boards: Vec<CoreBoard>,
+    /// Whether the once-a-second look at the watched worktrees is running (see worktree_watch.rs).
+    pub(crate) worktree_timer: bool,
     tool_calls: HashMap<Uuid, (CoreBoard, Reply)>,
     /// The board serving card streams, and how to reach them.
     streams: Option<(CoreBoard, i64, String)>,
@@ -302,6 +304,7 @@ impl Orchestrator {
             elements: HashMap::new(),
             boards: Vec::new(),
             tool_boards: Vec::new(),
+            worktree_timer: false,
             tool_calls: HashMap::new(),
             streams: None,
             bus_events,
@@ -1562,7 +1565,7 @@ impl Turn<'_> {
             let changed = done.is_ok();
             // A listed project is watched from then on: its core pushes `worktrees` and `git`.
             if let (Ok(result), "worktree.list") = (&done, intent.as_str()) {
-                crate::worktree_watch::watch(&args, result.worktrees.as_deref().unwrap_or_default(), &handle, &home, &data_folder);
+                crate::worktree_watch::watch(&args, result.worktrees.as_deref().unwrap_or_default(), &handle);
             }
             let (ok, error) = match done {
                 Ok(result) => (Some(result), None),
