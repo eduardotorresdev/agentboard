@@ -14,7 +14,7 @@ struct ChatMessage: Codable, Hashable, Identifiable {
 /// reads it too; the bubble shows it apart.
 enum ChatQuote {
     static func compose(_ text: String, quoting quoted: String) -> String {
-        let short = quoted.count > 300 ? quoted.prefix(300) + "…" : Substring(quoted)
+        let short = quoted.count > 300 ? String(quoted.prefix(300)) + "…" : quoted
         return short.split(separator: "\n", omittingEmptySubsequences: false).map { "> " + $0 }.joined(separator: "\n") + "\n\n" + text
     }
 
@@ -23,7 +23,7 @@ enum ChatQuote {
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
         let quoted = lines.prefix { $0.hasPrefix(">") }
         guard !quoted.isEmpty, quoted.count < lines.count else { return (nil, text) }
-        let quote = quoted.map { $0.dropFirst().drop { $0 == " " } }.joined(separator: "\n")
+        let quote = quoted.map { line in line.dropFirst().drop(while: { $0 == " " }) }.joined(separator: "\n")
         let body = lines.dropFirst(quoted.count).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
         return (quote, body)
     }
@@ -111,7 +111,7 @@ struct ChatPage: View {
     private func bubble(_ message: ChatMessage, held: Bool) -> some View {
         let parts = ChatQuote.split(message.text)
         let ink = message.mine ? Theme.onAccent : Theme.ink
-        return HStack {
+        return VStack(alignment: .trailing, spacing: 6) { HStack {
             if message.mine { Spacer(minLength: 48) }
             VStack(alignment: .trailing, spacing: 4) {
                 if let quote = parts.quote {
@@ -141,26 +141,23 @@ struct ChatPage: View {
             }
             if !message.mine { Spacer(minLength: 48) }
         }
-        .overlay(alignment: .bottomTrailing) {
-            if held, let agent = current {
-                Button { link.send(BoardSay.deliverHeld(agent.id)) } label: {
-                    Text("Force send").font(Theme.Font.label).foregroundStyle(Theme.onAccent)
-                        .padding(.horizontal, 12).frame(minHeight: 32)
-                        .background(Theme.accent, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .alignmentGuide(.bottom) { $0[.top] - 6 }
+        if held, let agent = current {
+            Button { link.send(BoardSay.deliverHeld(agent.id)) } label: {
+                Text("Force send").font(Theme.Font.label).foregroundStyle(Theme.onAccent)
+                    .padding(.horizontal, 12).frame(minHeight: 32)
+                    .background(Theme.accent, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
             }
+            .buttonStyle(.plain)
         }
-        .padding(.bottom, held ? 40 : 0)
+        }
         .offset(x: swipe?.id == message.id ? swipe!.x : 0)
-        .simultaneousGesture(message.mine ? nil : DragGesture(minimumDistance: 20)
+        .simultaneousGesture(DragGesture(minimumDistance: 20)
             .onChanged { drag in
-                guard drag.translation.width > abs(drag.translation.height) else { return }
+                guard !message.mine, drag.translation.width > abs(drag.translation.height) else { return }
                 swipe = (message.id, min(drag.translation.width, 80))
             }
             .onEnded { drag in
-                if drag.translation.width > 60 && drag.translation.width > abs(drag.translation.height) {
+                if !message.mine && drag.translation.width > 60 && drag.translation.width > abs(drag.translation.height) {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     replying = message
                 }
