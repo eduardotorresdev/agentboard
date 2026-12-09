@@ -121,8 +121,9 @@ fn block_restart_signal() {
 /// `agentboard update`: installs the latest release over this binary and has the running host
 /// exec it (SIGUSR2 to the service's main process).
 pub fn update() -> Result<(), String> {
+    let was = orchestration::update::installed();
     let version = orchestration::update::install_latest()?;
-    println!("installed {version}");
+    println!("installed {version} (was {})", was.as_deref().unwrap_or("unknown"));
     let status = std::process::Command::new("systemctl").args(["--user", "kill", "--kill-whom=main", "--signal=SIGUSR2", "agentboard.service"]).status();
     match status {
         Ok(status) if status.success() => Ok(println!("the host restarts in place once open tool calls finish (at most 30 s)")),
