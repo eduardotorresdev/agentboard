@@ -1213,7 +1213,7 @@ impl CoreService for Orchestrator {
         let mut turn = self.turn(server);
         for call in calls {
             if let Some((_, done)) = turn.tool_calls.remove(&call) {
-                done(&mut turn, ToolResult::error("The board closed before the browser answered. Try again once it is open."));
+                done(&mut turn, ToolResult::error("The board closed before it answered. Try again once it is open."));
             }
         }
     }
@@ -1660,7 +1660,10 @@ impl Turn<'_> {
 
     /// Like `relay`, and runs `done` with what the board answered.
     pub(crate) fn relay_then(&mut self, name: &str, arguments: &Map<String, Value>, caller: Uuid, done: Relayed) {
-        let Some(board) = self.boards.iter().find(|board| self.tool_boards.contains(board)).cloned() else {
+        // The newest board that is connected now; one away (waiting to resume) only when no other
+        // is: a Mac that came back as a new board leaves its old self away for minutes.
+        let tool_boards: Vec<&CoreBoard> = self.boards.iter().rev().filter(|board| self.tool_boards.contains(board)).collect();
+        let Some(board) = tool_boards.iter().find(|board| !board.is_away()).or(tool_boards.first()).map(|board| (*board).clone()) else {
             let lives_in_sidebar = ["project_", "worktree_", "host_"].iter().any(|prefix| name.starts_with(prefix));
             let place = if lives_in_sidebar {
                 "Projects live"

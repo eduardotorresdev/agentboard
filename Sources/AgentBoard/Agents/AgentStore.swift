@@ -224,6 +224,9 @@ final class AgentStore {
         if host != nil {
             // Over the network: quicker to say the host can't be reached.
             link.patience = 2
+            // A host keeps an away board's events this long (the core's Journal::AGE): a line
+            // that won't open meanwhile is the network or a busy host, not a lost session.
+            link.resumeWindow = 300
         }
         link.onConnect = { [weak self] client, state, waiting in self?.connected(client, state.applying(waiting)) }
         link.onEvent = { [weak self] event in self?.received(event) }

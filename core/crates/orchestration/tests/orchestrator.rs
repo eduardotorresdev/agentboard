@@ -953,7 +953,7 @@ fn browser_calls_go_to_the_board() {
     let unanswered = call("worktree_set_title", json!({"title": "Hosts"}));
     board.wait("the second call", |events| relayed(events, "worktree_set_title").is_some());
     board.disconnect();
-    assert_eq!(unanswered.join().unwrap(), ("The board closed before the browser answered. Try again once it is open.".to_string(), true));
+    assert_eq!(unanswered.join().unwrap(), ("The board closed before it answered. Try again once it is open.".to_string(), true));
 
     assert_eq!(core.call("browser_list", json!({}), a.id), ("Browsers run in the board, which isn't open right now. Ask the user to open it, then try again.".to_string(), true));
     assert_eq!(core.call("simulator_list", json!({}), a.id), ("Simulators run in the board, which isn't open right now. Ask the user to open it, then try again.".to_string(), true));

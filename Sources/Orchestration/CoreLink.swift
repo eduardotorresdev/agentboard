@@ -40,6 +40,11 @@ public final class CoreLink {
     /// How long before the first attempt to reconnect; each failed one doubles it, up to `retryLimit`.
     public var retryInterval: Double = 0.5
     public var retryLimit: Double = 30
+    /// How long a lost session is kept for resuming while no core answers. 0: a core that
+    /// doesn't answer is gone, its session with it (this Mac's own). Another host's may only be
+    /// out of reach for a moment; giving its session up then makes the board come back as a new
+    /// one and leaves its old self waiting there, where tool calls may still go.
+    public var resumeWindow: Double = 0
 
     /// `connect` finds or launches a core; it blocks, and runs off the main thread.
     public init(connect: @escaping @Sendable () -> Result<CoreClient, CoreClient.Failure>) {
@@ -173,8 +178,9 @@ public final class CoreLink {
             case .success(let client): return adopt(client)
             case .failure(.incompatible(let core)): incompatible(core)
             case .failure(.noCore):
-                // No core answered: the session is gone with it, so what was asked on it ends now.
-                if let lostOne = resumable {
+                // No core answered: past the resume window the session is gone with it, so what
+                // was asked on it ends now.
+                if let lostOne = resumable, Date().timeIntervalSince(lostSince ?? .distantPast) >= resumeWindow {
                     resumable = nil
                     lostOne.giveUpResuming()
                     onLost?()

@@ -1013,7 +1013,8 @@ impl CoreBoard {
         self.inner.link.lock().unwrap().generation
     }
 
-    fn is_away(&self) -> bool {
+    /// Its connection dropped and it may still resume (protocol 12): events wait in its journal.
+    pub fn is_away(&self) -> bool {
         self.inner.link.lock().unwrap().socket.is_none()
     }
 
