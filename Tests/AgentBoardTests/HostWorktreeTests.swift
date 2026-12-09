@@ -268,7 +268,8 @@ struct Rig {
     args.branch = "first"
     var steps: [String] = []
     _ = try await core.ask("worktree.create", args) { steps.append($0.step) }
-    #expect(steps == ["cloning", "fetching"])
+    // The Rust core repeats a step while it makes progress.
+    #expect(steps.reduce(into: [String]()) { if $0.last != $1 { $0.append($1) } } == ["cloning", "fetching"])
     #expect(core.intentWaits.isEmpty, "nothing waits once answered")
 
     let draft = WorktreeDraft(repository: rig.repo.path)
@@ -334,7 +335,7 @@ struct Rig {
     let list = text(await tools.call("host_list", arguments: [:], caller: caller.id))
     #expect(list.contains("This Mac") && list.contains("the host you run on"))
     #expect(list.contains("builder") && list.contains("0b6f0d6e-5f0a-4a55-9a37-0d5b8f1c2e11") && list.contains("online"))
-    // An online host this board wasn't connected to is connected to for its stats (the Swift core reports them).
+    // An online host this board wasn't connected to is connected to for its stats (its core reports them).
     #expect(rig.hosts[rig.host] != nil && list.contains("CPU ") && !list.contains("stats: not connected"))
     #expect(list.contains("laptop") && list.contains("offline"))
 
