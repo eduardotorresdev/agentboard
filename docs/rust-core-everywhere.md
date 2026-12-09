@@ -65,12 +65,16 @@ installed copy has switched. Docs (`docs/core.md`, `GOAL.md`) follow.
 
 ## Decisions
 
-- D1 video on a Mac: (a) bundle static ffmpeg/ffprobe in the app (~80 MB), (b) ask for
-  `brew install ffmpeg` and show why, (c) the app answers video probes over the board. Recommended: (c)
-  only if (b) is refused; (b) is the smallest.
-- D2 the switch: (a) Rust learns to take over from a Swift core (the `CoreHandoff` protocol over
-  `SCM_RIGHTS`), so no agent dies; (b) accept that the update that switches ends running agents.
-  Recommended: (a).
+- D1 video on a Mac (decided): the Rust core calls AVFoundation through the objc2 crates on
+  macOS, as the Swift core does; Linux keeps ffmpeg. Nothing to install, nothing bundled.
+- D2 the switch (decided): Rust takes over from a running Swift core (the `CoreHandoff` protocol
+  over `SCM_RIGHTS`), so no running agent dies.
+
+## Progress
+
+- Phase 0 done (G1-G9 on `teste-2`, CI green on Linux and macOS). Also: clone progress for
+  projects made from the phone (`createProject` sends git's lines as `progress`).
+- Phase 1 running: G10, G11, G12, G13.
 
 ## How the work runs
 
