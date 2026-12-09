@@ -16,7 +16,7 @@ sha2 = "0.10"
 rusqlite = { version = "0.32", features = ["bundled"] }
 # A picture's size from its header, and the downscaled copy `image_read` gives.
 imagesize = "0.13"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "tiff", "bmp"] }
 blurhash = "0.2"
 # Event sources' Standard Webhooks signatures (both already in the workspace).
 hmac = "0.12"
