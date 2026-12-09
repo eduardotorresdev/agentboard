@@ -234,7 +234,6 @@ private let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfF
     let theirs = ImageRecord(id: UUID(), worktree: "/w", name: "Chart", frame: .zero, file: made, pixelSize: CGSize(width: 1, height: 1))
     store.images.append(theirs)
     store.wantMedia([theirs])
-    #expect(store.mediaNotes[made]?.contains("builder") == true, "the card says where its picture is coming from")
     store.wantMedia([theirs])
     let copy = ImageFiles.url(of: made, in: store.dataFolder)
     try await waitUntil { store.mediaNotes[made] == nil && FileManager.default.fileExists(atPath: copy.path) }

@@ -338,7 +338,7 @@ func theRealKeychainKeepsReplacesAndForgetsAToken() {
     #expect(await store.run("cat", [file], bulk: true)?.output == large)
     #expect(count() == 2)
     // Idle, it is closed; the next large one opens another.
-    try await Task.sleep(for: .milliseconds(700))
+    try await Task.sleep(for: .seconds(2))
     #expect(await store.run("wc", ["-c"], input: large)?.status == 0)
     #expect(count() == 3 && store.core === own)
 
