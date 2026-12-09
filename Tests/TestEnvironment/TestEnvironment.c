@@ -1,6 +1,6 @@
 #include "TestEnvironment.h"
 #include <stdlib.h>
-#include <string.h>
+#include <unistd.h>
 
 // The data folder refuses the user's own under tests (DataFolder.swift). scripts/test-safe sets
 // one; a run without it (xcodebuild) gets a temporary one before any test code runs.
