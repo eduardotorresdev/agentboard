@@ -10,6 +10,25 @@ struct ChatMessage: Codable, Hashable, Identifiable {
     let time: Date
 }
 
+/// A reply carries the message it answers as a markdown quote ahead of the text, so the agent
+/// reads it too; the bubble shows it apart.
+enum ChatQuote {
+    static func compose(_ text: String, quoting quoted: String) -> String {
+        let short = quoted.count > 300 ? quoted.prefix(300) + "…" : Substring(quoted)
+        return short.split(separator: "\n", omittingEmptySubsequences: false).map { "> " + $0 }.joined(separator: "\n") + "\n\n" + text
+    }
+
+    /// The leading quote, if any, and the rest.
+    static func split(_ text: String) -> (quote: String?, body: String) {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        let quoted = lines.prefix { $0.hasPrefix(">") }
+        guard !quoted.isEmpty, quoted.count < lines.count else { return (nil, text) }
+        let quote = quoted.map { $0.dropFirst().drop { $0 == " " } }.joined(separator: "\n")
+        let body = lines.dropFirst(quoted.count).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return (quote, body)
+    }
+}
+
 /// A chat card, full screen: one tab per agent a line joins to the card, the conversation with
 /// the selected one, and a field to write to it. The agent answers with `chat_send`.
 struct ChatPage: View {
@@ -17,6 +36,8 @@ struct ChatPage: View {
     let element: Element
     @State private var selected: UUID?
     @State private var draft = ""
+    @State private var replying: ChatMessage?
+    @State private var swipe: (id: UUID, x: CGFloat)?
 
     private var agents: [Card] {
         let peers = Set(link.lines.compactMap { $0.a == element.id ? $0.b : $0.b == element.id ? $0.a : nil })
@@ -42,6 +63,8 @@ struct ChatPage: View {
         .navigationTitle(element.name)
         .navigationBarTitleDisplayMode(.inline)
         .animation(.smooth, value: link.chatMessages)
+        .animation(.snappy, value: replying)
+        .onChange(of: selected) { replying = nil }
     }
 
     private var tabs: some View {
@@ -70,10 +93,12 @@ struct ChatPage: View {
     private var conversation: some View {
         let shown = link.chatMessages.filter { $0.chat == element.id && $0.agent == current?.id }
         let waiting = shown.last?.mine == true
+        // The core holds the newest ones while the user types in the agent's terminal.
+        let held = Set(shown.filter(\.mine).suffix(current.flatMap { link.heldMessages[$0.id] } ?? 0).map(\.id))
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 8) {
-                ForEach(shown) { message in bubble(message) }
-                if waiting {
+                ForEach(shown) { message in bubble(message, held: held.contains(message.id)) }
+                if waiting && held.isEmpty {
                     Text("typing…").font(Theme.Font.caption).foregroundStyle(Theme.accentText).padding(.leading, 4)
                 }
             }
@@ -83,28 +108,83 @@ struct ChatPage: View {
         .defaultScrollAnchor(.bottom)
     }
 
-    private func bubble(_ message: ChatMessage) -> some View {
-        HStack {
+    private func bubble(_ message: ChatMessage, held: Bool) -> some View {
+        let parts = ChatQuote.split(message.text)
+        let ink = message.mine ? Theme.onAccent : Theme.ink
+        return HStack {
             if message.mine { Spacer(minLength: 48) }
             VStack(alignment: .trailing, spacing: 4) {
-                Text(LocalizedStringKey(message.text)).font(Theme.Font.body)
-                    .foregroundStyle(message.mine ? Theme.onAccent : Theme.ink)
+                if let quote = parts.quote {
+                    Text(quote).font(Theme.Font.caption).foregroundStyle(ink).lineLimit(3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 8).padding(.vertical, 6)
+                        .background(Theme.surface.opacity(message.mine ? 0.35 : 1), in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                }
+                Text(LocalizedStringKey(parts.body)).font(Theme.Font.body)
+                    .foregroundStyle(ink)
                     .tint(message.mine ? Theme.onAccent : Theme.accentText)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
-                Text(message.time, format: .dateTime.hour().minute()).font(Theme.Font.caption)
-                    .foregroundStyle(message.mine ? Theme.onAccent : Theme.inkMuted)
+                HStack(spacing: 4) {
+                    if held { Image(systemName: "clock").accessibilityLabel("Sending") }
+                    Text(message.time, format: .dateTime.hour().minute())
+                }
+                .font(Theme.Font.caption).foregroundStyle(message.mine ? Theme.onAccent : Theme.inkMuted)
             }
             .padding(.horizontal, 12).padding(.vertical, 8)
             .background(message.mine ? Theme.accent : Theme.surfaceDeep,
                         in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
             .fixedSize(horizontal: false, vertical: true)
+            .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
+            .contextMenu {
+                Button { UIPasteboard.general.string = message.text } label: { Label("Copy", systemImage: "doc.on.doc") }
+                if !message.mine { Button { replying = message } label: { Label("Reply", systemImage: "arrowshape.turn.up.left") } }
+            }
             if !message.mine { Spacer(minLength: 48) }
         }
+        .overlay(alignment: .bottomTrailing) {
+            if held, let agent = current {
+                Button { link.send(BoardSay.deliverHeld(agent.id)) } label: {
+                    Text("Force send").font(Theme.Font.label).foregroundStyle(Theme.onAccent)
+                        .padding(.horizontal, 12).frame(minHeight: 32)
+                        .background(Theme.accent, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .alignmentGuide(.bottom) { $0[.top] - 6 }
+            }
+        }
+        .padding(.bottom, held ? 40 : 0)
+        .offset(x: swipe?.id == message.id ? swipe!.x : 0)
+        .simultaneousGesture(message.mine ? nil : DragGesture(minimumDistance: 20)
+            .onChanged { drag in
+                guard drag.translation.width > abs(drag.translation.height) else { return }
+                swipe = (message.id, min(drag.translation.width, 80))
+            }
+            .onEnded { drag in
+                if drag.translation.width > 60 && drag.translation.width > abs(drag.translation.height) {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    replying = message
+                }
+                withAnimation(.snappy) { swipe = nil }
+            })
     }
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: 6) {
+            if let quoted = replying {
+                HStack(spacing: 8) {
+                    Text(ChatQuote.split(quoted.text).body).font(Theme.Font.caption).foregroundStyle(Theme.inkMuted).lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button { withAnimation(.snappy) { replying = nil } } label: {
+                        Image(systemName: "xmark").font(Theme.Font.label).foregroundStyle(Theme.ink)
+                            .frame(width: 32, height: 32)
+                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Cancel reply")
+                }
+                .padding(.leading, 12).padding(.trailing, 6).padding(.vertical, 6)
+                .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
+            }
             if let notice = link.composerNotices[element.id] { Text(notice).font(Theme.Font.caption).foregroundStyle(Theme.danger) }
             HStack(alignment: .bottom, spacing: 8) {
                 TextField(current.map { "Message \($0.name)" } ?? "Message", text: $draft, axis: .vertical)
@@ -133,7 +213,9 @@ struct ChatPage: View {
         guard !text.isEmpty else { return }
         link.composerNotices[element.id] = nil
         // The core keeps it and sends it back to every board, this one too.
-        link.send(BoardSay.sendChat(element.id, to: agent.id, text))
+        let quoted = replying.map { ChatQuote.split($0.text).body }
+        link.send(BoardSay.sendChat(element.id, to: agent.id, quoted.map { ChatQuote.compose(text, quoting: $0) } ?? text))
         draft = ""
+        replying = nil
     }
 }
