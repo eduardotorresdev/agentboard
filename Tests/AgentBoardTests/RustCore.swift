@@ -8,7 +8,7 @@ final class RustCore: @unchecked Sendable {
     /// `AGENTBOARD_RUST_CORE`, else the repository's helper build, a debug build of `core/`, or the installed app's.
     static let binary: String? = {
         let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let candidates = [ProcessInfo.processInfo.environment["AGENTBOARD_RUST_CORE"],
+        let candidates: [String?] = [ProcessInfo.processInfo.environment["AGENTBOARD_RUST_CORE"],
                           repo.appendingPathComponent(".build/Helpers/agentboard").path,
                           repo.appendingPathComponent("core/target/debug/agentboard").path,
                           "/Applications/AgentBoard.app/Contents/Helpers/agentboard"]
