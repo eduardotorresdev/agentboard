@@ -78,11 +78,14 @@ installed copy has switched. Docs (`docs/core.md`, `GOAL.md`) follow.
   Keychain login per organization; `agentboard core --restart` (exec in place, no service
   manager; refuses a Swift core); `agentboard core --take-over` (adopts a running Swift core's
   programs, lock, listener and state; tested against a Rust-written fake Swift sender only).
-- Phase 2, step 1 (written, not yet built on a Mac): the Rust binary is `Contents/Helpers/agentboard`
-  (`.build/Helpers/agentboard` for ./run), named as on Linux; the app launches `agentboard core`;
-  the app, ./run, ./install and update.sh replace the running core with `agentboard core
-  --take-over`, which adopts a Swift core or restarts a Rust one in place. Mac builds (`mac_build`)
-  run in the Rust core, so they work once a Mac runs this step.
+- Phase 2 done: the app runs `Contents/Helpers/agentboard core` (`.build/Helpers` for ./run) and
+  replaces an older running core (Rust or Swift) with `core --take-over`; "This Mac as host"
+  relays to it. The app keeps its own `Git` and `ProcessInspector` helpers on the Mac (G16, G18:
+  not core work). Tested on the user's Mac through test dmgs 0.3.10-0.3.12.
+- Phase 3 done: the Swift core is deleted (`AgentBoardCore`, Orchestrator, tools, relays,
+  `CoreServer`, `CoreHandoff`, `ToolServer`, `InProcessCore`). Kept for apps up to 0.3.9: the
+  Rust takeover from a Swift core, and `Contents/MacOS/AgentBoardCore` as a script running
+  `agentboard core` for their update.sh. Swift tests that need a core start the Rust binary.
 
 ## How the work runs
 
