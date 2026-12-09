@@ -559,7 +559,13 @@ mod tests {
         let origin = text(&repository);
         let other = IntentArgs { project: Some("/elsewhere/shop".into()), origin: Some(origin), ..Default::default() };
         let steps = std::cell::RefCell::new(vec![]);
-        let heard = |progress: IntentProgress| steps.borrow_mut().push(progress.step);
+        // A step once in the order taken: cloning repeats with each of git's lines.
+        let heard = |progress: IntentProgress| {
+            let mut steps = steps.borrow_mut();
+            if steps.last() != Some(&progress.step) {
+                steps.push(progress.step);
+            }
+        };
         perform_with("worktree.create", &IntentArgs { branch: Some("one".into()), ..other.clone() }, &home, &root, &heard).unwrap();
         assert_eq!(*steps.borrow(), ["cloning", "fetching"]);
         steps.borrow_mut().clear();
