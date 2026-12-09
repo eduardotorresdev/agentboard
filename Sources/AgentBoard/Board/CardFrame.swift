@@ -127,7 +127,7 @@ enum CardIcon: Hashable {
 
     // Only touched from the board, which draws on the main thread.
     nonisolated(unsafe) private static var cache: [String: CGImage] = [:]
-    private static let claudeMark = Bundle.module.url(forResource: "ClaudeSymbol", withExtension: "svg").flatMap(NSImage.init(contentsOf:))
+    private static let claudeMark = Bundle.resources.url(forResource: "ClaudeSymbol", withExtension: "svg").flatMap(NSImage.init(contentsOf:))
 }
 
 /// A card's title bar: a solid header one step lighter than the body, the card's icon, its name,

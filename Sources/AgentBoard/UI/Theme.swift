@@ -152,7 +152,7 @@ enum Theme {
         /// The app's own handwriting faces, registered on first use (see scripts/board-hand.py).
         private static let handFaces: Void = {
             for face in ["BoardHand-Regular", "BoardHand-Bold"] {
-                if let url = Bundle.module.url(forResource: face, withExtension: "ttf") { CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil) }
+                if let url = Bundle.resources.url(forResource: face, withExtension: "ttf") { CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil) }
             }
         }()
 

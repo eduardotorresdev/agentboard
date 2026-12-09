@@ -46,7 +46,7 @@ final class ScrcpyStream: @unchecked Sendable {
     func start(maxSize: Int) throws {
         let present = String(decoding: try adb.exec(serial, "[ -f \(Self.serverPath) ] && echo yes", timeout: 15), as: UTF8.self)
         if !present.contains("yes") {
-            guard let url = Bundle.module.url(forResource: "scrcpy-server", withExtension: "jar"), let jar = try? Data(contentsOf: url) else {
+            guard let url = Bundle.resources.url(forResource: "scrcpy-server", withExtension: "jar"), let jar = try? Data(contentsOf: url) else {
                 throw AdbClient.Failure(message: "The screen server is missing from the app.")
             }
             try adb.push(serial, jar, to: Self.serverPath)

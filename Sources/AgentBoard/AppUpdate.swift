@@ -90,7 +90,7 @@ final class AppUpdate {
 
     func install() {
         guard let release = last, let team = Self.team,
-              let script = Bundle.module.url(forResource: "update", withExtension: "sh") else { return }
+              let script = Bundle.resources.url(forResource: "update", withExtension: "sh") else { return }
         state = .installing
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/bash")
