@@ -10,6 +10,7 @@ use std::path::Path;
 
 use orchestration::{Options, Orchestrator};
 use runtime::core_handoff::{Manifest, RESUME_VARIABLE};
+use crate::take_over;
 use runtime::{core_protocol, data_folder, CoreServer};
 
 pub const USAGE: &str = "usage: agentboard <command>
@@ -25,7 +26,7 @@ pub const USAGE: &str = "usage: agentboard <command>
   untrust <fingerprint or key>  stop letting it
   host         run the host here, in the foreground
   relay [--core <socket>]       serve boards for a core already running here (the Mac app's)
-  core [--socket <path>] [--socket-path]
+  core [--socket <path>] [--socket-path] [--take-over]  (--take-over: replace the core running there, keeping its programs)
   update       install the latest release and restart the host in place (its programs keep running)
   data-folder  print where the host keeps its data
   version      the release installed here";
@@ -83,7 +84,9 @@ pub fn relay(arguments: &[String]) {
 }
 
 pub fn run(arguments: &[String]) {
-    let socket_path = match arguments {
+    let taking_over = arguments.iter().any(|argument| argument == "--take-over");
+    let arguments: Vec<String> = arguments.iter().filter(|argument| *argument != "--take-over").cloned().collect();
+    let socket_path = match arguments.as_slice() {
         [] => core_protocol::socket_path(),
         [flag] if flag == "--socket-path" => {
             println!("{}", core_protocol::socket_path());
@@ -102,6 +105,9 @@ pub fn run(arguments: &[String]) {
             std::process::exit(2);
         }
     };
+    if taking_over {
+        take_over::prepare(&socket_path, log);
+    }
     block_restart_signal();
     serve(socket_path, 60.0);
 }
@@ -188,6 +194,7 @@ fn serve(socket_path: String, idle_timeout: f64) {
     }));
     let orchestrator = Orchestrator::new(server.handle(), Options::new(data_folder::url()));
     log(&format!("listening on {socket_path}"));
+    take_over::ready();
     server.run(orchestrator);
     log("exiting");
     let _ = std::fs::remove_file(&socket_path);

@@ -25,6 +25,11 @@ Status: in progress, see `GOAL.md`.
   both listening sockets (boards' and tools') to the new one, which carries on exactly where it
   left off; boards reconnect by themselves. Tool calls being answered finish first, and the
   ones that come meanwhile wait in the kernel: no agent sees a refused call.
+  `agentboard core --take-over` does the receiving side of the same protocol (`core_takeover.rs`),
+  so the Rust core can replace a running Swift core. The programs aren't its children then: it
+  notices their exits with a pidfd (Linux) or kqueue (macOS) and never learns their exit codes.
+  The Swift core's tool connections and event streams are closed (only the tool listener
+  carries over): a tool call in flight at the switch can fail and is retried by its agent.
 - **Core gone while a board runs** (replaced, or crashed): the board reconnects on its own,
   queueing what the user changes meanwhile, and re-attaches every card. A card says it lost the
   core only if none answers for 10 seconds.

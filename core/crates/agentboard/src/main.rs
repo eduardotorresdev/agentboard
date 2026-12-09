@@ -1,6 +1,7 @@
 //! `agentboard <command>`: one binary for everything the board runs outside itself.
 
 mod core;
+mod take_over;
 
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
