@@ -69,7 +69,7 @@ fn notified(pid: i32, deadline: Option<Instant>) -> Option<bool> {
         let error = std::io::Error::last_os_error().raw_os_error();
         libc::close(queue);
         // Registering a pid that is gone fails with ESRCH, as an error on the call or as an event.
-        let gone = (got < 0 && error == Some(libc::ESRCH)) || (got > 0 && event.flags & libc::EV_ERROR != 0 && event.data == libc::ESRCH as _);
+        let gone = (got < 0 && error == Some(libc::ESRCH)) || (got > 0 && event.flags & libc::EV_ERROR != 0 && event.data == libc::ESRCH as isize);
         if gone {
             Some(true)
         } else if got < 0 {
