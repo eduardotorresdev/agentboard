@@ -95,18 +95,27 @@ struct ChatPage: View {
         let waiting = shown.last?.mine == true
         // The core holds the newest ones while the user types in the agent's terminal.
         let held = Set(shown.filter(\.mine).suffix(current.flatMap { link.heldMessages[$0.id] } ?? 0).map(\.id))
-        return ScrollView {
-            LazyVStack(alignment: .leading, spacing: 8) {
-                ForEach(shown) { message in bubble(message, held: held.contains(message.id)) }
-                if waiting && held.isEmpty {
-                    Text("typing…").font(Theme.Font.caption).foregroundStyle(Theme.accentText).padding(.leading, 4)
+        return ScrollViewReader { proxy in
+            ScrollView {
+                // Not lazy: a LazyVStack under a bottom anchor drew nothing on every other resize
+                // of the scroll view (the composer growing a line), its visible range computed
+                // against the old height.
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(shown) { message in bubble(message, held: held.contains(message.id)) }
+                    if waiting && held.isEmpty {
+                        Text("typing…").font(Theme.Font.caption).foregroundStyle(Theme.accentText).padding(.leading, 4)
+                    }
+                    Color.clear.frame(height: 1).id(Self.bottom)
                 }
+                .padding(16)
             }
-            .padding(16)
+            // Opens on the newest message and follows each new one, the user's own too.
+            .defaultScrollAnchor(.bottom)
+            .onChange(of: shown.last?.id) { withAnimation(.smooth) { proxy.scrollTo(Self.bottom, anchor: .bottom) } }
         }
-        // Opens on the newest message and stays there as new ones come.
-        .defaultScrollAnchor(.bottom)
     }
+
+    private static let bottom = "bottom"
 
     private func bubble(_ message: ChatMessage, held: Bool) -> some View {
         let parts = ChatQuote.split(message.text)
