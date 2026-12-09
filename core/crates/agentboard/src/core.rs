@@ -26,6 +26,7 @@ pub const USAGE: &str = "usage: agentboard <command>
   host         run the host here, in the foreground
   relay [--core <socket>]       serve boards for a core already running here (the Mac app's)
   core [--socket <path>] [--socket-path]
+  core --restart [--socket <path>]  exec the running core's binary in place, its programs kept (no service manager)
   update       install the latest release and restart the host in place (its programs keep running)
   data-folder  print where the host keeps its data
   version      the release installed here";
@@ -83,6 +84,16 @@ pub fn relay(arguments: &[String]) {
 }
 
 pub fn run(arguments: &[String]) {
+    if let Some(path) = crate::restart::parse(arguments) {
+        match crate::restart::restart(&path) {
+            Ok(()) => println!("the core on {path} restarted in place"),
+            Err(message) => {
+                eprintln!("{message}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let socket_path = match arguments {
         [] => core_protocol::socket_path(),
         [flag] if flag == "--socket-path" => {
@@ -121,6 +132,10 @@ fn block_restart_signal() {
 /// `agentboard update`: installs the latest release over this binary and has the running host
 /// exec it (SIGUSR2 to the service's main process).
 pub fn update() -> Result<(), String> {
+    // shortcut: on a Mac the app replaces the bundle and calls `core --restart`; there is no host service to update.
+    if cfg!(target_os = "macos") {
+        return Err("on a Mac the app updates itself and restarts its core in place".into());
+    }
     let was = orchestration::update::installed();
     let version = orchestration::update::install_latest()?;
     println!("installed {version} (was {})", was.as_deref().unwrap_or("unknown"));
@@ -143,6 +158,7 @@ fn serve(socket_path: String, idle_timeout: f64) {
             let manifest = Manifest::read(&path).unwrap_or_else(|message| {
                 log(&format!("can't resume: {message}"));
                 // The binary before the update can: its programs are never left unwatched.
+                // shortcut: inside a Mac app bundle nothing writes agentboard.prev, so there is no fallback there.
                 let executable = std::env::current_exe().unwrap_or_default();
                 let previous = executable.with_file_name("agentboard.prev");
                 if executable.file_name() != previous.file_name() && previous.exists() {
