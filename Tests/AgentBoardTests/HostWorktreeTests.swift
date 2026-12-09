@@ -126,7 +126,8 @@ struct Rig {
 }
 
 @MainActor @Test(.enabled(if: RustCore.binary != nil)) func aHostsStoreMirrorsItsCoreAndNeverShutsItDown() async throws {
-    let rig = try await Rig()
+    // This Mac has no core here: the card must show in the host's store alone.
+    let rig = try await Rig(localCore: false)
     defer { rig.cleanUp() }
     let store = rig.hosts.store(for: rig.host)
     #expect(store.host?.name == "builder")
@@ -271,6 +272,7 @@ struct Rig {
     _ = try await core.ask("worktree.create", args) { steps.append($0.step) }
     // The Rust core repeats a step while it makes progress.
     #expect(steps.reduce(into: [String]()) { if $0.last != $1 { $0.append($1) } } == ["cloning", "fetching"])
+    try await waitUntil { core.intentWaits.isEmpty }
     #expect(core.intentWaits.isEmpty, "nothing waits once answered")
 
     let draft = WorktreeDraft(repository: rig.repo.path)
@@ -333,6 +335,9 @@ struct Rig {
         result.content.map { if case .text(let text) = $0 { text } else { "" } }.joined()
     }
 
+    // The first listing connects to the host; its core sends its stats a moment later.
+    _ = await tools.call("host_list", arguments: [:], caller: caller.id)
+    try await waitUntil { rig.hosts[rig.host]?.hostStats != nil }
     let list = text(await tools.call("host_list", arguments: [:], caller: caller.id))
     #expect(list.contains("This Mac") && list.contains("the host you run on"))
     #expect(list.contains("builder") && list.contains("0b6f0d6e-5f0a-4a55-9a37-0d5b8f1c2e11") && list.contains("online"))
