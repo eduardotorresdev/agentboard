@@ -52,7 +52,7 @@ pub fn perform_with(intent: &str, args: &IntentArgs, home: &Path, data_folder: &
             let is_clone = args.project.as_deref() != Some(&*text(&repository));
             if is_clone {
                 progress(IntentProgress { step: "fetching".into(), share: None, line: None });
-                git(Some(&repository), &["fetch", "origin"]).map_err(failed)?;
+                git(Some(&repository), &["fetch", "origin"]).map_err(|error| failed(crate::projects::remote_failure(error, &crate::projects::machine_name())))?;
             }
             let (path, warning) = make_worktree(&repository, branch, args.base.as_deref(), is_clone).map_err(failed)?;
             Ok(IntentResult { path: Some(text(&path)), branch: Some(branch.clone()), warning, ..Default::default() })
@@ -206,7 +206,8 @@ fn find(args: &IntentArgs, home: &Path, making: bool, progress: &dyn Fn(IntentPr
         std::fs::create_dir_all(parent).map_err(|error| failed(error.to_string()))?;
     }
     progress(IntentProgress { step: "cloning".into(), share: None, line: None });
-    git(None, &["clone", "--", origin, &text(&clone)]).map_err(failed)?;
+    // git's own progress lines ride on the step, so a board can show them as Swift's clone does.
+    crate::projects::clone_repository(origin, &clone, &|line| progress(IntentProgress { step: "cloning".into(), share: None, line: Some(line.to_string()) })).map_err(failed)?;
     Ok(Some(clone))
 }
 
