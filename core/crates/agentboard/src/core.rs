@@ -27,7 +27,8 @@ pub const USAGE: &str = "usage: agentboard <command>
   relay [--core <socket>]       serve boards for a core already running here (the Mac app's)
   core [--socket <path>] [--socket-path]
   update       install the latest release and restart the host in place (its programs keep running)
-  data-folder  print where the host keeps its data";
+  data-folder  print where the host keeps its data
+  version      the release installed here";
 
 /// The time as ISO 8601 with milliseconds, in UTC.
 fn timestamp() -> String {
