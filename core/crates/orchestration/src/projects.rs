@@ -177,6 +177,10 @@ pub fn create_worktree(projects: &Path, repository: &Path, branch: &str) -> Crea
 /// `create_worktree` in any repository: a new branch starts from `base` (else HEAD), as origin
 /// has it when `from_origin` (a clone that is fetched, never pulled). With the path comes a
 /// warning when the worktree was made but a later step (a post-checkout hook) failed.
+/// Why the app locks the worktrees it makes. The lock lives in git, so any core tells a
+/// workspace from an agent's own worktree by it (`IntentWorktree::workspace`).
+pub const LOCK_REASON: &str = "kept by the board; remove it from the sidebar";
+
 pub fn make_worktree(repository: &Path, branch: &str, base: Option<&str>, from_origin: bool) -> Result<(PathBuf, Option<String>), String> {
     let repository = repository.to_path_buf();
     // One create at a time per repository, as `Git.creationLock` does.
@@ -220,7 +224,7 @@ pub fn make_worktree(repository: &Path, branch: &str, base: Option<&str>, from_o
             }
         }
         // Locked as Swift does (`Git.lockReason`): a prune where the folder can't be seen keeps it.
-        git(Some(&repository), &["worktree", "add", "--lock", "--reason", "kept by the board; remove it from the sidebar", "--", &location.to_string_lossy(), branch])
+        git(Some(&repository), &["worktree", "add", "--lock", "--reason", LOCK_REASON, "--", &location.to_string_lossy(), branch])
     })();
     // A worktree in place when a later step failed (a post-checkout hook) is usable: kept, as Swift does.
     let error = match result {

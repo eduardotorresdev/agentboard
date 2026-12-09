@@ -109,7 +109,11 @@ public struct IntentError: Codable, Sendable, Equatable, LocalizedError {
 public struct IntentWorktree: Codable, Sendable, Equatable {
     public var path: String
     public var branch: String?
-    public init(path: String, branch: String?) { self.path = path; self.branch = branch }
+    /// Made by the app (locked with `Git.lockReason`), so a workspace; agents' own worktrees aren't.
+    public var workspace: Bool?
+    public init(path: String, branch: String?, workspace: Bool = false) {
+        self.path = path; self.branch = branch; self.workspace = workspace ? true : nil
+    }
 }
 
 public struct IntentEntry: Codable, Sendable, Equatable {

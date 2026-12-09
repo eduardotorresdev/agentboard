@@ -10,7 +10,7 @@ use runtime::Data;
 
 use crate::board_protocol::{IntentArgs, IntentEntry, IntentError, IntentProgress, IntentResult, IntentWorktree};
 use crate::image_card::ImageFiles;
-use crate::projects::{git, make_worktree, refs, start, worktree_location, Start};
+use crate::projects::{git, make_worktree, LOCK_REASON, refs, start, worktree_location, Start};
 
 /// The most `fs.read` answers with at once, until `bulk` streams it (docs/bus.md, step 3).
 pub const READ_LIMIT: i64 = 16 * 1024 * 1024;
@@ -69,7 +69,7 @@ pub fn perform_with(intent: &str, args: &IntentArgs, home: &Path, data_folder: &
             remove.extend(["--", worktree.as_str()]);
             if let Err(error) = git(Some(&repository), &remove) {
                 if unlocked {
-                    let _ = git(Some(&repository), &["worktree", "lock", "--reason", "kept by the board; remove it from the sidebar", "--", worktree]);
+                    let _ = git(Some(&repository), &["worktree", "lock", "--reason", LOCK_REASON, "--", worktree]);
                 }
                 return Err(failed(error));
             }
@@ -254,15 +254,18 @@ fn worktrees(repository: &Path) -> Option<Vec<IntentWorktree>> {
     for block in output.split("\n\n") {
         let mut path = None;
         let mut branch = None;
+        let mut workspace = false;
         for line in block.lines() {
             if let Some(rest) = line.strip_prefix("worktree ") {
                 path = Some(rest.to_string());
             } else if let Some(rest) = line.strip_prefix("branch ") {
                 branch = Some(rest.trim_start_matches("refs/heads/").to_string());
+            } else if line.strip_prefix("locked ") == Some(LOCK_REASON) {
+                workspace = true;
             }
         }
         if let Some(path) = path {
-            listed.push(IntentWorktree { path, branch });
+            listed.push(IntentWorktree { path, branch, workspace });
         }
     }
     Some(listed)
@@ -477,6 +480,11 @@ mod tests {
         assert!(Path::new(&path).join(".git").exists());
         let listed = perform("worktree.list", &args(&repository), &root, &data).unwrap().worktrees.unwrap();
         assert_eq!(listed.iter().map(|each| each.branch.clone().unwrap_or_default()).collect::<Vec<_>>(), ["main", "fix-login"]);
+        // The app's worktree is a workspace; the checkout and an agent's plain `git worktree add` aren't.
+        git(Some(&repository), &["worktree", "add", "-b", "agent-own", "--", &text(&root.join("agent-own")), "main"]).unwrap();
+        let listed = perform("worktree.list", &args(&repository), &root, &data).unwrap().worktrees.unwrap();
+        let workspaces: Vec<_> = listed.iter().filter(|each| each.workspace).filter_map(|each| each.branch.as_deref()).collect();
+        assert_eq!((listed.len(), workspaces), (3, vec!["fix-login"]));
         // The branch is open in the worktree just made.
         let checked = perform("worktree.check", &IntentArgs { name: Some("fix-login".into()), ..args(&repository) }, &root, &data).unwrap();
         assert_eq!((checked.problem.as_deref(), checked.start.as_deref()), (Some("open"), Some("existing")));

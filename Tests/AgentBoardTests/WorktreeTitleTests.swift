@@ -286,8 +286,8 @@ private func waitUntil(_ condition: () -> Bool) async throws {
 @MainActor @Test func onlyWorkspacesAreListedAndOldWorktreesBecomeOnes() throws {
     let (store, project, workspace) = try storeWithWorktree()
     #expect(store.worktrees[project.id] == [workspace])
-    // An agent's worktree, made straight through git: not a workspace.
-    try Git.addWorktree(branch: "agent-work", to: project.path)
+    // An agent's worktree, made straight through git (not locked by the app): not a workspace.
+    _ = try Git.run(["-C", project.path, "worktree", "add", "-b", "agent-work", "--", project.path + "-agent-work"])
     store.reload()
     let agents = try #require(Git.worktrees(at: project.path)?.last { $0.branch == "agent-work" }?.path)
     #expect(store.worktrees[project.id] == [workspace])
@@ -304,8 +304,8 @@ private func waitUntil(_ condition: () -> Bool) async throws {
     let migrated = ProjectStore(databaseURL: url)
     let id = try #require(migrated.projects.first { $0.path == project.path }?.id)
     #expect(Set(migrated.worktrees[id]?.map(\.branch) ?? []) == ["eduardo/fix-login", "agent-work"])
-    // Only once: a worktree made after that isn't one.
-    _ = try Git.addWorktree(branch: "later", to: project.path)
+    // Only once: an agent's worktree made after that isn't one.
+    _ = try Git.run(["-C", project.path, "worktree", "add", "-b", "later", "--", project.path + "-later"])
     #expect(ProjectStore(databaseURL: url).worktrees[id]?.count == 2)
 }
 
@@ -361,4 +361,21 @@ private func waitUntil(_ condition: () -> Bool) async throws {
 
     try database.removeLooseWorkspace(full)
     #expect(try Database(url: url).looseWorkspaces(in: organization).isEmpty)
+}
+
+@Test func onlyTheAppsWorktreesAreWorkspaces() throws {
+    let repository = FileManager.default.temporaryDirectory.appendingPathComponent("ws-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: repository) }
+    _ = isolatedGitConfig
+    try Git.createRepository(at: repository)
+    let made = try Git.createWorktree(branch: "made", in: repository.path)
+    // An agent's own worktree: plain git, no lock.
+    _ = try Git.run(["-C", repository.path, "worktree", "add", "-b", "agent", "--", repository.path + "-agent"])
+    defer { try? FileManager.default.removeItem(atPath: repository.path + "-agent") }
+    let listed = try #require(Git.worktrees(at: repository.path))
+    #expect(listed.count == 3)
+    #expect(listed.filter(\.isWorkspace).map(\.branch) == ["made"])
+    #expect(made.path.hasSuffix("made"))
+    // The flag doesn't change which worktree it is.
+    #expect(Worktree(path: made.path, branch: "made") == Worktree(path: made.path, branch: "made", isWorkspace: true))
 }
