@@ -62,21 +62,9 @@ private let clone = "/home/dev/agentboard/projects/repo"
 
 // MARK: A host's store, against a second core
 
-/// A core in this process on a socket of its own, standing in for another host's.
-@MainActor
-private func core(at path: String, folder: URL, version: Int = CoreProtocol.version) throws -> (CoreServer, Orchestrator) {
-    let server = CoreServer(socketPath: path, queue: .main)
-    server.versions = CoreProtocol.Versions(version: version, oldest: CoreProtocol.oldest)
-    server.lock = open(path + ".lock", O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
-    let orchestrator = Orchestrator(server: server, dataFolder: folder, providers: [], searchPath: "/usr/bin:/bin")
-    server.service = orchestrator
-    try server.start(listening: nil)
-    return (server, orchestrator)
-}
-
 /// What the end-to-end tests share: a project with a real `origin`, signed in to an account
-/// with one host online, whose core is a second core in this process reached over a descriptor
-/// (`CoreClient.open(on:)`), as the relay's channel is. The host's home is a temporary folder.
+/// with one host online, whose core is the Rust core run as a process of its own and reached over a
+/// descriptor (`CoreClient.open(on:)`), as the relay's channel is. The host's home is a temporary folder.
 @MainActor
 struct Rig {
     let folder: URL
@@ -84,19 +72,19 @@ struct Rig {
     let home: URL
     let host = UUID(uuidString: "0B6F0D6E-5F0A-4A55-9A37-0D5B8F1C2E11")!
     let socket: String
-    let server: CoreServer
-    let orchestrator: Orchestrator
+    let core: RustCore
+    /// A second board on the host's core: what it shows is what the core holds.
+    let observer: AgentStore
     let projects: ProjectStore
     let hosts: HostStores
     let project: Project
 
-    /// `coreVersion`: the protocol the host's core speaks; 10 is one from before intents.
     /// `localCore`: this Mac's store connects to that same core too (`CoreMode.thisMac`).
-    init(coreVersion: Int = CoreProtocol.version, localCore: Bool = false) async throws {
+    init(localCore: Bool = false) async throws {
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("agentboard-rig-\(UUID().uuidString.prefix(8))")
-        let origin = folder.appendingPathComponent("origin.git"), home = folder.appendingPathComponent("home")
-        self.home = home
-        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        let origin = folder.appendingPathComponent("origin.git")
+        core = try RustCore()
+        home = core.home
         _ = isolatedGitConfig
         repo = folder.appendingPathComponent("repo")
         try Git.createRepository(at: repo)
@@ -104,22 +92,21 @@ struct Rig {
         git("-C", repo.path, "remote", "add", "origin", origin.path)
         git("-C", repo.path, "push", "-u", "origin", "main")
 
-        socket = NSTemporaryDirectory() + "abhost-\(UUID().uuidString.prefix(8)).sock"
-        (server, orchestrator) = try core(at: socket, folder: folder.appendingPathComponent("host-data"), version: coreVersion)
+        socket = core.socket
+        let core = core
+        observer = AgentStore(connect: core.connect)
 
         let stub = StubServer.make { call in call.path == "/v1/hosts" ? (200, hostsJSON) : (200, "{}") }
         let file = folder.appendingPathComponent("account.json")
         try Data(#"{"token":"secret","account":{"login":"octo"}}"#.utf8).write(to: file)
         let account = AccountStore(server: stub.server, session: stub.session, file: file)
         let socket = socket
-        let local = AgentStore(database: folder.appendingPathComponent("cards.sqlite"), connect: {
-            localCore ? CoreClient.open(socketPath: socket, timeout: 10) : .failure(.noCore)
+        let local = AgentStore(connect: {
+            localCore ? core.connect() : .failure(.noCore)
         })
         hosts = HostStores(local: local, account: account) { _ in
             { (try? UnixSocket.connect(to: socket)).map { CoreClient.open(on: $0) } ?? .failure(.noCore) }
         }
-        // Not the home of whoever runs the tests.
-        orchestrator.home = home.path
         projects = ProjectStore(databaseURL: folder.appendingPathComponent("board.sqlite"))
         projects.hosts = hosts
         let hosts = hosts, projects = projects
@@ -128,18 +115,16 @@ struct Rig {
         // host_list doesn't wait long for stats of a host it can't reach.
         ProjectTools.statsPatience = 0.2
         project = try #require(projects.addProject(at: repo))
-        try await waitUntil { account.hosts.count == 2 }
+        try await waitUntil { account.hosts.count == 2 && observer.isLoaded }
     }
 
     func cleanUp() {
-        server.stop()
-        unlink(socket)
-        unlink(socket + ".lock")
+        core.stop()
         try? FileManager.default.removeItem(at: folder)
     }
 }
 
-@MainActor @Test func aHostsStoreMirrorsItsCoreAndNeverShutsItDown() async throws {
+@MainActor @Test(.enabled(if: RustCore.binary != nil)) func aHostsStoreMirrorsItsCoreAndNeverShutsItDown() async throws {
     let rig = try await Rig()
     defer { rig.cleanUp() }
     let store = rig.hosts.store(for: rig.host)
@@ -151,7 +136,7 @@ struct Rig {
     // A card added through the host's store is the host's core's, in the organization shown.
     let worktree = rig.home.appendingPathComponent("work").path
     let record = store.addRunner(command: "true", name: "probe", directory: rig.home.path, to: worktree, at: .zero)
-    try await waitUntil { rig.orchestrator.cards.contains { $0.id == record.id } }
+    try await waitUntil { rig.observer.agents.contains { $0.id == record.id } }
     #expect(rig.hosts.local.record(record.id) == nil)
     #expect(rig.hosts.store(of: record.id) === store)
 
@@ -163,7 +148,7 @@ struct Rig {
     // Quitting the board hangs up; the host's core and its cards stay.
     store.quit()
     try await Task.sleep(for: .milliseconds(200))
-    #expect(rig.orchestrator.cards.contains { $0.id == record.id })
+    #expect(rig.observer.agents.contains { $0.id == record.id })
     let socket = rig.socket
     let again = await Task.detached { CoreClient.connect(socketPath: socket) }.value
     #expect(again != nil)
@@ -172,8 +157,7 @@ struct Rig {
 
 @MainActor @Test func aHostThatDoesntAnswerSaysSoAndIsNeverReplacedByACoreHere() async throws {
     let account = AccountStore(server: URL(string: "https://nowhere.test")!, session: StubServer.make { _ in (404, "{}") }.session, file: accountFile())
-    let local = AgentStore(database: FileManager.default.temporaryDirectory.appendingPathComponent("abcards-\(UUID().uuidString).sqlite"),
-                           connect: { .failure(.noCore) })
+    let local = AgentStore(connect: { .failure(.noCore) })
     let hosts = HostStores(local: local, account: account) { _ in { .failure(.noCore) } }
     let store = hosts.store(for: UUID())
     // The notice and the cards' state change together (`show`); it comes after the link's patience, later on a busy machine.
@@ -188,7 +172,7 @@ struct Rig {
     await account.signOut()
 }
 
-@MainActor @Test func worktreesAreCreatedListedAndRemovedOnAHostThroughItsCore() async throws {
+@MainActor @Test(.enabled(if: RustCore.binary != nil)) func worktreesAreCreatedListedAndRemovedOnAHostThroughItsCore() async throws {
     let rig = try await Rig()
     defer { rig.cleanUp() }
     let clone = rig.home.appendingPathComponent("agentboard/projects/repo").path
@@ -247,7 +231,7 @@ struct Rig {
 
 /// This Mac's worktrees go through this Mac's core as a host's go through its own: the core
 /// does the git work and tells every board what changed.
-@MainActor @Test func thisMacsWorktreesGoThroughItsCoreToo() async throws {
+@MainActor @Test(.enabled(if: RustCore.binary != nil)) func thisMacsWorktreesGoThroughItsCoreToo() async throws {
     let rig = try await Rig()
     defer { rig.cleanUp() }
     try await waitUntil { rig.projects.localIntents != nil }
@@ -276,7 +260,7 @@ struct Rig {
 
 /// A host's core says when it clones and fetches, to the board that asked; the dialog's draft
 /// shows the step.
-@MainActor @Test func aHostsCoreSaysWhenItClonesAndFetches() async throws {
+@MainActor @Test(.enabled(if: RustCore.binary != nil)) func aHostsCoreSaysWhenItClonesAndFetches() async throws {
     let rig = try await Rig()
     defer { rig.cleanUp() }
     let core = try #require(await rig.projects.intentCore(rig.host))
@@ -300,7 +284,7 @@ struct Rig {
 }
 
 /// An agent's worktree is made on the host it asks for and removed from there, on this Mac as on a host.
-@MainActor @Test(arguments: CoreMode.allCases) func worktreesAreCreatedAndRemovedOnEitherCore(_ mode: CoreMode) async throws {
+@MainActor @Test(.enabled(if: RustCore.binary != nil), arguments: CoreMode.allCases) func worktreesAreCreatedAndRemovedOnEitherCore(_ mode: CoreMode) async throws {
     let rig = try await Rig(mode)
     defer { rig.cleanUp() }
     try await waitUntil { rig.store(mode).isLoaded }
@@ -322,12 +306,11 @@ struct Rig {
 
 // MARK: The tools
 
-@MainActor @Test func theHostListSaysWhenAHostSendsNoStats() async throws {
+@MainActor @Test(.enabled(if: RustCore.binary != nil)) func theHostListSaysWhenAHostSendsNoStats() async throws {
     let rig = try await Rig()
     defer { rig.cleanUp() }
     // The host is online on the account, but its core can't be reached: no stats ever arrive.
-    rig.server.stop()
-    unlink(rig.socket)
+    rig.core.stop()
     let caller = AgentRecord(id: UUID(), worktree: rig.repo.path, providerID: "claude", name: "Agent", frame: .zero,
                              organization: rig.projects.organizationID)
     rig.hosts.local.insert(caller)
@@ -337,7 +320,7 @@ struct Rig {
     #expect(list.contains("builder") && list.contains("online") && list.contains("stats: not connected"))
 }
 
-@MainActor @Test func theHostToolsSayWhoIsThereAndRefuseWhatIsnt() async throws {
+@MainActor @Test(.enabled(if: RustCore.binary != nil)) func theHostToolsSayWhoIsThereAndRefuseWhatIsnt() async throws {
     let rig = try await Rig()
     defer { rig.cleanUp() }
     let caller = AgentRecord(id: UUID(), worktree: rig.repo.path, providerID: "claude", name: "Agent", frame: .zero,

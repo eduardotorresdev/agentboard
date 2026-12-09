@@ -169,8 +169,7 @@ private func storeWithWorktree() throws -> (ProjectStore, Project, Worktree) {
 
 @MainActor @Test func theToolTitlesTheCallersWorktreeOverTheUsersTitle() async throws {
     let (store, _, worktree) = try storeWithWorktree()
-    let agents = AgentStore(database: FileManager.default.temporaryDirectory.appendingPathComponent("abcards-\(UUID().uuidString).sqlite"),
-                            connect: { .failure(.noCore) })
+    let agents = AgentStore(connect: { .failure(.noCore) })
     let tools = ProjectTools(projects: store, agents: agents)
     let caller = AgentRecord(id: UUID(), worktree: worktree.path, providerID: "claude", name: "Claude",
                              frame: .zero, organization: store.organizationID)
@@ -211,10 +210,12 @@ private func waitUntil(_ condition: () -> Bool) async throws {
 }
 
 /// Runners through the board's store and a core: a runner's sidebar state follows how it ended.
-@MainActor @Test func runnerStatesFollowTheirPrograms() async throws {
+@MainActor @Test(.enabled(if: RustCore.binary != nil)) func runnerStatesFollowTheirPrograms() async throws {
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("abrunners-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-    let agents = AgentStore(database: folder.appendingPathComponent("cards.sqlite"), connect: { .failure(.noCore) })
+    let core = try RustCore()
+    defer { core.stop() }
+    let agents = AgentStore(connect: core.connect)
     try await waitUntil { agents.core != nil }
     func state(_ id: UUID) -> CardStatus { CardStatus.runner(agents.statuses[id], running: agents.runningRunners.contains(id)) }
     func run(_ command: String) -> UUID {
@@ -259,8 +260,7 @@ private func waitUntil(_ condition: () -> Bool) async throws {
     store.rename(loose, to: "Life")
     #expect(store.displayName(of: loose) == "Life")
 
-    let agents = AgentStore(database: FileManager.default.temporaryDirectory.appendingPathComponent("abcards-\(UUID().uuidString).sqlite"),
-                            connect: { .failure(.noCore) })
+    let agents = AgentStore(connect: { .failure(.noCore) })
     let tools = ProjectTools(projects: store, agents: agents)
     let caller = AgentRecord(id: UUID(), worktree: loose.path, providerID: "claude", name: "Claude",
                              frame: .zero, organization: store.organizationID)
