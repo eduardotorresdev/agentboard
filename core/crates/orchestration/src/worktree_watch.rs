@@ -121,7 +121,9 @@ fn look(home: &Path, data_folder: &Path) -> Vec<BoardEvent> {
         // The clone on this machine, not the project's path as the board (maybe another machine) names it.
         let Ok(Some(repository)) = crate::intents::repository(&args, home, false) else { continue };
         let stamp = repository_stamp(&repository);
-        let moved = state().lock().unwrap().stamps.insert(repository.to_string_lossy().into_owned(), stamp.clone()).as_ref() != Some(&stamp);
+        // Keyed apart from the worktrees' stamps: the clone is also its main worktree, and one
+        // stamp would overwrite the other on every look.
+        let moved = state().lock().unwrap().stamps.insert(format!("repository\n{}", repository.to_string_lossy()), stamp.clone()).as_ref() != Some(&stamp);
         if moved {
             if let Some(listed) = crate::intents::perform("worktree.list", &args, home, data_folder).ok().and_then(|result| result.worktrees) {
                 if lists.get(&key) != Some(&listed) {
