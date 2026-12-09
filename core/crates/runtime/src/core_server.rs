@@ -447,9 +447,12 @@ impl<S: CoreService> CoreServer<S> {
         let Some(client) = self.clients.get(&key).cloned() else { return };
         if client.detach() {
             let generation = client.generation();
-            self.handle.post_after(self.resume_window, move |_, server| {
+            // A post already holds the service: tell it directly, not through `forget`.
+            self.handle.post_after(self.resume_window, move |service, server| {
                 if client.is_away() && client.generation() == generation {
-                    server.forget(key);
+                    if let Some(client) = server.remove_client(key) {
+                        service.board_disconnected(server, &client);
+                    }
                 }
             });
             return;
@@ -458,12 +461,18 @@ impl<S: CoreService> CoreServer<S> {
     }
 
     fn forget(&mut self, key: u64) {
-        let Some(client) = self.clients.remove(&key) else { return };
+        if let Some(client) = self.remove_client(key) {
+            self.with_service(|service, server| service.board_disconnected(server, &client));
+        }
+    }
+
+    fn remove_client(&mut self, key: u64) -> Option<CoreBoard> {
+        let client = self.clients.remove(&key)?;
         if client.version().is_some() {
             (self.on_log)(&format!("board {} went away", client.number()));
         }
         self.sessions.values().for_each(|hosted| hosted.remove(&client));
-        self.with_service(|service, server| service.board_disconnected(server, &client));
+        Some(client)
     }
 
     fn received(&mut self, kind: FrameKind, payload: Vec<u8>, client: &CoreBoard, key: u64) {
