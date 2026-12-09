@@ -130,7 +130,7 @@ enum HostSync {
 
     /// The user's PATH, asked of a login shell once per launch and only when a server needs it:
     /// that shell can take seconds to start.
-    private static let loginPath = Orchestrator.loginShellPath()
+    private static let loginPath = Git.loginShellPath()
 
     /// The npm package the command `name` belongs to, when it is one installed globally: its
     /// file in `searchPath` links into a `node_modules` folder (`…/node_modules/@scope/name/…`).

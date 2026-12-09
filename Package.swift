@@ -29,15 +29,12 @@ let package = Package(
         // Lines between board elements and the messages that travel along them: the graph, the
         // bus that delivers, the router that lays the lines out, and the MCP server agents use.
         .target(name: "Connections"),
-        // What the core keeps while no board runs: the cards, the lines between elements, the
-        // agents' tools and the runners (see Orchestrator).
+        // What boards share with the core (core/, in Rust): the cards and their records, the
+        // board's requests and events, and the app's own git and process helpers.
         .target(name: "Orchestration", dependencies: ["AgentRuntime", "Connections"], resources: [.process("Resources")]),
-        // The process that owns the agents' PTYs, cards and tools, so they outlive the board
-        // (see CoreServer and Orchestrator).
         // Runs every simulator card's device: the only code that loads Apple's private simulator
         // frameworks, so the app links nothing private (see SimulatorHost).
         .executableTarget(name: "simulator-host", dependencies: ["AgentRuntime"], linkerSettings: [.linkedFramework("Cocoa"), .linkedFramework("QuartzCore")]),
-        .executableTarget(name: "AgentBoardCore", dependencies: ["AgentRuntime", "Orchestration"]),
         .executableTarget(
             name: "AgentBoard",
             dependencies: ["TerminalCore", "TerminalRenderer", "AgentRuntime", "Connections", "Orchestration"],

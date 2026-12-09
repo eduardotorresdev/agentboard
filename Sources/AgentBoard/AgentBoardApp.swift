@@ -17,7 +17,7 @@ struct AgentBoardApp: App {
         _store = State(initialValue: store)
         let browsers = BrowserStore(database: store.database)
         // A core in this process keeps the cards in the same file as the projects (a bench run's own).
-        let agents = AgentStore(database: try? Database.defaultURL())
+        let agents = AgentStore()
         browsers.attach(to: agents)
         let simulators = SimulatorStore(database: store.database)
         simulators.attach(to: agents)

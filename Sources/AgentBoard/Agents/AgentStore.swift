@@ -119,7 +119,6 @@ final class AgentStore {
     @ObservationIgnored var onGitStatus: ((String, IntentResult) -> Void)?
     /// A core in this process, when the real one couldn't be reached: programs then end with
     /// the board.
-    @ObservationIgnored private var local: InProcessCore?
     /// Sessions that mirror the core's, on the connection they were last attached on.
     /// By the number of the connection (`connection`): a client's address can be reused by the
     /// next one, so it can't tell connections apart.
@@ -216,9 +215,8 @@ final class AgentStore {
     /// Why the host can't be reached, when it is more than being offline (see `HostStores`).
     @ObservationIgnored var downReason: (() -> String?)?
 
-    /// `database`: where a core in this process keeps the cards (the data folder's by default).
-    /// `connect` finds the core (the one next to this executable by default; another in tests).
-    init(database: URL? = nil, connect: (@Sendable () -> Result<CoreClient, CoreClient.Failure>)? = nil,
+    /// `connect` finds the core (the app's own by default; another in tests).
+    init(connect: (@Sendable () -> Result<CoreClient, CoreClient.Failure>)? = nil,
          host: (id: UUID, name: String)? = nil) {
         self.host = host
         if let host { dataFolder = DataFolder.url.appendingPathComponent("hosts/\(host.id.uuidString)", isDirectory: true) }
@@ -234,10 +232,7 @@ final class AgentStore {
         link.onResumed = { [weak self] _ in self?.resendIntents() }
         link.onIncompatible = { [weak self] core in self?.incompatible(core) }
         Task { [self] in
-            let started = host != nil ? await link.start(retrying: true) : await link.start { [weak self] in
-                self?.local = try? InProcessCore(database: database)
-                return self?.local?.socketPath
-            }
+            let started = await link.start(retrying: host != nil)
             if !started { unavailable() }
         }
     }
