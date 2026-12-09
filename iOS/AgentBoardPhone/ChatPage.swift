@@ -1,4 +1,6 @@
+import PhotosUI
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// One message of a chat card, as the core keeps it (`ChatMessage`, Sources/Orchestration/Chat.swift).
 struct ChatMessage: Codable, Hashable, Identifiable {
@@ -37,6 +39,10 @@ struct ChatPage: View {
     @State private var selected: UUID?
     @State private var draft = ""
     @State private var replying: ChatMessage?
+    @State private var attachments: [PendingAttachment] = []
+    @State private var photo: PhotosPickerItem?
+    @State private var choosing: Choice?
+    @State private var sending = false
     @State private var swipe: (id: UUID, x: CGFloat)?
 
     private var agents: [Card] {
@@ -191,14 +197,16 @@ struct ChatPage: View {
                 .padding(.leading, 12).padding(.trailing, 6).padding(.vertical, 6)
                 .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
             }
+            if !attachments.isEmpty { chips }
             if let notice = link.composerNotices[element.id] { Text(notice).font(Theme.Font.caption).foregroundStyle(Theme.danger) }
             HStack(alignment: .bottom, spacing: 8) {
+                attachMenu
                 TextField(current.map { "Message \($0.name)" } ?? "Message", text: $draft, axis: .vertical)
                     .lineLimit(1...6)
                     .textFieldStyle(.plain).font(Theme.Font.body).foregroundStyle(Theme.ink)
                     .padding(.horizontal, 12).padding(.vertical, 10)
                     .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
-                let empty = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let empty = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty || sending
                 Button { send() } label: {
                     Image(systemName: "arrow.up").font(Theme.Font.label).foregroundStyle(empty ? Theme.ink : Theme.onAccent)
                         .frame(width: 44, height: 44)
@@ -211,6 +219,74 @@ struct ChatPage: View {
         }
         .padding(12)
         .background(Theme.surface)
+    }
+
+    private enum Choice: Identifiable { case file, photo, camera; var id: Self { self } }
+
+    private var attachMenu: some View {
+        Menu {
+            Button { add(PendingAttachment.pasted()) } label: { Label("Paste", systemImage: "doc.on.clipboard") }
+            Button { choosing = .file } label: { Label("File", systemImage: "doc") }
+            Button { choosing = .photo } label: { Label("Photo", systemImage: "photo") }
+            if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                Button { choosing = .camera } label: { Label("Camera", systemImage: "camera") }
+            }
+        } label: {
+            Image(systemName: "paperclip").font(Theme.Font.label).foregroundStyle(Theme.ink)
+                .frame(width: 44, height: 44)
+                .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+        }
+        .accessibilityLabel("Attach")
+        .fileImporter(isPresented: Binding { choosing == .file } set: { if !$0 { choosing = nil } }, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+            let urls = (try? result.get()) ?? []
+            add(urls.compactMap { url in
+                let opened = url.startAccessingSecurityScopedResource()
+                defer { if opened { url.stopAccessingSecurityScopedResource() } }
+                return (try? Data(contentsOf: url)).map { PendingAttachment(name: url.lastPathComponent, data: $0) }
+            })
+        }
+        .photosPicker(isPresented: Binding { choosing == .photo } set: { if !$0 { choosing = nil } }, selection: $photo, matching: .images)
+        .onChange(of: photo) { _, item in
+            guard let item else { return }
+            Task {
+                let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
+                if let data = try? await item.loadTransferable(type: Data.self) { add([PendingAttachment(name: "picture.\(ext)", data: data)]) }
+                photo = nil
+            }
+        }
+        .fullScreenCover(isPresented: Binding { choosing == .camera } set: { if !$0 { choosing = nil } }) {
+            CameraPicker { image in
+                if let data = image.jpegData(compressionQuality: 0.85) { add([PendingAttachment(name: "photo.jpg", data: data)]) }
+            }
+            .ignoresSafeArea()
+        }
+    }
+
+    private var chips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(attachments) { item in
+                    HStack(spacing: 6) {
+                        Image(systemName: "doc").font(Theme.Font.caption)
+                        Text(item.name).font(Theme.Font.caption).lineLimit(1)
+                        Button { withAnimation(.snappy) { attachments.removeAll { $0.id == item.id } } } label: {
+                            Image(systemName: "xmark").font(Theme.Font.caption)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Remove \(item.name)")
+                    }
+                    .foregroundStyle(Theme.ink)
+                    .padding(.horizontal, 10).frame(minHeight: 32)
+                    .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                }
+            }
+        }
+    }
+
+    private func add(_ items: [PendingAttachment]) {
+        let fits = items.filter { $0.data.count <= PendingAttachment.limit }
+        if fits.count < items.count { link.composerNotices[element.id] = "Files over 16 MB were left out." }
+        withAnimation(.snappy) { attachments += fits }
     }
 
     private func send() {
