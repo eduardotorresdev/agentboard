@@ -146,7 +146,10 @@ fn arguments(home: &Path, visible: &[PathBuf], data_folder: &Path, directory: Op
     // Processes of their own: the core and the other worktrees' programs can't be signalled or
     // read. Not a session of their own, though: the program would lose its terminal (no Ctrl+C,
     // no job control), and what it could type into that terminal only reaches itself.
-    list.extend(["--unshare-pid".to_string(), "--die-with-parent".to_string()]);
+    // No `--die-with-parent`: its PDEATHSIG fires when the core's thread that forked the program
+    // ends, as every thread does when the core execs a newer binary in place, killing them all.
+    // The program still ends with the core: its terminal hangs up.
+    list.push("--unshare-pid".to_string());
     if let Some(directory) = directory {
         list.extend(["--chdir".to_string(), directory.to_string()]);
     }
@@ -183,6 +186,8 @@ mod tests {
         assert!(at("--tmpfs", &data) < at("--ro-bind", &data.join("attachments")));
         assert_eq!(&list[..3], ["--ro-bind", "/", "/"]);
         assert_eq!(list.last().unwrap(), "--");
+        // A program must outlive the core's threads: an exec in place ends them all.
+        assert!(list.contains(&"--unshare-pid".to_string()) && !list.contains(&"--die-with-parent".to_string()));
         // Git's settings and the kept folders are there, read-only; no shell file is made up.
         assert!(at("--ro-bind", &home.join(".gitconfig")) > 0 && at("--ro-bind", &home.join(".ssh")) > 0);
         assert!(!home.join(".bash_profile").exists() && !list.contains(&home.join(".bash_profile").to_string_lossy().into_owned()));
