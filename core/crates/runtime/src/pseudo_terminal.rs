@@ -31,7 +31,9 @@ pub fn isolate_programs() {
 
 /// `own` is `/proc/self/cgroup`: `0::/<path>` on cgroup v2.
 fn split_cgroup(own: &str, root: &Path) -> Option<PathBuf> {
-    let base = root.join(own.lines().find_map(|line| line.strip_prefix("0::/"))?);
+    let own = own.lines().find_map(|line| line.strip_prefix("0::/"))?;
+    // A core exec'd in place is already in the `core` it made: its base is the one above.
+    let base = root.join(own.strip_suffix("/core").unwrap_or(own));
     let _ = std::fs::create_dir(base.join("core"));
     std::fs::write(base.join("core/cgroup.procs"), "0").ok()?;
     // Per-program memory figures are what the OOM daemon picks by.
@@ -549,6 +551,9 @@ mod cgroup_tests {
         assert_eq!(split_cgroup("0::/user/unit.service\n", &root), Some(root.join("user/unit.service")));
         assert_eq!(std::fs::read_to_string(root.join("user/unit.service/core/cgroup.procs")).unwrap(), "0");
         assert_eq!(std::fs::read_to_string(root.join("user/unit.service/cgroup.subtree_control")).unwrap(), "+memory");
+        // Exec'd in place: already in `core`, the base stays the same.
+        assert_eq!(split_cgroup("0::/user/unit.service/core\n", &root), Some(root.join("user/unit.service")));
+        assert!(!root.join("user/unit.service/core/core").exists());
         // cgroup v1, or a cgroup that isn't there to split: left alone.
         assert_eq!(split_cgroup("5:memory:/user\n", &root), None);
         assert_eq!(split_cgroup("0::/missing\n", &root), None);
