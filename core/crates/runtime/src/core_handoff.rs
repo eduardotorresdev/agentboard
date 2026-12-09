@@ -25,6 +25,9 @@ pub struct Manifest {
     pub sessions: Vec<Session>,
     /// The core service's own state.
     pub service: serde_json::Value,
+    /// The core service's own descriptors (the tool server's listener).
+    #[serde(default)]
+    pub service_descriptors: Vec<RawFd>,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -45,7 +48,7 @@ impl Manifest {
 
     /// Every descriptor the new core must inherit.
     pub fn descriptors(&self) -> Vec<RawFd> {
-        self.lock.into_iter().chain([self.listener]).chain(self.sessions.iter().map(|session| session.fd)).collect()
+        self.lock.into_iter().chain([self.listener]).chain(self.sessions.iter().map(|session| session.fd)).chain(self.service_descriptors.iter().copied()).collect()
     }
 
     pub fn read(path: &str) -> Result<Self, String> {
@@ -79,12 +82,13 @@ mod tests {
             listener: 4,
             sessions: vec![Session { id: Uuid::new(), pid: 42, fd: 9, state: State::Running, snapshot: Data(vec![1, 2, 3]), input: Data(b"ls\r".to_vec()), cgroup: Some("/sys/fs/cgroup/x/program-0".into()) }],
             service: serde_json::json!({"decisions": [1]}),
+            service_descriptors: vec![11],
         };
         let path = std::env::temp_dir().join(format!("manifest-{}.json", Uuid::new()));
         let path = path.to_str().unwrap();
         std::fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
         assert_eq!(Manifest::read(path).unwrap(), manifest);
-        assert_eq!(manifest.descriptors(), vec![3, 4, 9]);
+        assert_eq!(manifest.descriptors(), vec![3, 4, 9, 11]);
         std::fs::write(path, serde_json::to_vec(&Manifest { version: 99, ..manifest }).unwrap()).unwrap();
         assert!(Manifest::read(path).unwrap_err().contains("version 99"));
         std::fs::remove_file(path).unwrap();

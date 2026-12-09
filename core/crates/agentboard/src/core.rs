@@ -158,9 +158,7 @@ fn serve(socket_path: String, idle_timeout: f64) {
         let mut signal = 0;
         // SAFETY: sigwait fills `signal` from a set built just here.
         if unsafe { libc::sigemptyset(&mut signals) == 0 && libc::sigaddset(&mut signals, libc::SIGUSR2) == 0 && libc::sigwait(&signals, &mut signal) == 0 } {
-            handle.post(|service, server| {
-                server.exec(service);
-            });
+            handle.post(|orchestrator, _| orchestrator.restart(std::time::Duration::from_secs(30), None));
         }
     });
     // What a board runs about a project runs in that project's sandbox (see `sandbox.rs`).

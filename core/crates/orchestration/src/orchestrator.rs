@@ -44,10 +44,10 @@ use crate::{browser_relay::BrowserRelay, simulator_relay::SimulatorRelay, card_t
 /// Lives on the main loop, as the `CoreServer`'s service: nothing here is locked. Tool calls
 /// arrive from the tool server's threads as closures posted to the loop (`CoreHandle`), and so
 /// do timers and what worker threads found.
-// shortcut: no handoff to a newer core (`prepareHandOff`, `handOffState`, `Inherited`), port it with the runtime's when a Rust core must be replaced without ending its programs.
+/// An exec in place hands its in-memory state on: see orchestrator_handoff.rs.
 pub struct Orchestrator {
     bus: MessageBus,
-    store: Store,
+    pub(crate) store: Store,
 }
 
 /// Everything the orchestrator keeps but the lines, which the bus has: the two are borrowed
@@ -89,8 +89,8 @@ pub struct Store {
     /// Agents whose context already points at the decision guide.
     pub(crate) pointed_at_decisions: HashSet<Uuid>,
     /// Agent endpoints, so messages held while an agent waits on the developer go out once it's answered.
-    agent_endpoints: HashMap<Uuid, AgentEndpoint>,
-    tool_server: ToolServer,
+    pub(crate) agent_endpoints: HashMap<Uuid, AgentEndpoint>,
+    pub(crate) tool_server: ToolServer,
     /// The user's real PATH, resolved off the main loop at launch (the login shell can be slow).
     search_path: Option<String>,
     /// Where agents reach the tool server; none if it couldn't start (agents then launch without it).
@@ -664,11 +664,11 @@ pub(crate) fn is_inline_space(scalar: char) -> bool {
 
 /// An agent as the message bus sees it: a message is typed into its terminal as a prompt.
 #[derive(Default)]
-struct AgentEndpoint {
+pub(crate) struct AgentEndpoint {
     /// Prompts waiting their turn: each is pasted and submitted before the next, so two
     /// arriving together don't run into one line. Agents' messages waiting in a row go in as
     /// one prompt that names each sender.
-    outbox: VecDeque<Queued>,
+    pub(crate) outbox: VecDeque<Queued>,
     delivering: bool,
     /// An agent's message just came: more may follow within `GATHER`, to go in with it.
     gathering: bool,
@@ -683,7 +683,8 @@ struct AgentEndpoint {
     reported_held: usize,
 }
 
-struct Queued {
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Queued {
     text: String,
     /// Typed in the card's composer: given back to the board, never dropped silently.
     from_user: bool,
@@ -698,6 +699,10 @@ struct Queued {
 }
 
 impl Queued {
+    pub(crate) fn copy(&self) -> Self {
+        Self { text: self.text.clone(), from_user: self.from_user, sender: self.sender, from: self.from.clone(), decision: self.decision, event_key: self.event_key.clone() }
+    }
+
     /// The prompt for agents' messages delivered together, in the order they came.
     fn prompt(messages: &[(String, String)]) -> String {
         if let [(name, text)] = messages {
@@ -1149,6 +1154,14 @@ impl TerminalLine {
 // MARK: Boards
 
 impl CoreService for Orchestrator {
+    fn hand_off(&mut self, _server: &mut CoreServer<Self>) -> (Value, Vec<std::os::fd::RawFd>) {
+        self.hand_off_state()
+    }
+
+    fn resumed(&mut self, server: &mut CoreServer<Self>, state: Value, descriptors: Vec<std::os::fd::RawFd>) {
+        self.resume_from(server, state, descriptors);
+    }
+
     fn board_connected(&mut self, _server: &mut CoreServer<Self>, board: &CoreBoard) -> Option<Vec<u8>> {
         if !self.store.boards.contains(board) {
             self.store.boards.push(board.clone());

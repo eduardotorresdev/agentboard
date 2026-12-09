@@ -40,12 +40,13 @@ pub trait CoreService: Sized + 'static {
     }
     /// Every session's status change (`onSessionStatus` in Swift).
     fn session_status(&mut self, _server: &mut CoreServer<Self>, _id: Uuid, _status: &SessionStatus) {}
-    /// The core is about to exec a new binary: what the new core's service gets in `resumed`.
-    fn hand_off(&mut self, _server: &mut CoreServer<Self>) -> serde_json::Value {
-        serde_json::Value::Null
+    /// The core is about to exec a new binary: what the new core's service gets in `resumed`,
+    /// and the descriptors it keeps (cleared of close-on-exec).
+    fn hand_off(&mut self, _server: &mut CoreServer<Self>) -> (serde_json::Value, Vec<std::os::fd::RawFd>) {
+        (serde_json::Value::Null, Vec::new())
     }
-    /// The core was exec'd over an old one: `state` is what that one's `hand_off` returned.
-    fn resumed(&mut self, _server: &mut CoreServer<Self>, _state: serde_json::Value) {}
+    /// The core was exec'd over an old one: what that one's `hand_off` returned.
+    fn resumed(&mut self, _server: &mut CoreServer<Self>, _state: serde_json::Value, _descriptors: Vec<std::os::fd::RawFd>) {}
 }
 
 /// A core that only runs sessions.
@@ -110,7 +111,7 @@ pub struct CoreServer<S: CoreService = ()> {
     /// This binary as it was when the core started, what an exec runs (a newer build put in its place).
     executable: Option<PathBuf>,
     /// What the old core's service handed over, for `run` to give the new one.
-    inherited: Option<serde_json::Value>,
+    inherited: Option<(serde_json::Value, Vec<std::os::fd::RawFd>)>,
     sessions: HashMap<Uuid, Arc<Hosted>>,
     /// Sessions being closed, kept until their program has exited.
     closing: HashMap<Uuid, Arc<Hosted>>,
@@ -216,7 +217,7 @@ impl<S: CoreService> CoreServer<S> {
             let hosted = self.hosted(session.id, AgentSession::adopt(&session.snapshot.0, session.state, released));
             self.sessions.insert(session.id, hosted);
         }
-        self.inherited = Some(manifest.service);
+        self.inherited = Some((manifest.service, manifest.service_descriptors));
         self.start_on(listener)
     }
 
@@ -257,8 +258,8 @@ impl<S: CoreService> CoreServer<S> {
     /// long, or stopped through its handle. The socket file is the caller's to remove.
     pub fn run(mut self, service: S) {
         self.service = Some(service);
-        if let Some(state) = self.inherited.take() {
-            self.with_service(|service, server| service.resumed(server, state));
+        if let Some((state, descriptors)) = self.inherited.take() {
+            self.with_service(|service, server| service.resumed(server, state, descriptors));
         }
         while !self.exiting {
             let now = Instant::now();
@@ -336,7 +337,7 @@ impl<S: CoreService> CoreServer<S> {
             return io::Error::other("not listening");
         };
         let listener = listening.as_raw_fd();
-        let service = service.hand_off(self);
+        let (service, service_descriptors) = service.hand_off(self);
         let mut released = Vec::new();
         let mut sessions = Vec::new();
         for (id, hosted) in &self.sessions {
@@ -345,7 +346,7 @@ impl<S: CoreService> CoreServer<S> {
             sessions.push(core_handoff::Session { id: *id, pid: program.pid, fd: program.master.as_raw_fd(), state: hosted.session.state(), snapshot: Data(snapshot), input: Data(program.input.clone()), cgroup: program.cgroup.as_ref().map(|path| path.to_string_lossy().into_owned()) });
             released.push((hosted.clone(), program));
         }
-        let manifest = Manifest { version: Manifest::VERSION, lock: self.lock.as_ref().map(|lock| lock.as_raw_fd()), listener, sessions, service };
+        let manifest = Manifest { version: Manifest::VERSION, lock: self.lock.as_ref().map(|lock| lock.as_raw_fd()), listener, sessions, service, service_descriptors };
         let path = data_folder::url().join("handoff.json");
         let error = match serde_json::to_vec(&manifest).map_err(io::Error::other).and_then(|json| std::fs::write(&path, json)) {
             Ok(()) => {

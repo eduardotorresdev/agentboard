@@ -17,6 +17,7 @@
 //!   thread of its own and posts what it found.
 
 mod attention;
+mod orchestrator_handoff;
 mod board_protocol;
 pub mod board_deltas;
 mod browser_relay;

@@ -189,7 +189,7 @@ impl Turn<'_> {
     }
 
     /// Measures running runners every few seconds; stops once none runs.
-    fn start_monitoring(&mut self) {
+    pub(crate) fn start_monitoring(&mut self) {
         if self.runner_monitor.is_some() {
             return;
         }

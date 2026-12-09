@@ -95,6 +95,7 @@ fn an_exec_keeps_the_pid_the_programs_and_their_screens() {
     board.socket.send_to(FrameKind::Data, id, b"before\r");
     board.until_shows(id, &mut terminal, "before");
 
+    let port = std::fs::read_to_string(folder.join("home/tools.port")).unwrap();
     // SAFETY: signals the core this test started.
     assert_eq!(unsafe { libc::kill(core.id() as i32, libc::SIGUSR2) }, 0);
     // The exec closes every board's connection.
@@ -102,6 +103,7 @@ fn an_exec_keeps_the_pid_the_programs_and_their_screens() {
 
     let (board, sessions) = Board::open(&path);
     assert!(core.try_wait().unwrap().is_none(), "the core is the same process, still running");
+    assert_eq!(std::fs::read_to_string(folder.join("home/tools.port")).unwrap(), port, "agents reach the tools where they did");
     let [(resumed, status)] = sessions.as_slice() else { panic!("{sessions:?}") };
     assert_eq!(*resumed, id);
     let pid = status.process_id.expect("the program runs");
