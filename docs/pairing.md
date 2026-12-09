@@ -72,26 +72,18 @@ proof (docs/hosts.md "Board identity"), optionally followed by an invite or an i
 
 ## Peers
 
-The host's trust list grows from `boards.json` into `peers.json`, in the same protected place
-(the data folder, hidden from every sandbox, read by the host process; the core still never
-learns who a peer is):
+The host's trust list grows from `boards.json` into SQLite tables (see "Storage" for the schema
+and where the file lives): `peers` with their `peer_paths`, `pair_requests`, `invites` and
+`push_grants`.
 
-```
-{
-  "trusted": [{ "key", "name", "kind": "board" | "host",
-                "scopes": ["read", "control", "introduce"],
-                "introduced_by"?, "paths"?, "push_grant"?, "added", "last_seen" }],
-  "pending": [{ "key", "name", "first_seen", "last_seen" }],
-  "invites": [{ "token_hash", "scopes", "expires" }]
-}
-```
-
-- `boards.json` is read as `peers.json` with every entry `kind: board` and scopes `read`,
-  `control`, `introduce`.
+- `boards.json` is imported once: every entry becomes a peer of `kind = 'board'` with scopes
+  `read`, `control`, `introduce`; the file is then renamed `boards.json.imported`.
 - **Scopes.** `read`: see the board, stream terminals. `control`: act (intents that change
   things). `introduce`: vouch for boards to this host's siblings. A machine of someone else is
   paired without `introduce`.
-- `paths` is where a host peer is, by transport id (as `paths` is today on the account server).
+- **Paths** are where a host peer is, per transport. With Tailscale a path is the node's name
+  and its `100.x` address, never a LAN address: both stay the same when either machine changes
+  network.
 - Fingerprints, `agentboard trust` / `untrust` and the first-use window stay as they are.
 
 ### Admission
@@ -109,18 +101,77 @@ host's terminal (`agentboard trust <key>`), the way round for a lost invite.
 
 ## Pairing two hosts
 
+Both machines run Tailscale, signed in to the same tailnet (or one shared with the other). That
+is a requirement: Tailscale finds the other machine, keeps its address when either one changes
+network (home, 4G, a café) and gets through NAT, directly or through its relays. The app adds
+who may act, and nothing else.
+
 ```
-Host B: the user makes an invite → { host key B, paths, token, expires (10 min) }
-Host A: the user pastes it
-A → B   channel, proof of A, Pair.request { token, name }
-B       shows "A wants to pair (fingerprint …)", the user accepts
-B → A   Pair.accept { scopes }
-A, B    both record the other: key, name, kind host, paths, scopes
+A: discover   ask the local Tailscale for the tailnet's nodes; probe each on the agentboard port;
+              those that answer give their name and public key
+A → B         channel, proof of A, Pair.request { name }
+A, B          both show the same 6-digit code, derived from both identity keys and the
+              handshake (a short authentication string)
+B             the user checks the code and accepts (app, CLI, or a board paired with B)
+B → A         Pair.accept { scopes }
+A, B          both record the other: key, name, kind host, paths, scopes
 ```
 
-- The token is single use and short lived; after pairing only the pinned keys matter.
-- The receiving side always accepts explicitly.
-- A host whose key later changes is refused, with "Trust new identity" as today.
+- Matching codes prove each side holds the key the other sees; nobody in between swapped it.
+- A request waits 10 minutes, then is dropped. Requests are capped per source, so a node on
+  the tailnet can't flood the list.
+- The receiving side always accepts explicitly. A headless host accepts at its terminal or
+  from a board already paired with it with `control`, where the request arrives as a
+  notification.
+- After pairing only the pinned keys matter. A host whose key later changes is refused, with
+  "Trust new identity" as today.
+- **Invite, for a node discovery can't see** (someone else's tailnet, another transport): B
+  makes an invite `{ host key, paths, token, expires (10 min) }` as text or a QR code; A pastes
+  it. The token was made on B just now, so no code check is needed. The phone's QR code is the
+  same invite.
+
+### Commands
+
+The two machines, from nothing (the `tailscale` commands exist; the `agentboard` ones are this
+design):
+
+```bash
+# both machines, once
+sudo tailscale up                    # Linux; on the Mac, the Tailscale app
+tailscale status                     # each node: a 100.x address and a name that never change
+
+# Linux: the host listens on its Tailscale interface only
+agentboard host start
+
+# Mac (or any host): find and ask
+$ agentboard hosts discover
+linux-box     100.88.40.19   agentboard 0.9   not paired
+macbook-pro   (this host)
+$ agentboard pair linux-box
+Asking linux-box…
+Code: 482 913. Confirm it on linux-box.
+
+# Linux: accept
+$ agentboard pairs
+REQUEST   FROM          CODE      EXPIRES
+r-7f3a    macbook-pro   482 913   9 min
+$ agentboard accept r-7f3a
+Paired with macbook-pro (scopes: read, control).
+
+# either: who I trust
+$ agentboard peers
+NAME          KIND   PATH                          STATUS
+macbook-pro   host   tailscale:macbook-pro         online
+
+# invites and undoing
+agentboard invite [--qr] [--scopes read,control]   # text or QR for a node discovery can't see
+agentboard pair <invite>
+agentboard refuse <request>
+agentboard unpair <name>
+```
+
+In the Mac app the same flow is "Add host": the discovered list, a Pair button, the code on
+both screens.
 
 ## A phone scans a host
 
@@ -152,7 +203,9 @@ Over the bus (docs/bus.md), lane `control`. Replaces the `boards` channel.
 | Intent | Arguments | Answer |
 |---|---|---|
 | `pair.invite` | `scopes`, `kind?` | `{ host key, paths, token, expires }` (shown as QR or text) |
-| `pair.request` | `token`, `name` | `accepted` with scopes, or `refused` |
+| `pair.request` | `name`, `token?` | `accepted` with scopes, or `refused` (with a token: at once; without: after the user checks the code) |
+| `pair.pending` | — | requests waiting, with their codes |
+| `pair.accept` / `pair.refuse` | `request` | `ok` |
 | `peer.list` | — | trusted and pending peers (siblings for a board with `read`) |
 | `peer.introduce` | `key`, `scopes` | an introduction for each sibling |
 | `peer.trust` / `peer.forget` | `key` | `ok` or an error |
@@ -163,9 +216,19 @@ Pushed events: `peers` (delta). Online state is the heartbeat on lane `status`; 
 
 ## Discovery
 
-No list from a server. A board knows the hosts it paired with or was introduced to, each with
-its `paths`; any trusted host answers `peer.list` with its siblings. A host is online when it
-answers on one of its paths.
+No list from a server.
+
+- **New hosts:** the local Tailscale lists the tailnet's nodes (its local API, as
+  `tailscale status --json` reads it); a node is a candidate when it answers on the agentboard
+  port with its name and key. Discovery is a `HostTransport` call, so another transport brings
+  its own.
+- **Known hosts:** from `peers` and `peer_paths`. A board dials a host by the node name first,
+  then its last `100.x` address, then whatever node Tailscale now reports for that name. The key
+  decides; an address only says where to try.
+- **Siblings:** any trusted host answers `peer.list` with the hosts it paired with.
+- **Online:** a host answers on one of its paths; then the heartbeat on lane `status`. A path
+  that worked updates `last_ok`, and a host that reports a new address updates its path on
+  every peer.
 
 ## Organizations and projects
 
@@ -225,17 +288,120 @@ hash on lane `bulk`.
 
 ## Storage
 
-| Node | SQLite is | Holds |
+One schema for every node: no JSON files for state. The migrations live in `core/schema/`
+(`001_identity.sql`, `002_peers.sql`, `003_orgs.sql`, …); the Rust core embeds them with
+`include_str!`, the Mac and phone apps ship the same files as resources. `PRAGMA user_version`
+is the schema version. A test on each side runs the migrations and compares the resulting
+schema with a checked-in dump, so Rust and Swift can't drift.
+
+| Node | Files | Role |
 |---|---|---|
-| Host (core, including this Mac's) | the source of truth | cards, agents, runners, worktrees, replicated organizations and projects |
-| Mac app | UI state and cache | canvas layout, preferences, last snapshot of each host |
-| Phone | cache only | last snapshot of each host, to open fast and offline |
+| Host (Linux core, this Mac's core) | `agentboard.db`, `trust.db` | source of truth |
+| Mac app | `board.db`, `trust.db` | UI state, cache, the hosts it knows |
+| Phone | `board.db`, `trust.db` | cache, the hosts it knows |
 
-Peers, invites and push grants stay in `peers.json`, out of the core's reach. A board keeps its
-identity key and the list of hosts it knows in the Keychain; with an empty database it rebuilds
-everything over the bus.
+Every node applies every migration; a table a node doesn't use stays empty.
 
-Organizations move from the app's database into the core's.
+- `trust.db` holds the trust tables. On a host it stays where `boards.json` is now: the data
+  folder, hidden from every sandbox, read by the host process; the core and the agents never
+  open it.
+- Private keys are never in a database: the Keychain on the Mac and the phone, a `0600` file on
+  Linux. The database keeps only public keys.
+- Tables are **replicated** (they carry `hlc` and `deleted` and travel on lane `sync`) or
+  **local** (never leave the machine). Never both.
+
+```sql
+-- trust.db
+
+CREATE TABLE identity (                -- this node
+  id          INTEGER PRIMARY KEY CHECK (id = 1),
+  public_key  BLOB NOT NULL,           -- Ed25519
+  name        TEXT NOT NULL,
+  kind        TEXT NOT NULL            -- host | board
+);
+
+CREATE TABLE peers (
+  key           BLOB PRIMARY KEY,      -- pinned Ed25519 key
+  name          TEXT NOT NULL,
+  kind          TEXT NOT NULL,         -- host | board
+  scopes        TEXT NOT NULL,         -- 'read,control,introduce'
+  introduced_by BLOB REFERENCES peers(key),  -- null: paired directly
+  paired_at     INTEGER NOT NULL,
+  last_seen     INTEGER
+);
+
+CREATE TABLE peer_paths (
+  peer_key   BLOB NOT NULL REFERENCES peers(key) ON DELETE CASCADE,
+  transport  TEXT NOT NULL,            -- tailscale | ...
+  address    TEXT NOT NULL,            -- 'linux-box', '100.88.40.19'
+  priority   INTEGER NOT NULL DEFAULT 0,
+  last_ok    INTEGER,
+  PRIMARY KEY (peer_key, transport, address)
+);
+
+CREATE TABLE pair_requests (           -- waiting for the user
+  id          TEXT PRIMARY KEY,
+  peer_key    BLOB NOT NULL,
+  name        TEXT NOT NULL,
+  code        TEXT NOT NULL,           -- '482913'
+  path        TEXT NOT NULL,
+  expires_at  INTEGER NOT NULL
+);
+
+CREATE TABLE invites (
+  token_hash  BLOB PRIMARY KEY,        -- never the token itself
+  scopes      TEXT NOT NULL,
+  expires_at  INTEGER NOT NULL,
+  used_at     INTEGER
+);
+
+CREATE TABLE push_grants (
+  peer_key    BLOB PRIMARY KEY REFERENCES peers(key) ON DELETE CASCADE,
+  grant       BLOB NOT NULL,           -- signed by the phone
+  relay       TEXT NOT NULL,
+  expires_at  INTEGER NOT NULL
+);
+
+-- agentboard.db (and board.db as a cache)
+
+CREATE TABLE organizations (           -- replicated
+  id          TEXT PRIMARY KEY,        -- UUID
+  name        TEXT NOT NULL,
+  color       TEXT,
+  image_hash  TEXT,
+  hlc         TEXT NOT NULL,
+  deleted     INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE projects (                -- replicated
+  id              TEXT PRIMARY KEY,
+  org_id          TEXT NOT NULL REFERENCES organizations(id),
+  name            TEXT NOT NULL,
+  repo_url        TEXT,                -- a URL, never a local path
+  default_branch  TEXT,
+  hlc             TEXT NOT NULL,
+  deleted         INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE project_checkouts (       -- local: where the clone is on this host
+  project_id  TEXT PRIMARY KEY REFERENCES projects(id),
+  path        TEXT NOT NULL
+);
+
+CREATE TABLE org_logins (              -- local: this host's agent home per organization
+  org_id      TEXT NOT NULL REFERENCES organizations(id),
+  provider    TEXT NOT NULL,
+  config_dir  TEXT NOT NULL,
+  signed_in   INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (org_id, provider)
+);
+```
+
+Cards, agents, runners and worktrees keep their current tables in the core's database, moved
+under the same `core/schema/` migrations. A board writes replicated tables only through the
+host: it sends an intent, the host applies it and the row comes back on lane `sync`. With an
+empty `board.db` a board rebuilds everything over the bus; with an empty `trust.db` it pairs
+again.
 
 ## Push notifications
 
@@ -301,10 +467,11 @@ free tier for a long time. If it is down, only notifications with the app closed
 
 ## Migration
 
-1. `peers.json` as a superset of `boards.json`, read compatibly.
+1. `core/schema/` migrations shared by Rust and Swift; `trust.db` with `boards.json` imported
+   into it.
 2. Ticket optional in the handshake: a host lets a trusted key in without one.
-3. `pair.*` and `peer.*` intents; invite codes on the Mac and QR scanning on the phone;
-   introductions.
+3. `pair.*` and `peer.*` intents; Tailscale discovery and the 6-digit code; the `agentboard`
+   commands; invite codes on the Mac and QR scanning on the phone; introductions.
 4. Organizations and projects into the core, with sync on lane `sync`.
 5. Turn off the vault, tickets and sign-in; remove `server/`.
 6. Push: local notifications on the Mac; then the relay and grants for the phone.
@@ -316,3 +483,5 @@ free tier for a long time. If it is down, only notifications with the app closed
   stays generic: `table + id + hlc`.
 - Losing every board of a host leaves pairing at its terminal (`agentboard pair`) as the only
   way back. Accepted, but it should be said in the install guide.
+- Does the Mac's core share `agentboard.db` with the Mac app, or does the app keep its own
+  `board.db` like the phone? (Leaning: separate files, the app reads the core over the bus.)
