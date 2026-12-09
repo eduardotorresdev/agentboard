@@ -1513,7 +1513,14 @@ impl Turn<'_> {
             BoardRequest::AnswerQuestions { id, answers } => self.answer_questions(id, answers),
             BoardRequest::AnswerDecision { id, answer } => self.board.answer_decision(id, answer),
             BoardRequest::CreateProject { request, name, clone } => {
-                self.create(request, board, move |projects| crate::projects::create_project(projects, name.as_deref(), clone.as_deref()));
+                // git's clone lines go to the asking board as `progress` of the request, as an intent's do.
+                let asking = board.clone();
+                self.create(request, board, move |projects| {
+                    crate::projects::create_project_with(projects, name.as_deref(), clone.as_deref(), &|line| {
+                        let progress = crate::IntentProgress { step: "cloning".into(), share: None, line: Some(line.to_string()) };
+                        asking.send(&BoardEvent::Progress { id: request, progress }.encoded());
+                    })
+                });
             }
             BoardRequest::CreateWorktree { request, project, branch } => {
                 self.create(request, board, move |projects| crate::projects::create_worktree(projects, Path::new(&project), &branch));

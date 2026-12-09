@@ -89,6 +89,11 @@ pub fn inside(projects: &Path, path: &Path) -> Result<PathBuf, String> {
 /// finds the name free; one that was there is never touched. If only the first commit fails
 /// (commit signing that can't run here, say), the repository stays and the error says so.
 pub fn create_project(projects: &Path, name: Option<&str>, clone: Option<&str>) -> Created {
+    create_project_with(projects, name, clone, &|_| {})
+}
+
+/// `create_project`, telling `progress` each of git's lines while it clones.
+pub fn create_project_with(projects: &Path, name: Option<&str>, clone: Option<&str>, progress: &dyn Fn(&str)) -> Created {
     if let Some(url) = clone {
         check_clone_url(url)?;
     }
@@ -108,7 +113,7 @@ pub fn create_project(projects: &Path, name: Option<&str>, clone: Option<&str>) 
         Err(error)
     };
     if let Some(url) = clone {
-        if let Err(error) = clone_repository(url, &destination, &|_| {}) {
+        if let Err(error) = clone_repository(url, &destination, progress) {
             return undo(error);
         }
         return Ok(destination);

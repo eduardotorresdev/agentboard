@@ -62,6 +62,8 @@ import UIKit
     @ObservationIgnored private var saving: Task<Void, Never>?
     @ObservationIgnored private var tickets: [UUID: [UUID: CheckedContinuation<(port: Int, token: String)?, Never>]] = [:]
     @ObservationIgnored private var making: [UUID: CheckedContinuation<(path: String?, error: String?), Never>] = [:]
+    /// git's last line for the project being cloned, while `create` waits; nil otherwise.
+    private(set) var makingLine: String?
     /// Pictures and videos brought from the host, by file name; nil while on their way or refused.
     private(set) var files: [String: Data] = [:]
 
@@ -245,6 +247,7 @@ import UIKit
         tickets = [:]
         making.values.forEach { $0.resume(returning: (nil, why)) }
         making = [:]
+        makingLine = nil
         live = false
         fetching.removeAll()
         switch lifecycle.dropped(at: Date()) {
@@ -719,7 +722,10 @@ import UIKit
             let answer = port.flatMap { port in token.map { (port: port, token: $0) } }
             tickets.removeValue(forKey: card)?.values.forEach { $0.resume(returning: answer) }
         case .created(let request, let path, let error):
+            makingLine = nil
             making.removeValue(forKey: request)?.resume(returning: (path, error))
+        case .progress(let id, let progress):
+            if making[id] != nil, let line = progress.line { makingLine = line }
         case .held(let id, let count):
             heldMessages[id] = count == 0 ? nil : count
         case .promptReturned(let id, let text, let reason):

@@ -170,6 +170,19 @@ final class WireTests: XCTestCase {
         XCTAssertEqual(Set(WaitingBanner.arrived(before: [], now: [b, c], shown: [c])), [b])
     }
 
+    /// A clone's progress comes as the core writes an intent's: git's line rides on the step.
+    func testCloneProgressDecodesAsTheCoreWritesIt() throws {
+        let data = try Data(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../core/fixtures/orchestration/event_progress.json"))
+        guard case .progress(_, let progress) = try JSONDecoder().decode(BoardUpdate.self, from: data) else { return XCTFail("not progress") }
+        XCTAssertEqual(progress.step, "cloning")
+        let id = UUID()
+        let json = #"{"progress":{"id":"\#(id.uuidString)","progress":{"step":"cloning","line":"Receiving objects:  50% (1/2)"}}}"#
+        guard case .progress(let got, let line) = try JSONDecoder().decode(BoardUpdate.self, from: Data(json.utf8)) else { return XCTFail("not progress") }
+        XCTAssertEqual(got, id)
+        XCTAssertEqual(line.line, "Receiving objects:  50% (1/2)")
+    }
+
     /// An agent's questions come with its attention, and are answered as the Mac answers them.
     func testAgentQuestionsDecodeAndAnswerAsTheMacDoes() throws {
         let data = try Data(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
