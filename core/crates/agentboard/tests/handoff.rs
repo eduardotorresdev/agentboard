@@ -124,3 +124,36 @@ fn an_exec_keeps_the_pid_the_programs_and_their_screens() {
     }
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+#[test]
+fn core_restart_execs_the_core_and_keeps_its_programs() {
+    let folder = std::env::temp_dir().join(format!("abrestart-{}", &Uuid::new().to_string()[..8]));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("core.sock").to_string_lossy().into_owned();
+    let mut core = Command::new(env!("CARGO_BIN_EXE_agentboard")).args(["core", "--socket", &path]).env("AGENTBOARD_HOME", folder.join("home")).stdin(Stdio::null()).spawn().unwrap();
+
+    let (board, _) = Board::open(&path);
+    let id = Uuid::new();
+    let environment: HashMap<String, String> = [("PATH", "/usr/bin:/bin"), ("TERM", "xterm-256color")].map(|(key, value)| (key.to_string(), value.to_string())).into();
+    let spec = LaunchSpec { executable: "/bin/sh".into(), arguments: vec!["-c".into(), "printf 'ready\\n'; exec cat".into()], environment, directory: "/".into() };
+    board.socket.send_message(&CoreRequest::Start { id, spec, cols: 40, rows: 8 });
+    let mut terminal = Terminal::new(40, 8);
+    board.until_shows(id, &mut terminal, "ready");
+
+    let restart = Command::new(env!("CARGO_BIN_EXE_agentboard")).args(["core", "--restart", "--socket", &path]).output().unwrap();
+    assert!(restart.status.success(), "{}", String::from_utf8_lossy(&restart.stderr));
+    assert!(core.try_wait().unwrap().is_none(), "the core is the same process, still running");
+
+    let (board, sessions) = Board::open(&path);
+    let [(resumed, status)] = sessions.as_slice() else { panic!("{sessions:?}") };
+    assert_eq!(*resumed, id);
+    assert!(status.process_id.is_some());
+
+    board.socket.send_message(&CoreRequest::Shutdown {});
+    let deadline = Instant::now() + TIMEOUT;
+    while core.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the core never exited");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+}
