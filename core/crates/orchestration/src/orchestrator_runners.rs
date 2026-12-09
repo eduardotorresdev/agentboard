@@ -41,13 +41,20 @@ impl Turn<'_> {
         record
     }
 
-    /// Adds an agent card next to `owner`, in its worktree and organization, connected to it, and starts it.
-    pub(crate) fn add_agent(&mut self, provider: &dyn runtime::AgentProvider, name: Option<&str>, owner: &AgentRecord) -> AgentRecord {
+    /// Adds an agent card in `owner`'s organization, connected to it, and starts it: next to it
+    /// in its worktree, or to the right of what `worktree`'s canvas holds.
+    pub(crate) fn add_agent(&mut self, provider: &dyn runtime::AgentProvider, name: Option<&str>, owner: &AgentRecord, worktree: &str) -> AgentRecord {
         let size = Size::new(640.0, 420.0);
         let base = name.filter(|name| !name.is_empty()).unwrap_or(provider.title());
+        let origin = if worktree == owner.worktree {
+            self.origin(owner, size)
+        } else {
+            let frames: Vec<Rect> = self.layout_items(worktree).into_iter().map(|item| item.frame).collect();
+            Point::new(frames.iter().map(Rect::max_x).reduce(f64::max).map_or(0.0, |x| x + BoardLayout::COLUMN_GAP), frames.iter().map(Rect::min_y).reduce(f64::min).unwrap_or(0.0))
+        };
         let record = AgentRecord {
             organization: owner.organization,
-            ..AgentRecord::new(Uuid::new(), owner.worktree.clone(), provider.id(), AgentRecord::unique_name(base, self.cards_in(&owner.worktree)), Rect::at(self.origin(owner, size), size))
+            ..AgentRecord::new(Uuid::new(), worktree.to_string(), provider.id(), AgentRecord::unique_name(base, self.cards_in(worktree)), Rect::at(origin, size))
         };
         self.insert(record.clone(), None);
         self.made(record.id, owner.id);

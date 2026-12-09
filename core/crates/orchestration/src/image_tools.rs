@@ -226,11 +226,19 @@ impl<'a> ToolProvider<Turn<'a>> for ImageTools {
                 )
             }
             "_remove" => {
-                if let Some(delivered) = turn.delivered_images.get_mut(&(video, caller)) {
-                    delivered.remove(&record.id);
-                }
-                turn.remove_image(record.id, None);
-                reply.send(ToolResult::text(format!("Removed “{}” from the board.", record.name)))
+                let id = record.id;
+                turn.remove_elements(
+                    vec![id],
+                    caller,
+                    Box::new(move |turn, result| {
+                        if !result.is_error {
+                            if let Some(delivered) = turn.delivered_images.get_mut(&(video, caller)) {
+                                delivered.remove(&id);
+                            }
+                        }
+                        reply.send(result)
+                    }),
+                )
             }
             _ => reply.send(ToolResult::error(format!("Unknown tool “{name}”."))),
         }
