@@ -8,6 +8,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 
 use orchestration::{Options, Orchestrator};
+use runtime::core_handoff::{Manifest, RESUME_VARIABLE};
 use runtime::{core_protocol, data_folder, CoreServer};
 
 pub const USAGE: &str = "usage: agentboard <command>
@@ -46,6 +47,7 @@ fn log(message: &str) {
 /// `agentboard host`: the core as a host's service. It also keeps the line to the account
 /// server, and never exits for being idle: boards come and go over the relay.
 pub fn host() {
+    block_restart_signal();
     runtime::isolate_programs();
     let socket_path = core_protocol::socket_path();
     host::pull_vault_at_start();
@@ -97,28 +99,70 @@ pub fn run(arguments: &[String]) {
             std::process::exit(2);
         }
     };
+    block_restart_signal();
     serve(socket_path, 60.0);
+}
+
+/// SIGUSR2 asks the core to exec its binary again, a newer build when one was put in its place.
+/// Blocked in every thread (call this before any starts) and taken by one that waits for it.
+fn block_restart_signal() {
+    // SAFETY: builds a signal set and blocks it in this thread, which every later one inherits.
+    unsafe {
+        let mut signals: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut signals);
+        libc::sigaddset(&mut signals, libc::SIGUSR2);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &signals, std::ptr::null_mut());
+    }
 }
 
 fn serve(socket_path: String, idle_timeout: f64) {
     if let Some(folder) = Path::new(&socket_path).parent() {
         let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(folder);
     }
-    // One core per socket: a second one (two boards launching at once) leaves quietly instead
-    // of taking the socket file from the first. The lock is held until the process ends.
-    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(format!("{socket_path}.lock"));
-    // SAFETY: flock only takes a descriptor, open for as long as `lock` lives.
-    if !lock.as_ref().is_ok_and(|lock| unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0) {
-        log(&format!("another core already serves {socket_path}"));
-        return;
-    }
-    // shortcut: no `--take-over`; a newer build replaces this core only by ending its programs. Port `CoreHandoff` when cores are upgraded in place.
     let mut server = CoreServer::<Orchestrator>::new(socket_path.as_str(), idle_timeout);
     server.on_log = Box::new(log);
-    if let Err(error) = server.start() {
+    let started = match std::env::var(RESUME_VARIABLE) {
+        // Exec'd by the core before this one (see `CoreServer::exec`): its lock, socket and programs are ours.
+        Ok(path) => {
+            std::env::remove_var(RESUME_VARIABLE);
+            let manifest = Manifest::read(&path);
+            let _ = std::fs::remove_file(&path);
+            let manifest = manifest.unwrap_or_else(|message| {
+                // shortcut: the programs this manifest names are left unwatched; exec `agentboard.prev` once updates keep one.
+                log(&format!("can't resume: {message}"));
+                std::process::exit(1)
+            });
+            log(&format!("resumed {} programs", manifest.sessions.len()));
+            server.resume(manifest)
+        }
+        Err(_) => {
+            // One core per socket: a second one (two boards launching at once) leaves quietly instead
+            // of taking the socket file from the first. The lock is held until the process ends.
+            let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(format!("{socket_path}.lock"));
+            // SAFETY: flock only takes a descriptor, open for as long as `lock` lives.
+            if !lock.as_ref().is_ok_and(|lock| unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0) {
+                log(&format!("another core already serves {socket_path}"));
+                return;
+            }
+            server.lock = lock.ok().map(Into::into);
+            server.start()
+        }
+    };
+    if let Err(error) = started {
         log(&format!("could not listen on {socket_path}: {error}"));
         std::process::exit(1);
     }
+    let handle = server.handle();
+    std::thread::spawn(move || loop {
+        let mut signals: libc::sigset_t = unsafe { std::mem::zeroed() };
+        let mut signal = 0;
+        // SAFETY: sigwait fills `signal` from a set built just here.
+        if unsafe { libc::sigemptyset(&mut signals) == 0 && libc::sigaddset(&mut signals, libc::SIGUSR2) == 0 && libc::sigwait(&signals, &mut signal) == 0 } {
+            handle.post(|service, server| {
+                server.exec(service);
+            });
+        }
+    });
     // What a board runs about a project runs in that project's sandbox (see `sandbox.rs`).
     server.run_sandbox = Some(std::sync::Arc::new(|about, executable, arguments, directory| {
         orchestration::wrap_command(about, executable, arguments, directory, &data_folder::url())

@@ -26,6 +26,8 @@ dependencies = [
  "libc",
  "orchestration",
  "runtime",
+ "serde_json",
+ "terminal",
 ]
 
 [[package]]

@@ -58,6 +58,17 @@ enum Command {
     SignalGroup { signal: i32, expected: i32, after: Duration },
     MinimumReadInterval(f64),
     Run(Box<dyn FnOnce() + Send>),
+    Release(Sender<Option<Released>>),
+    Adopt(Released),
+}
+
+/// A running program let go of by its `PseudoTerminal`, for another (or a new core, after exec) to adopt.
+pub struct Released {
+    pub master: OwnedFd,
+    pub pid: i32,
+    /// Typed but not taken by the program yet.
+    pub input: Vec<u8>,
+    pub cgroup: Option<PathBuf>,
 }
 
 impl PseudoTerminal {
@@ -130,6 +141,19 @@ impl PseudoTerminal {
     /// spell is read at once, and heavy output (a large read) is never held back.
     pub fn set_minimum_read_interval(&self, seconds: f64) {
         self.command(Command::MinimumReadInterval(seconds));
+    }
+
+    /// Stops watching the program without ending it: what it writes next waits in the PTY.
+    /// Blocks until the PTY's thread has let go; none when no program runs.
+    pub fn release(&self) -> Option<Released> {
+        let (sender, released) = channel();
+        self.command(Command::Release(sender));
+        released.recv().ok().flatten()
+    }
+
+    /// Watches a program this one didn't start (one `release` gave, here or in the core before an exec).
+    pub fn adopt(&self, released: Released) {
+        self.command(Command::Adopt(released));
     }
 
     /// Runs `body` on the PTY's thread, after the commands given before it.
@@ -308,6 +332,22 @@ impl Worker {
             Command::SignalGroup { signal, expected, after } => self.signals.push((Instant::now() + after, signal, expected)),
             Command::MinimumReadInterval(seconds) => self.minimum_read_interval = seconds,
             Command::Run(body) => body(),
+            Command::Release(sender) => {
+                let released = self.master.take().filter(|_| self.pid > 0).map(|master| Released { master, pid: std::mem::take(&mut self.pid), input: std::mem::take(&mut self.pending_write), cgroup: self.cgroup.take() });
+                self.reading = false;
+                self.paused_until = None;
+                self.signals.clear();
+                let _ = sender.send(released);
+            }
+            Command::Adopt(Released { master, pid, input, cgroup }) => {
+                if self.pid == 0 {
+                    self.master = Some(master);
+                    self.cgroup = cgroup;
+                    self.pending_write = input;
+                    self.watch(pid);
+                    self.flush();
+                }
+            }
         }
     }
 
@@ -331,8 +371,9 @@ impl Worker {
         // SAFETY: sysconf only reads a limit.
         let open_limit = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) }.clamp(256, 65_536) as i32;
 
-        // Joined by the child before it execs, so everything it starts is born inside.
-        self.cgroup = CGROUP.get().map(|base| base.join(format!("program-{}", PROGRAMS.fetch_add(1, Ordering::Relaxed)))).filter(|path| std::fs::create_dir(path).is_ok());
+        // Joined by the child before it execs, so everything it starts is born inside. A core
+        // resumed after an exec counts from 0 again, past the cgroups its programs still hold.
+        self.cgroup = CGROUP.get().and_then(|base| (0..1024).map(|_| base.join(format!("program-{}", PROGRAMS.fetch_add(1, Ordering::Relaxed)))).find(|path| std::fs::create_dir(path).is_ok()));
         let join = self.cgroup.as_ref().and_then(|path| std::fs::OpenOptions::new().write(true).open(path.join("cgroup.procs")).ok());
         let join_fd = join.as_ref().map_or(-1, |file| file.as_raw_fd());
 
@@ -381,6 +422,12 @@ impl Worker {
         drop(forking);
 
         self.master = Some(master);
+        self.watch(child);
+        Ok(child)
+    }
+
+    /// Reads the program on `master` and waits for it to exit.
+    fn watch(&mut self, child: i32) {
         self.pid = child;
         self.reading = true;
         self.paused_until = None;
@@ -409,7 +456,6 @@ impl Worker {
             self.exited.store(true, Ordering::Release);
             wake(&self.wake);
         }
-        Ok(child)
     }
 
     fn read_available(&mut self) {

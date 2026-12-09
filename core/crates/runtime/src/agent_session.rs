@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use terminal::Terminal;
 
 use crate::core_protocol::{LaunchSpec, SessionStatus};
-use crate::pseudo_terminal::PseudoTerminal;
+use crate::pseudo_terminal::{PseudoTerminal, Released};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "StateWire", into = "StateWire")]
@@ -130,6 +130,31 @@ impl AgentSession {
             }
         });
         Self { inner }
+    }
+
+    /// Stops watching the program without ending it (see `PseudoTerminal::release`), for a new
+    /// core to adopt it; none when no program runs.
+    pub fn release(&self) -> Option<Released> {
+        self.inner.pty.release()
+    }
+
+    /// The session a released program had: its screen restored from `snapshot`, watched from here on.
+    /// A screen that won't restore leaves it blank rather than the program unwatched.
+    pub fn adopt(snapshot: &[u8], state: State, released: Released) -> Self {
+        let session = Self::new(80, 24);
+        {
+            let mut locked = session.inner.lock.lock().unwrap();
+            locked.terminal.restore(snapshot);
+            locked.state = state;
+            locked.process_id = Some(released.pid);
+        }
+        session.inner.pty.adopt(released);
+        session
+    }
+
+    /// Watches a program `release` let go of again (a handoff that failed).
+    pub fn take_back(&self, released: Released) {
+        self.inner.pty.adopt(released);
     }
 
     /// Called with each chunk of program output right after the terminal parsed it, while the
