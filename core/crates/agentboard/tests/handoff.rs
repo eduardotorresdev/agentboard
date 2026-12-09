@@ -127,6 +127,16 @@ fn an_exec_keeps_the_pid_the_programs_and_their_screens() {
 
 #[test]
 fn core_restart_execs_the_core_and_keeps_its_programs() {
+    replaces_the_running_core_keeping_its_programs("--restart");
+}
+
+/// The scripts and the app always ask for `--take-over`: on a Rust core that is a restart in place.
+#[test]
+fn core_take_over_of_a_rust_core_restarts_it_in_place() {
+    replaces_the_running_core_keeping_its_programs("--take-over");
+}
+
+fn replaces_the_running_core_keeping_its_programs(flag: &str) {
     let folder = std::env::temp_dir().join(format!("abrestart-{}", &Uuid::new().to_string()[..8]));
     std::fs::create_dir_all(&folder).unwrap();
     let path = folder.join("core.sock").to_string_lossy().into_owned();
@@ -140,7 +150,7 @@ fn core_restart_execs_the_core_and_keeps_its_programs() {
     let mut terminal = Terminal::new(40, 8);
     board.until_shows(id, &mut terminal, "ready");
 
-    let restart = Command::new(env!("CARGO_BIN_EXE_agentboard")).args(["core", "--restart", "--socket", &path]).output().unwrap();
+    let restart = Command::new(env!("CARGO_BIN_EXE_agentboard")).args(["core", flag, "--socket", &path]).env("AGENTBOARD_HOME", folder.join("home")).output().unwrap();
     assert!(restart.status.success(), "{}", String::from_utf8_lossy(&restart.stderr));
     assert!(core.try_wait().unwrap().is_none(), "the core is the same process, still running");
 

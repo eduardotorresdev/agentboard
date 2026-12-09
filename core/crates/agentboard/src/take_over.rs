@@ -1,5 +1,6 @@
 //! `agentboard core --take-over`: replaces the core running on the socket (the Mac app's Swift
-//! one) with this one without ending its programs, or starts one when none runs. The same flow
+//! one) with this one without ending its programs, restarts a Rust one in place (see
+//! restart.rs), or starts one when none runs. The same flow
 //! as `AgentBoardCore --take-over`: from a terminal it starts the core again detached and says
 //! how that went (exit 0, or 1 when it couldn't take over); the detached one reports through
 //! `AGENTBOARD_CORE_READY_FD` once it serves: byte 1 started fresh, 2 took over (0 or end of
@@ -27,6 +28,17 @@ static TOOK_OVER: AtomicBool = AtomicBool::new(false);
 /// handed over and `AGENTBOARD_RESUME` says where. Exits otherwise.
 pub fn prepare(socket_path: &str, log: impl Fn(&str)) {
     if std::env::var(DETACHED).as_deref() != Ok("1") {
+        // A Rust core hands nothing over: it execs itself in place, so one command replaces either.
+        if crate::restart::runs_swift(socket_path) == Some(false) {
+            match crate::restart::restart(socket_path) {
+                Ok(()) => println!("The core restarted in place; every agent kept running."),
+                Err(message) => {
+                    eprintln!("{message}");
+                    std::process::exit(1);
+                }
+            }
+            std::process::exit(0);
+        }
         detach();
     }
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(format!("{socket_path}.lock"));

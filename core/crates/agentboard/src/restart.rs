@@ -95,6 +95,14 @@ fn executable(pid: i32) -> Option<String> {
     std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(|path| path.to_string_lossy().into_owned())
 }
 
+/// Whether the core answering on `path` is the Swift one; none when no core answers.
+pub fn runs_swift(path: &str) -> Option<bool> {
+    let line = open(path, Duration::from_secs(2))?;
+    let swift = line.pid.and_then(executable).is_some_and(|path| path.ends_with("/AgentBoardCore"));
+    line.socket.close();
+    Some(swift)
+}
+
 /// Restarts the core on `path`: Ok once a new one answers there.
 pub fn restart(path: &str) -> Result<(), String> {
     let line = open(path, ANSWER_WAIT).ok_or_else(|| format!("no core answers on {path}"))?;
