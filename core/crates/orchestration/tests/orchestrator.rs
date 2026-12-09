@@ -1017,7 +1017,7 @@ fn the_tools_are_listed_with_their_instructions() {
                     simulator_snapshot simulator_screenshot simulator_tap simulator_swipe simulator_type simulator_press simulator_wait simulator_close mac_build mac_sign mac_build_status mac_build_cancel project_list project_create chat_send \
                     worktree_set_title host_list worktree_create worktree_remove app_store_upload app_store_submit agent_start agent_close agent_clear agent_compact terminal_open postit_remove element_connect browser_close \
                     element_layout board_screenshot element_move group_create group_edit group_remove \
-                    decision_guide decision_open decision_echo decision_withdraw";
+                    decision_guide decision_open decision_echo decision_withdraw host_update";
     assert_eq!(names, expected.split_whitespace().collect::<Vec<_>>());
     let open = tools.as_array().unwrap().iter().find(|tool| tool["name"] == "simulator_open").unwrap();
     assert_eq!(open["inputSchema"]["properties"]["platform"]["enum"], json!(["ios", "android"]));

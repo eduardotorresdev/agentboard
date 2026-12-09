@@ -336,7 +336,7 @@ fn attaching_under_load_never_misses_or_repeats_a_byte() {
     let id = Uuid::new();
     let starter = Board::open(&core.path);
     // Colors, wrapping lines, tabs and more lines than the scrollback keeps.
-    starter.start(id, "i=0; while [ $i -lt 12000 ]; do printf '\\033[3%dm line %d\\033[0m\\tthe quick brown fox jumps over the lazy dog\\n' $((i % 8)) $i; i=$((i + 1)); done; printf 'finished\\n'; read line", 60, 20);
+    starter.start(id, "i=0; while [ $i -lt 12000 ]; do printf '\\033[3%dm line %d\\033[0m\\tthe quick brown fox jumps over the lazy dog\\n' $((i % 8)) $i; i=$((i + 1)); done; printf 'finished'; read line", 60, 20);
     let seed = u64::from_le_bytes(Uuid::new().as_bytes()[..8].try_into().unwrap());
     let attaching: Vec<_> = (0..20u64)
         .map(|client| {
@@ -358,7 +358,8 @@ fn attaching_under_load_never_misses_or_repeats_a_byte() {
     first.until_shows(&starter, "finished");
     let mirrors: Vec<_> = attaching.into_iter().map(|thread| thread.join().unwrap()).collect();
     // Everything the program printed is parsed by now (it waits on `read`), so the core's
-    // terminal is final; so is each mirror's, "finished" being the last output.
+    // terminal is final; so is each mirror's, "finished" being the last output (no newline
+    // after it, which could come in a later read than the word).
     let expected = core.snapshot(id);
     assert_eq!(first.terminal.snapshot(), expected, "the board that started it");
     let mut mid_stream = 0;
