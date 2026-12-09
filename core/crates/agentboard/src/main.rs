@@ -27,6 +27,7 @@ fn main() {
         Some("untrust") => finish(host::untrust(&arguments[1..].concat())),
         Some("service") if arguments.get(1).map(String::as_str) == Some("remove") => finish(host::uninstall_service()),
         Some("service") => finish(host::install_service()),
+        Some("update") => finish(core::update()),
         _ => {
             eprintln!("{}", core::USAGE);
             std::process::exit(2);

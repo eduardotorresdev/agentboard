@@ -1248,6 +1248,7 @@ impl Turn<'_> {
         catalog.add(CardTools);
         catalog.add(LayoutTools);
         catalog.add(DecisionTools);
+        catalog.add(crate::update::UpdateTools);
         if let Some(request) = catalog.serve(self, request) {
             match request.kind {
                 RequestKind::Question => self.ask(request),

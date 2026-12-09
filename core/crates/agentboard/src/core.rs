@@ -4,6 +4,7 @@
 //! points at `core.log`. `--socket-path` prints where the core serves.
 
 use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 
@@ -25,6 +26,7 @@ pub const USAGE: &str = "usage: agentboard <command>
   host         run the host here, in the foreground
   relay [--core <socket>]       serve boards for a core already running here (the Mac app's)
   core [--socket <path>] [--socket-path]
+  update       install the latest release and restart the host in place (its programs keep running)
   data-folder  print where the host keeps its data";
 
 /// The time as ISO 8601 with milliseconds, in UTC.
@@ -115,6 +117,18 @@ fn block_restart_signal() {
     }
 }
 
+/// `agentboard update`: installs the latest release over this binary and has the running host
+/// exec it (SIGUSR2 to the service's main process).
+pub fn update() -> Result<(), String> {
+    let version = orchestration::update::install_latest()?;
+    println!("installed {version}");
+    let status = std::process::Command::new("systemctl").args(["--user", "kill", "--kill-whom=main", "--signal=SIGUSR2", "agentboard.service"]).status();
+    match status {
+        Ok(status) if status.success() => Ok(println!("the host restarts in place once open tool calls finish (at most 30 s)")),
+        _ => Err("couldn't reach the host service: it runs the new version once restarted".into()),
+    }
+}
+
 fn serve(socket_path: String, idle_timeout: f64) {
     if let Some(folder) = Path::new(&socket_path).parent() {
         let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(folder);
@@ -124,14 +138,19 @@ fn serve(socket_path: String, idle_timeout: f64) {
     let started = match std::env::var(RESUME_VARIABLE) {
         // Exec'd by the core before this one (see `CoreServer::exec`): its lock, socket and programs are ours.
         Ok(path) => {
-            std::env::remove_var(RESUME_VARIABLE);
-            let manifest = Manifest::read(&path);
-            let _ = std::fs::remove_file(&path);
-            let manifest = manifest.unwrap_or_else(|message| {
-                // shortcut: the programs this manifest names are left unwatched; exec `agentboard.prev` once updates keep one.
+            let manifest = Manifest::read(&path).unwrap_or_else(|message| {
                 log(&format!("can't resume: {message}"));
+                // The binary before the update can: its programs are never left unwatched.
+                let executable = std::env::current_exe().unwrap_or_default();
+                let previous = executable.with_file_name("agentboard.prev");
+                if executable.file_name() != previous.file_name() && previous.exists() {
+                    let error = std::process::Command::new(&previous).args(std::env::args_os().skip(1)).exec();
+                    log(&format!("couldn't exec {}: {error}", previous.display()));
+                }
                 std::process::exit(1)
             });
+            std::env::remove_var(RESUME_VARIABLE);
+            let _ = std::fs::remove_file(&path);
             log(&format!("resumed {} programs", manifest.sessions.len()));
             server.resume(manifest)
         }

@@ -18,6 +18,7 @@
 
 mod attention;
 mod orchestrator_handoff;
+pub mod update;
 mod board_protocol;
 pub mod board_deltas;
 mod browser_relay;

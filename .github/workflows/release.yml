@@ -1,7 +1,8 @@
 # Builds, signs, notarizes and publishes a Mac release from GitHub, without a Mac of ours.
 # Run it from the Actions tab (or `gh workflow run release -f version=x.y.z`) on a pushed commit
 # whose core/ tree CI already built (core.yml). Secrets: MAC_CERT_P12 (base64 .p12),
-# MAC_CERT_PASSWORD, KEYCHAIN_PASSWORD, NOTARY_KEY_P8 (base64 .p8), NOTARY_KEY_ID, NOTARY_ISSUER_ID.
+# MAC_CERT_PASSWORD, KEYCHAIN_PASSWORD, NOTARY_KEY_P8 (base64 .p8), NOTARY_KEY_ID, NOTARY_ISSUER_ID,
+# UPDATE_SIGNING_KEY (the ed25519 PEM whose public half is `update.rs`'s PUBLIC_KEY: hosts update only to signed releases).
 name: release
 on:
   workflow_dispatch:
@@ -47,3 +48,22 @@ jobs:
         with: { name: AgentBoard-dmg, path: dist/AgentBoard.dmg, retention-days: 7 }
       - if: always()
         run: security delete-keychain "$RUNNER_TEMP/release.keychain-db" || true; rm -f "$RUNNER_TEMP/notary.p8"
+  sign:
+    # SHA256SUMS of the Linux hosts, signed: `agentboard update` installs nothing else.
+    needs: release
+    if: ${{ inputs.publish }}
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          gh release download "v$VERSION" -R "$GITHUB_REPOSITORY" -p 'agentboard-linux-*'
+          { echo "version $VERSION"; sha256sum agentboard-linux-*; } > SHA256SUMS
+          umask 077; printf '%s\n' "$UPDATE_SIGNING_KEY" > key.pem
+          openssl pkeyutl -sign -rawin -inkey key.pem -in SHA256SUMS -out SHA256SUMS.sig
+          rm key.pem
+          gh release upload "v$VERSION" -R "$GITHUB_REPOSITORY" SHA256SUMS SHA256SUMS.sig --clobber
