@@ -56,6 +56,8 @@ mod mac_build_source;
 mod sandbox;
 mod sketch;
 mod transcript_context;
+#[cfg(target_os = "macos")]
+mod video_avfoundation;
 mod video_files;
 mod worktree_tools;
 mod worktree_watch;
