@@ -2,6 +2,7 @@
 
 mod core;
 mod restart;
+mod take_over;
 
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();

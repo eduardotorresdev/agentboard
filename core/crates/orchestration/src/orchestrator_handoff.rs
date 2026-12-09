@@ -28,6 +28,33 @@ struct HandedOff {
     delivered_images: Vec<(bool, Delivered)>,
 }
 
+/// What a Swift core hands over (`Orchestrator.Inherited`, camelCase) as this core's own state
+/// (`HandedOff`), for `resume_from`. Its tool connections and streams are descriptors the caller
+/// closes: only the listener carries over (see `resume_from`). What it never kept (outboxes,
+/// pending launches, what was delivered to each agent) starts empty here.
+pub fn from_swift(state: &[u8]) -> Result<Value, String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Inherited {
+        /// A Swift `[UUID: Date]`: an array alternating the id and the seconds since 2001.
+        #[serde(default)]
+        runner_starts: Vec<Value>,
+        #[serde(default)]
+        attention: Option<Vec<AttentionRequest>>,
+        #[serde(default)]
+        decisions: Option<Vec<Decision>>,
+    }
+    let inherited: Inherited = serde_json::from_slice(state).map_err(|error| format!("the old core's state isn't readable: {error}"))?;
+    let mut runner_starts = Vec::new();
+    for pair in inherited.runner_starts.chunks(2) {
+        let [id, start] = pair else { return Err("a runner start without its time".into()) };
+        let id = id.as_str().and_then(Uuid::parse).ok_or("a runner start without its id")?;
+        runner_starts.push((id, start.as_f64().ok_or("a runner start's time isn't a number")?));
+    }
+    let handed = HandedOff { runner_starts, attention: inherited.attention.unwrap_or_default(), decisions: inherited.decisions.unwrap_or_default(), ..HandedOff::default() };
+    serde_json::to_value(handed).map_err(|error| error.to_string())
+}
+
 fn flat(map: &HashMap<Uuid, HashMap<Uuid, (String, String)>>) -> Delivered {
     map.iter().map(|(agent, items)| (*agent, items.iter().map(|(id, item)| (*id, item.clone())).collect())).collect()
 }
@@ -108,6 +135,22 @@ pub(crate) fn interrupted(reason: &str, seconds: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_swift_cores_state_becomes_this_cores() {
+        let swift = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/handoff/inherited.json")).unwrap();
+        let state = super::from_swift(&swift).unwrap();
+        let handed: super::HandedOff = serde_json::from_value(state).unwrap();
+        let (first, second) = (connections::Uuid::parse("00000009-ABCD-4EF0-8A1B-000000000009").unwrap(), connections::Uuid::parse("0000000A-ABCD-4EF0-8A1B-00000000000A").unwrap());
+        assert_eq!(handed.runner_starts, vec![(first, 784111000.25), (second, 784111100.5)]);
+        assert_eq!(handed.attention.len(), 3);
+        assert_eq!(handed.decisions.len(), 3);
+        assert!(handed.outboxes.is_empty() && handed.pending_launches.is_empty());
+        // Older cores sent neither: nothing to carry, not an error.
+        let bare = super::from_swift(br#"{"runnerStarts":[],"toolConnections":[]}"#).unwrap();
+        assert_eq!(serde_json::from_value::<super::HandedOff>(bare).unwrap().attention.len(), 0);
+        assert!(super::from_swift(br#"{"runnerStarts":["x"]}"#).is_err());
+    }
+
     #[test]
     fn an_interrupted_call_says_why_and_what_to_do() {
         assert_eq!(super::interrupted(" to update to 0.3.3", 30), "Interrupted: the core restarted to update to 0.3.3 after waiting 30 s for this call. Nothing it started was undone; call it again.");
