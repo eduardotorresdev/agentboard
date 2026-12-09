@@ -344,13 +344,17 @@ pub fn check(name: &str, given: Option<&str>, repository: &Path) -> IntentResult
     answer(&base, Start::New, Some("tooMany"), None)
 }
 
+/// `name` as ASCII; symbols and emoji are dropped (deunicode would spell them out, ICU leaves them to the slug's filter).
+fn ascii_of(name: &str) -> String {
+    name.chars().map(|c| if c.is_alphanumeric() { deunicode::deunicode_char(c).unwrap_or(" ") } else { " " }).collect()
+}
+
 /// A slug of `name` for a core without the board's: lower-case ASCII letters and digits, words
-/// joined by dashes, up to 60 characters.
-/// shortcut: no transliteration (Swift uses ICU); the board sends its own slug in `branch`, so
-/// this only runs for a board that doesn't.
+/// joined by dashes, up to 60 characters. Accents and other scripts are transliterated first
+/// (Swift: ICU `Any-Latin; Latin-ASCII`).
 pub fn slug(name: &str) -> String {
     let mut slug = String::new();
-    for word in name.to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|word| !word.is_empty()) {
+    for word in ascii_of(name).to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|word| !word.is_empty()) {
         let next = if slug.is_empty() { word.to_string() } else { format!("{slug}-{word}") };
         if next.len() > 60 {
             return if slug.is_empty() { word.chars().take(60).collect() } else { slug };
@@ -591,5 +595,11 @@ mod tests {
         // `printf github.com/me/shop | shasum -a 256`, first eight digits.
         assert_eq!(short_hash("github.com/me/shop"), "117a7de5");
         assert_eq!(slug("Fix the Login, now!"), "fix-the-login-now");
+        assert_eq!(slug("Corrigir ação"), "corrigir-acao");
+        assert_eq!(slug("Maçã São João"), "maca-sao-joao");
+        assert_eq!(slug("El niño"), "el-nino");
+        assert_eq!(slug("fix 🚀 login"), "fix-login");
+        assert_eq!(slug("日本語"), "ri-ben-yu");
+        assert_eq!(slug("!!!"), "");
     }
 }

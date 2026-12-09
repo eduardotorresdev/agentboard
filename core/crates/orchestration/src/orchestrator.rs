@@ -1776,16 +1776,16 @@ impl Turn<'_> {
             return self.launch_runner(&record, runner, &session, &search_path);
         }
         let Some(provider) = self.providers.iter().find(|provider| provider.id() == record.provider_id).copied() else {
-            return session.fail(l(&format!("Unknown agent “{}”.", record.provider_id)));
+            return session.fail(l("Unknown agent “%@”.", &[&record.provider_id]));
         };
         if !Path::new(&record.worktree).exists() {
-            return session.fail(l("This worktree no longer exists on disk."));
+            return session.fail(l("This worktree no longer exists on disk.", &[]));
         }
         let home = runtime::data_folder::home_directory();
         let Some(executable) = AgentCatalog::locate(provider.executable(), &search_path, &AgentCatalog::fallback_directories(&home.to_string_lossy())) else {
             return session.fail(match provider.install_command() {
-                Some(install) => l(&format!("{} is not installed. Install it in a terminal with “{install}”, then click this card.", provider.title())),
-                None => l(&format!("Could not find “{}” in your PATH.", provider.executable())),
+                Some(install) => l("%@ is not installed. Install it in a terminal with “%@”, then click this card.", &[provider.title(), &install]),
+                None => l("Could not find “%@” in your PATH.", &[provider.executable()]),
             });
         };
         let mut environment = provider.environment(environment());
