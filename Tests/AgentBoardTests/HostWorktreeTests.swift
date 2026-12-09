@@ -206,13 +206,13 @@ struct Rig {
     #expect(Git.worktrees(at: rig.repo.path)?.count == 1, "nothing was added on this Mac")
 
     // The host's list has it after its clone, and the database remembers it for the next launch;
-    // an agent's worktree isn't a workspace, so the sidebar doesn't list it.
+    // the board made it (locked), so it is a workspace and the sidebar lists it.
     let listed = try #require(rig.projects.hostWorktrees[rig.host]?[rig.repo.path])
     #expect(listed.count == 2)
     let remote = try #require(listed.last)
     #expect(remote.host == rig.host && remote.branch == "topic")
     #expect(URL(fileURLWithPath: remote.path).resolvingSymlinksInPath().path == path)
-    #expect(rig.projects.worktrees[rig.project.id]?.isEmpty == true)
+    #expect(rig.projects.worktrees[rig.project.id]?.map(\.branch) == ["topic"])
     #expect(try Database(url: rig.folder.appendingPathComponent("board.sqlite")).hostWorktrees()[rig.host]?[rig.repo.path]?.count == 2)
 
     // A second one fetches first: a branch pushed since is continued, not started again.
@@ -366,7 +366,7 @@ struct Rig {
     let local = await tools.call("worktree_create", arguments: ["branch": "here", "project": "repo"], caller: caller.id)
     #expect(!local.isError, "\(local)")
     #expect(Git.worktrees(at: rig.repo.path)?.map(\.branch) == ["main", "here"])
-    #expect(rig.projects.worktrees[rig.project.id]?.isEmpty == true, "an agent's worktree isn't a workspace")
+    #expect(rig.projects.worktrees[rig.project.id]?.contains { $0.branch == "here" } == true, "the board's tool makes workspaces")
 
     // Removing one: never the repository's own folder, and work that would be lost keeps it unless forced.
     let here = try #require(Git.worktrees(at: rig.repo.path)?.last?.path)

@@ -26,8 +26,10 @@ final class ProjectStore {
             guard let listed = local[project.id] else { continue }
             var found = Array(listed.dropFirst())
             for host in known { found += (hostWorktrees[host.id]?[project.path] ?? []).dropFirst() }
+            // The core says which are workspaces; the stored ones keep those an offline host or an
+            // older core can't tell, and the ones made before workspaces lived in git.
             let kept = workspaces[project.id] ?? []
-            all[project.id] = Self.ordered(found.filter { kept.contains($0.id) }, by: worktreePositions)
+            all[project.id] = Self.ordered(found.filter { $0.isWorkspace || kept.contains($0.id) }, by: worktreePositions)
         }
         return all
     }
@@ -70,7 +72,7 @@ final class ProjectStore {
             hosts?.onHostConnect = { [weak self] host in self?.hostConnected(host) }
             hosts?.local.onWorktrees = { [weak self] repository, listed in
                 guard let self, let project = projects.first(where: { $0.path == repository }) else { return }
-                local[project.id] = listed.map { Worktree(path: $0.path, branch: $0.branch) }
+                local[project.id] = listed.map { Worktree(path: $0.path, branch: $0.branch, isWorkspace: $0.workspace == true) }
             }
         }
     }
@@ -459,7 +461,7 @@ final class ProjectStore {
         guard store.speaksIntents else { return nil }
         if let host, store.onWorktrees == nil {
             store.onWorktrees = { [weak self] repository, listed in
-                self?.keep(listed.map { Worktree(path: $0.path, branch: $0.branch, host: host) }, of: repository, on: host)
+                self?.keep(listed.map { Worktree(path: $0.path, branch: $0.branch, host: host, isWorkspace: $0.workspace == true) }, of: repository, on: host)
             }
         }
         return store
@@ -520,12 +522,18 @@ final class ProjectStore {
     private func listHostWorktrees(of repository: String, on host: UUID) async {
         if let core = await intentCore(host) {
             guard let listed = try? await core.ask("worktree.list", await intentArgs(repository, on: host)).worktrees else { return }
-            keep(listed.map { Worktree(path: $0.path, branch: $0.branch, host: host) }, of: repository, on: host)
+            keep(listed.map { Worktree(path: $0.path, branch: $0.branch, host: host, isWorkspace: $0.workspace == true) }, of: repository, on: host)
         }
     }
 
     /// What `host`'s clone of the project at `repository` holds now; an empty list forgets it.
     func keep(_ worktrees: [Worktree], of repository: String, on host: UUID) {
+        // Stored, so the host's workspaces still show while it is offline (the cached list has no flag).
+        for project in projects where project.path == repository {
+            for worktree in worktrees where worktree.isWorkspace && workspaces[project.id]?.contains(worktree.id) != true {
+                addWorkspace(worktree, to: project)
+            }
+        }
         guard (hostWorktrees[host]?[repository] ?? []) != worktrees else { return }
         hostWorktrees[host, default: [:]][repository] = worktrees.isEmpty ? nil : worktrees
         try? database?.setHostWorktrees(worktrees, host: host, project: repository)

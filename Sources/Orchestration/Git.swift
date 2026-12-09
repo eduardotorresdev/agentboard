@@ -8,11 +8,23 @@ package struct Worktree: Identifiable, Hashable {
     package let branch: String?
     /// The host it lives on (see docs/hosts.md), where `path` is; nil is this Mac.
     package var host: UUID?
+    /// Made by the app, so locked with `Git.lockReason`: a workspace. Agents' own worktrees aren't.
+    package var isWorkspace: Bool
 
-    package init(path: String, branch: String?, host: UUID? = nil) {
+    package init(path: String, branch: String?, host: UUID? = nil, isWorkspace: Bool = false) {
         self.path = path
         self.branch = branch
         self.host = host
+        self.isWorkspace = isWorkspace
+    }
+
+    // Not `isWorkspace`: a selection restored without it is still the same worktree.
+    package static func == (lhs: Worktree, rhs: Worktree) -> Bool {
+        (lhs.path, lhs.branch, lhs.host) == (rhs.path, rhs.branch, rhs.host)
+    }
+
+    package func hash(into hasher: inout Hasher) {
+        hasher.combine(path); hasher.combine(branch); hasher.combine(host)
     }
 
     package var name: String { URL(fileURLWithPath: path).lastPathComponent }
@@ -92,16 +104,19 @@ package enum Git {
         for block in output.components(separatedBy: "\n\n") {
             var worktreePath: String?
             var branch: String?
+            var isWorkspace = false
             for line in block.split(separator: "\n") {
                 if line.hasPrefix("worktree ") {
                     worktreePath = String(line.dropFirst("worktree ".count))
                 } else if line.hasPrefix("branch ") {
                     branch = String(line.dropFirst("branch ".count))
                         .replacingOccurrences(of: "refs/heads/", with: "")
+                } else if line == "locked \(lockReason)" {
+                    isWorkspace = true
                 }
             }
             if let worktreePath {
-                result.append(Worktree(path: worktreePath, branch: branch))
+                result.append(Worktree(path: worktreePath, branch: branch, isWorkspace: isWorkspace))
             }
         }
         return result

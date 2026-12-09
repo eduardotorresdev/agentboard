@@ -11,7 +11,7 @@ package enum Intents {
         case "worktree.list":
             guard let repository = try repository(args, home: home, making: false) else { return IntentResult(worktrees: []) }
             guard let listed = Git.worktrees(at: repository, cancellable: false) else { throw failed("\(repository) isn't a git repository.") }
-            return IntentResult(path: repository, worktrees: listed.map { IntentWorktree(path: $0.path, branch: $0.branch) })
+            return IntentResult(path: repository, worktrees: listed.map { IntentWorktree(path: $0.path, branch: $0.branch, workspace: $0.isWorkspace) })
         case "worktree.check":
             let name = try required(args.name, "name")
             guard let repository = try repository(args, home: home, making: false) else {
