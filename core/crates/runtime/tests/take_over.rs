@@ -88,7 +88,7 @@ fn the_golden_manifest_and_its_descriptors_are_taken() {
     // The lock, the listener, one master for the running session, then the service's five.
     let master = unsafe {
         let (mut master, mut slave) = (0, 0);
-        assert_eq!(libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()), 0);
+        assert_eq!(libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()), 0);
         libc::close(slave);
         master
     };
@@ -134,7 +134,7 @@ fn a_core_that_cant_hand_over_is_told_apart() {
 fn orphan_on_a_pty() -> (OwnedFd, i32) {
     let (master, slave) = unsafe {
         let (mut master, mut slave) = (0, 0);
-        assert_eq!(libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()), 0);
+        assert_eq!(libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()), 0);
         (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
     };
     let mut shell = Command::new("sh");
