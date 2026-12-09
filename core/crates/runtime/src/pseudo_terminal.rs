@@ -85,6 +85,7 @@ impl PseudoTerminal {
             wake_read,
             wake: wake.clone(),
             exited: Arc::new(AtomicBool::new(false)),
+            orphan: Arc::new(AtomicBool::new(false)),
             disconnected: false,
             master: None,
             pid: 0,
@@ -202,6 +203,8 @@ fn wake(fd: &OwnedFd) {
 const HEAVY_READ: usize = 1024;
 #[cfg(not(target_vendor = "apple"))]
 const HEAVY_READ: usize = 4096;
+/// What `on_exit` gets for a program that wasn't this process's child: its status is lost.
+pub const UNKNOWN_EXIT: i32 = -1;
 /// The most read in one turn before commands (input, signals) get theirs.
 const READ_TURN: usize = 1024 * 1024;
 
@@ -211,6 +214,8 @@ struct Worker {
     wake: Arc<OwnedFd>,
     /// Set by the thread that waits for the program to exit.
     exited: Arc<AtomicBool>,
+    /// The program isn't this process's child (it was adopted): there is no wait status to read.
+    orphan: Arc<AtomicBool>,
     /// The `PseudoTerminal` was dropped: no more commands come.
     disconnected: bool,
     master: Option<OwnedFd>,
@@ -434,7 +439,8 @@ impl Worker {
         self.reading = true;
         self.paused_until = None;
         self.exited = Arc::new(AtomicBool::new(false));
-        let (exited, wake_fd) = (self.exited.clone(), self.wake.clone());
+        self.orphan = Arc::new(AtomicBool::new(false));
+        let (exited, orphan, wake_fd) = (self.exited.clone(), self.orphan.clone(), self.wake.clone());
         // Waits for the exit without reaping: the pid stays the program's until this thread
         // reaps it, so a signal sent meanwhile can't reach another process.
         let waiter = std::thread::Builder::new().name("agentboard.exit".into()).stack_size(64 * 1024).spawn(move || {
@@ -444,8 +450,19 @@ impl Worker {
                     let mut info: libc::siginfo_t = std::mem::zeroed();
                     libc::waitid(libc::P_PID, child as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT)
                 };
-                if waited == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                if waited == 0 {
                     break;
+                }
+                match io::Error::last_os_error().raw_os_error() {
+                    Some(libc::EINTR) => {}
+                    // Not our child (a program another core handed over): its parent reaps it and
+                    // its status is lost, as in the Swift core.
+                    Some(libc::ECHILD) => {
+                        orphan.store(true, Ordering::Release);
+                        crate::process_exit::wait_exit(child, None);
+                        break;
+                    }
+                    _ => break,
                 }
             }
             exited.store(true, Ordering::Release);
@@ -516,9 +533,9 @@ impl Worker {
         if self.pid <= 0 {
             return;
         }
-        let mut status = 0;
+        let mut status = UNKNOWN_EXIT;
         // SAFETY: waitpid writes the status of our own child.
-        if unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) } != self.pid {
+        if !self.orphan.load(Ordering::Acquire) && unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) } != self.pid {
             return;
         }
         self.pid = 0;

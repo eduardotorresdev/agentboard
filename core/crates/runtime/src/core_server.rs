@@ -212,9 +212,8 @@ impl<S: CoreService> CoreServer<S> {
         self.lock = lock;
         for session in manifest.sessions {
             // SAFETY: as above.
-            let master = unsafe { OwnedFd::from_raw_fd(session.fd) };
-            let released = Released { master, pid: session.pid, input: session.input.0, cgroup: session.cgroup.map(PathBuf::from) };
-            let hosted = self.hosted(session.id, AgentSession::adopt(&session.snapshot.0, session.state, released));
+            let released = session.fd.map(|fd| Released { master: unsafe { OwnedFd::from_raw_fd(fd) }, pid: session.pid, input: session.input.0, cgroup: session.cgroup.map(PathBuf::from) });
+            let hosted = self.hosted(session.id, AgentSession::adopt(&session.snapshot.0, session.state, session.exit_code, released));
             self.sessions.insert(session.id, hosted);
         }
         self.inherited = Some((manifest.service, manifest.service_descriptors));
@@ -343,7 +342,7 @@ impl<S: CoreService> CoreServer<S> {
         for (id, hosted) in &self.sessions {
             let Some(program) = hosted.session.release() else { continue };
             let snapshot = hosted.session.with_terminal(|terminal| terminal.snapshot());
-            sessions.push(core_handoff::Session { id: *id, pid: program.pid, fd: program.master.as_raw_fd(), state: hosted.session.state(), snapshot: Data(snapshot), input: Data(program.input.clone()), cgroup: program.cgroup.as_ref().map(|path| path.to_string_lossy().into_owned()) });
+            sessions.push(core_handoff::Session { id: *id, pid: program.pid, fd: Some(program.master.as_raw_fd()), exit_code: None, state: hosted.session.state(), snapshot: Data(snapshot), input: Data(program.input.clone()), cgroup: program.cgroup.as_ref().map(|path| path.to_string_lossy().into_owned()) });
             released.push((hosted.clone(), program));
         }
         let manifest = Manifest { version: Manifest::VERSION, lock: self.lock.as_ref().map(|lock| lock.as_raw_fd()), listener, sessions, service, service_descriptors };
