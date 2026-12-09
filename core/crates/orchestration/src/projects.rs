@@ -294,29 +294,6 @@ fn clone_failure(lines: &[String]) -> String {
     lines.iter().rev().find(|line| line.starts_with("fatal:") || line.starts_with("error:")).map(|line| line.replace("fatal: ", "")).unwrap_or_else(|| "git clone failed.".into())
 }
 
-/// Whether git's stderr says the remote refused our credentials (and no terminal could ask).
-fn signs_in_badly(errors: &str) -> bool {
-    ["Permission denied (publickey", "Authentication failed", "could not read Username", "could not read Password", "terminal prompts disabled"].iter().any(|text| errors.contains(text))
-}
-
-/// A failed clone or fetch of a remote: the sign-in message when credentials are the problem
-/// (`name` is this machine), else git's own words.
-pub(crate) fn remote_failure(errors: String, name: &str) -> String {
-    if signs_in_badly(&errors) {
-        crate::l10n::l("%@ can't sign in to this repository's server. Set up git credentials on that host (an SSH key or a credential helper), then try again.", &[name])
-    } else {
-        errors
-    }
-}
-
-/// This machine's name, for `remote_failure`.
-pub(crate) fn machine_name() -> String {
-    let mut buffer = [0u8; 256];
-    let found = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len() - 1) } == 0;
-    let end = buffer.iter().position(|&byte| byte == 0).unwrap_or(0);
-    if found && end > 0 { String::from_utf8_lossy(&buffer[..end]).into_owned() } else { "This machine".into() }
-}
-
 /// Runs git with `arguments` (holding any `-C`), reading its output and errors at the same
 /// time so a hook that writes a lot to either can't block it. `on_line` gets each stderr line
 /// as it comes (git rewrites progress with carriage returns). Stops git after `timeout`.
@@ -405,7 +382,7 @@ pub(crate) fn clone_repository(url: &str, destination: &Path, progress: &dyn Fn(
         lines.push(line.to_string());
         progress(line);
     })?;
-    if ok { Ok(()) } else { Err(remote_failure(clone_failure(&lines), &machine_name())) }
+    if ok { Ok(()) } else { Err(clone_failure(&lines)) }
 }
 
 #[cfg(test)]
@@ -432,12 +409,5 @@ mod tests {
         assert_eq!(clone_failure(&lines(&["Cloning into 'x'...", "fatal: repository 'u' not found"])), "repository 'u' not found");
         assert_eq!(clone_failure(&lines(&["error: first", "error: second", "hint: h"])), "error: second");
         assert_eq!(clone_failure(&lines(&["Receiving objects: 5%"])), "git clone failed.");
-    }
-
-    #[test]
-    fn sign_in_failures_get_the_sign_in_message() {
-        let message = remote_failure("git@host: Permission denied (publickey).".into(), "Studio");
-        assert!(message.contains("Studio") && message.contains("sign in") || message.contains("autenticar"), "{message}");
-        assert_eq!(remote_failure("repository not found".into(), "Studio"), "repository not found");
     }
 }

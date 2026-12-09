@@ -52,7 +52,7 @@ pub fn perform_with(intent: &str, args: &IntentArgs, home: &Path, data_folder: &
             let is_clone = args.project.as_deref() != Some(&*text(&repository));
             if is_clone {
                 progress(IntentProgress { step: "fetching".into(), share: None, line: None });
-                git(Some(&repository), &["fetch", "origin"]).map_err(|error| failed(crate::projects::remote_failure(error, &crate::projects::machine_name())))?;
+                git(Some(&repository), &["fetch", "origin"]).map_err(failed)?;
             }
             let (path, warning) = make_worktree(&repository, branch, args.base.as_deref(), is_clone).map_err(failed)?;
             Ok(IntentResult { path: Some(text(&path)), branch: Some(branch.clone()), warning, ..Default::default() })
