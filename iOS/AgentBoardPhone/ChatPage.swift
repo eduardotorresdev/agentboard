@@ -60,14 +60,14 @@ struct ChatPage: View {
                     .font(Theme.Font.body).foregroundStyle(Theme.inkMuted).multilineTextAlignment(.center).padding(24)
                 Spacer()
             } else {
-                tabs
                 conversation
                 composer
             }
         }
         .background(Theme.canvas)
-        .navigationTitle(element.name)
         .navigationBarTitleDisplayMode(.inline)
+        // The agents sit in the back button's row, in place of a title.
+        .toolbar { if !agents.isEmpty { ToolbarItem(placement: .principal) { tabs } } }
         .animation(.smooth, value: link.chatMessages)
         .animation(.snappy, value: replying)
         .onChange(of: selected) { replying = nil }
@@ -91,9 +91,7 @@ struct ChatPage: View {
                     .accessibilityAddTraits(on ? .isSelected : [])
                 }
             }
-            .padding(.horizontal, 16).padding(.vertical, 8)
         }
-        .background(Theme.surfaceDeep)
     }
 
     private var conversation: some View {
@@ -218,7 +216,8 @@ struct ChatPage: View {
             }
         }
         .padding(12)
-        .background(Theme.surface)
+        // Down behind the keyboard, so its rounded top corners show no gap.
+        .background(Theme.surface.ignoresSafeArea(edges: .bottom))
     }
 
     private enum Choice: Identifiable { case file, photo, camera; var id: Self { self } }

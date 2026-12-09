@@ -13,14 +13,17 @@ struct ElementTile: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                Image(systemName: element.symbol).foregroundStyle(Theme.inkMuted)
-                Text(element.name).foregroundStyle(Theme.ink).lineLimit(1)
-                Spacer(minLength: 0)
+            // A chat is the conversation itself, not a named thing: no title bar.
+            if element.kind != "chat" {
+                HStack(spacing: 6) {
+                    Image(systemName: element.symbol).foregroundStyle(Theme.inkMuted)
+                    Text(element.name).foregroundStyle(Theme.ink).lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                .font(Theme.Font.label)
+                .padding(.horizontal, 12).frame(height: 32)
+                .background(Theme.surfaceDeep)
             }
-            .font(Theme.Font.label)
-            .padding(.horizontal, 12).frame(height: 32)
-            .background(Theme.surfaceDeep)
             ZStack {
                 Theme.surface
                 VStack(spacing: 8) {
