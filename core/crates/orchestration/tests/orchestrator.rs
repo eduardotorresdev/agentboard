@@ -392,7 +392,7 @@ fn board_hears_what_agents_do() {
     board.wait("the runner's start", |events| events.iter().any(|event| matches!(event, BoardEvent::Runners(report) if report.value.starts.contains_key(&worker.id))));
 
     let (closed, failed) = core.call("runner_close", json!({}), a.id);
-    assert!(!failed && closed == "Stopped worker and removed its card.", "{closed}");
+    assert!(!failed && closed == "Removed “worker” (runner).", "{closed}");
     board.wait("the card removed", |events| events.contains(&BoardEvent::CardRemoved(only(worker.id))));
     assert!(core.card("worker").is_none());
     assert!(core.lines().is_empty());
@@ -689,7 +689,7 @@ fn agents_run_servers() {
     assert!(restarted.starts_with("web: "), "{restarted}");
     core.shows(web.id, "third");
 
-    // A runner the user added can be stopped, not closed, by an agent connected to it.
+    // A runner the user added is closed only when the user allows it (here no board can ask).
     let users = AgentRecord { runner: Some(RunnerSpec { command: "sleep 30".into(), directory: a.worktree.clone(), owner: None }), ..AgentRecord::new(Uuid::new(), a.worktree.clone(), "runner", "db", Rect::new(0.0, 600.0, 600.0, 340.0)) };
     board.add(&[&users]);
     board.connect(a.id, users.id);
@@ -698,11 +698,12 @@ fn agents_run_servers() {
     let (several, failed) = core.call("runner_stop", json!({}), a.id);
     assert!(failed && several == "Several runners are connected; say which with `runner`: web, db.", "{several}");
     let (kept, failed) = core.call("runner_close", json!({"runner": "db"}), a.id);
-    assert!(failed && kept == "db was added by the user, so only they can remove it. Stop it with runner_stop instead.", "{kept}");
+    assert!(failed && kept.starts_with("Nothing was removed. The user confirms removals in the board"), "{kept}");
+    assert!(core.card("db").is_some());
     board.send(BoardRequest::StopRunner(only(users.id)));
     wait_until("it stopped", || core.process(users.id).is_none());
     let (closed, _) = core.call("runner_close", json!({"runner": "web"}), a.id);
-    assert_eq!(closed, "Stopped web and removed its card.");
+    assert_eq!(closed, "Removed “web” (runner).");
     let pid_gone = core.process(web.id).is_none();
     assert!(pid_gone && core.card("web").is_none());
 
@@ -1003,8 +1004,8 @@ fn the_tools_are_listed_with_their_instructions() {
     let rpc = |method: &str| serde_json::from_slice::<Value>(&core.post("", a.id, &json!({"jsonrpc": "2.0", "id": 1, "method": method}))).unwrap()["result"].clone();
     let instructions = rpc("initialize")["instructions"].as_str().unwrap().to_string();
     let parts: Vec<&str> = instructions.split("\n\n").collect();
-    assert_eq!(parts.len(), 9, "{instructions}");
-    for (part, start) in parts.iter().zip(["You are “Ada”, one of several coding agents", "Runners are terminal cards", "Post-its are markdown notes", "Images are pictures", "Videos are clips on the user's board (MP4, MOV or M4V)", "Browser cards connected to you", "Simulator cards connected to you", "element_layout lists every element of your board", "To ask the user anything, open a decision with decision_open"]) {
+    assert_eq!(parts.len(), 10, "{instructions}");
+    for (part, start) in parts.iter().zip(["You are “Ada”, one of several coding agents", "Runners are terminal cards", "Post-its are markdown notes", "Images are pictures", "Videos are clips on the user's board (MP4, MOV or M4V)", "Browser cards connected to you", "Simulator cards connected to you", "element_remove takes elements off your board", "element_layout lists every element of your board", "To ask the user anything, open a decision with decision_open"]) {
         assert!(part.starts_with(start) && !part.contains("  "), "{part}");
     }
     assert!(parts[4].contains("video_read gives its size, length and 4 frames sampled evenly through it."));
@@ -1015,7 +1016,7 @@ fn the_tools_are_listed_with_their_instructions() {
                     image_create image_read image_replace image_resize image_remove video_create video_read video_replace video_resize video_remove browser_open browser_list browser_navigate browser_snapshot \
                     browser_screenshot browser_click browser_type browser_press browser_scroll browser_evaluate browser_console browser_wait simulator_open simulator_list \
                     simulator_snapshot simulator_screenshot simulator_tap simulator_swipe simulator_type simulator_press simulator_wait simulator_close mac_build mac_sign mac_build_status mac_build_cancel project_list project_create chat_send \
-                    worktree_set_title host_list worktree_create worktree_remove app_store_upload app_store_submit agent_start agent_close agent_clear agent_compact terminal_open postit_remove element_connect browser_close \
+                    worktree_set_title host_list worktree_create worktree_remove app_store_upload app_store_submit agent_start agent_close agent_clear agent_compact terminal_open postit_remove browser_close element_remove element_connect element_disconnect \
                     element_layout board_screenshot element_move group_create group_edit group_remove \
                     decision_guide decision_open decision_echo decision_withdraw host_update";
     assert_eq!(names, expected.split_whitespace().collect::<Vec<_>>());
@@ -1305,12 +1306,12 @@ fn agents_add_and_close_cards() {
     let (several, failed) = core.call("agent_close", json!({}), a.id);
     assert!(failed && several.contains("Bob") && several.contains("Helper"), "{several}");
     let (closed, _) = core.call("agent_close", json!({"agent": "Helper"}), a.id);
-    assert_eq!(closed, "Ended Helper and removed its card.");
+    assert_eq!(closed, "Removed “Helper” (agent).");
     assert!(core.card("Helper").is_none() && core.card("Bob").is_some());
 
     core.call("postit_create", json!({"name": "Plan"}), a.id);
     let (removed, _) = core.call("postit_remove", json!({}), a.id);
-    assert_eq!(removed, "Removed “Plan” from the board.");
+    assert_eq!(removed, "Removed “Plan” (postit).");
     assert!(core.post_its().is_empty());
 
     // A line between two elements, neither the caller; who made each shows in the list.
@@ -1477,7 +1478,7 @@ fn agents_create_and_read_images() {
 
     assert_eq!(core.call("video_create", json!({"path": "shot.png"}), a.id), (format!("{}/shot.png isn't a video; pictures go on the board with image_create.", core.folder.display()), true));
     let (removed, _) = core.call("image_remove", json!({"image": "login screen 2"}), a.id);
-    assert_eq!(removed, "Removed “login screen 2” from the board.");
+    assert_eq!(removed, "Removed “login screen 2” (image).");
     assert_eq!((core.images().len(), stored(&core).len(), core.lines().len()), (1, 1, 1));
 }
 
@@ -1679,7 +1680,7 @@ fn agents_create_and_read_videos() {
     let frame = serde_json::from_value::<runtime::Data>(content[2]["data"].clone()).unwrap().0;
     assert_eq!(imagesize::blob_size(&frame).map(|size| (size.width, size.height)).unwrap(), (320, 240));
     assert_eq!(core.call("image_read", json!({}), a.id).1, true, "a video isn't an image");
-    assert_eq!(core.call("video_remove", json!({}), a.id).0, "Removed “Video” from the board.");
+    assert_eq!(core.call("video_remove", json!({}), a.id).0, "Removed “Video” (video).");
     assert!(stored(&core).is_empty());
 }
 
@@ -2201,4 +2202,182 @@ fn event_sources_limit_their_requests() {
     let statuses: Vec<u16> = (0..61).map(|_| post_hook(&core, &id, "POST", &json, "{}")).collect();
     assert!(statuses[..60].iter().all(|status| *status == 401), "{statuses:?}");
     assert_eq!(statuses[60], 429);
+}
+
+/// The board's calls of `tool` so far, and the newest one's call id and arguments.
+fn relayed_calls(events: &[BoardEvent], tool: &str) -> (usize, Option<(Uuid, Value)>) {
+    let calls: Vec<(Uuid, Value)> = events
+        .iter()
+        .filter_map(|event| if let BoardEvent::ToolCall { call, name, arguments, .. } = event { (name == tool).then(|| (*call, serde_json::from_slice(&arguments.0).unwrap())) } else { None })
+        .collect();
+    (calls.len(), calls.last().cloned())
+}
+
+/// Runs `tool` as `caller` on a thread while the board answers each of its calls in turn
+/// (`steps`: the call's name and the answer); the tool's result and the arguments of each call.
+fn through_the_board(core: &std::sync::Arc<Core>, board: &mut Board, caller: Uuid, tool: &'static str, arguments: Value, steps: &[(&str, ToolResult)]) -> ((String, bool), Vec<Value>) {
+    let seen: Vec<usize> = steps.iter().map(|(name, _)| relayed_calls(&board.events, name).0).collect();
+    let core = core.clone();
+    let running = std::thread::spawn(move || core.call(tool, arguments, caller));
+    let mut asked = Vec::new();
+    for ((name, answer), before) in steps.iter().zip(seen) {
+        board.wait(name, |events| relayed_calls(events, name).0 > before);
+        let (call, arguments) = relayed_calls(&board.events, name).1.unwrap();
+        asked.push(arguments);
+        board.send(BoardRequest::ToolResult { call, result: WireToolResult::new(answer) });
+    }
+    (running.join().unwrap(), asked)
+}
+
+/// One element an agent made goes at once; several, or any it didn't make, wait for the user in
+/// a board; never its own card. The older tools follow the same rule.
+#[test]
+fn removals_wait_for_the_user_unless_one_element_is_the_callers_own() {
+    let core = std::sync::Arc::new(Core::new());
+    let mut board = Board::open(&core);
+    let (a, grace) = (agent("Ada", &core.folder), agent("Grace", &core.folder));
+    board.add(&[&a, &grace]);
+    // A board that runs board tools says which elements it has.
+    board.send(BoardRequest::Elements(only(vec![])));
+    wait_until("the cards", || core.card("Grace").is_some() && core.card("Ada").is_some());
+    for name in ["One", "Two", "Three"] {
+        core.call("postit_create", json!({"name": name}), a.id);
+    }
+    let confirm = "board_confirm_removal";
+
+    let (own, failed) = core.call("element_remove", json!({"elements": ["Ada", "One"]}), a.id);
+    assert!(failed && own.contains("your own card"), "{own}");
+    assert_eq!(core.call("element_remove", json!({"elements": []}), a.id), ("Give `elements`: the names or ids to remove, as list_peers shows them.".to_string(), true));
+    assert!(core.call("element_remove", json!({"elements": ["One", "Nothing"]}), a.id).0.ends_with("Nothing was removed."));
+    assert_eq!(core.post_its().len(), 3);
+
+    // One it made: no question.
+    assert_eq!(core.call("element_remove", json!({"elements": ["One"]}), a.id), ("Removed “One” (postit).".to_string(), false));
+    assert_eq!(relayed_calls(&board.events, confirm).0, 0);
+
+    // Not its own: the user is asked, and refuses.
+    let (refused, asked) = through_the_board(&core, &mut board, a.id, "element_remove", json!({"elements": ["Grace"]}), &[(confirm, ToolResult::text("refused"))]);
+    assert_eq!(refused, ("The user refused. Nothing was removed.".to_string(), true));
+    assert_eq!(asked, [json!({"asker": "Ada", "items": [{"kind": "agent", "name": "Grace"}]})]);
+    assert!(core.card("Grace").is_some());
+
+    // Two of its own in one call: asked too; allowed, both go.
+    let (done, asked) = through_the_board(&core, &mut board, a.id, "element_remove", json!({"elements": ["Two", "Three"]}), &[(confirm, ToolResult::text("allowed"))]);
+    assert_eq!(done, ("Removed “Two” (postit), “Three” (postit).".to_string(), false));
+    assert_eq!(asked[0]["items"], json!([{"kind": "postit", "name": "Two"}, {"kind": "postit", "name": "Three"}]));
+    assert!(core.post_its().is_empty());
+
+    // A helper can't close what its starter made without asking either.
+    core.call("agent_start", json!({"agent": "echo", "name": "Helper"}), a.id);
+    let helper = core.card("Helper").unwrap();
+    board.connect(grace.id, helper.id);
+    wait_until("the helper's line", || core.lines().iter().any(|line| line.joins(grace.id, helper.id)));
+    let (closed, _) = through_the_board(&core, &mut board, grace.id, "agent_close", json!({"agent": "Helper"}), &[(confirm, ToolResult::text("refused"))]);
+    assert!(closed.1 && core.card("Helper").is_some(), "{closed:?}");
+
+    // What only a board holds goes through the board's own removal, after the question: the
+    // browser wasn't made by Ada.
+    let browser = ElementInfo { id: Uuid::new(), name: "Desktop".into(), kind: "browser".into(), detail: None, worktree: a.worktree.clone(), frame: Rect::new(0.0, 0.0, 700.0, 500.0), organization: None, relay: None, unavailable: None };
+    board.send(BoardRequest::Elements(only(vec![browser.clone()])));
+    board.connect(a.id, browser.id);
+    wait_until("the browser's line", || core.lines().iter().any(|line| line.joins(a.id, browser.id)));
+    let (gone, asked) = through_the_board(&core, &mut board, a.id, "browser_close", json!({}), &[(confirm, ToolResult::text("allowed")), ("board_remove", ToolResult::text("removed"))]);
+    assert_eq!(gone, ("Removed “Desktop” (browser).".to_string(), false));
+    assert_eq!(asked[1], json!({"ids": [browser.id.to_string()]}));
+
+    // No board open: nothing goes.
+    core.call("postit_create", json!({"name": "Four"}), a.id);
+    core.call("postit_create", json!({"name": "Five"}), a.id);
+    board.disconnect();
+    let (closed, failed) = core.call("element_remove", json!({"elements": ["Four", "Five"]}), a.id);
+    assert!(failed && closed == "Nothing was removed. The user confirms removals in the board, which isn't open right now. Ask the user to open it, then try again.", "{closed}");
+    assert_eq!(core.post_its().len(), 2);
+}
+
+/// Lines are drawn freely and removed only when the user allows it, even one the agent drew.
+#[test]
+fn lines_are_removed_only_when_allowed() {
+    let core = std::sync::Arc::new(Core::new());
+    let mut board = Board::open(&core);
+    let (a, grace) = (agent("Ada", &core.folder), agent("Grace", &core.folder));
+    board.add(&[&a, &grace]);
+    board.send(BoardRequest::Elements(only(vec![])));
+    wait_until("the cards", || core.card("Grace").is_some() && core.card("Ada").is_some());
+    core.call("postit_create", json!({"name": "Plan"}), a.id);
+    core.call("element_connect", json!({"a": "Grace", "b": "Plan"}), a.id);
+    assert_eq!(core.lines().len(), 2);
+    let pair = json!({"connections": [{"a": "Grace", "b": "Plan"}]});
+    let confirm = "board_confirm_removal";
+
+    let (refused, asked) = through_the_board(&core, &mut board, a.id, "element_disconnect", pair.clone(), &[(confirm, ToolResult::text("refused"))]);
+    assert!(refused.1);
+    assert_eq!(asked, [json!({"asker": "Ada", "items": [{"kind": "connection", "name": "Grace - Plan"}]})]);
+    assert_eq!(core.lines().len(), 2);
+
+    let (done, _) = through_the_board(&core, &mut board, a.id, "element_disconnect", pair.clone(), &[(confirm, ToolResult::text("allowed"))]);
+    assert_eq!(done, ("Removed the line: Grace - Plan.".to_string(), false));
+    assert_eq!(core.lines().len(), 1);
+    assert_eq!(core.call("element_disconnect", pair, a.id), ("“Grace” and “Plan” aren't connected. Nothing changed.".to_string(), true));
+    assert_eq!(core.call("element_disconnect", json!({"connections": []}), a.id), ("Give `connections`: the lines to remove, each by its two ends `a` and `b`.".to_string(), true));
+}
+
+/// What the board opens for a call and connects to the caller is the caller's own, and `agent_start`
+/// asks the board whether a worktree is one of its projects'.
+#[test]
+fn relayed_opens_are_the_callers_own_and_agents_start_in_other_worktrees() {
+    let core = std::sync::Arc::new(Core::new());
+    let mut board = Board::open(&core);
+    let a = agent("Ada", &core.folder);
+    board.add(&[&a]);
+    board.send(BoardRequest::Elements(only(vec![])));
+    wait_until("the card", || core.card("Ada").is_some());
+
+    // The board adds the simulator and draws its line before it answers.
+    let phone = ElementInfo { id: Uuid::new(), name: "Phone".into(), kind: "simulator".into(), detail: None, worktree: a.worktree.clone(), frame: Rect::new(0.0, 0.0, 300.0, 600.0), organization: None, relay: None, unavailable: None };
+    board.send(BoardRequest::Elements(only(vec![phone.clone()])));
+    board.connect(a.id, phone.id);
+    wait_until("the phone's line", || core.lines().iter().any(|line| line.joins(a.id, phone.id)));
+    let call = {
+        let (core, caller) = (core.clone(), a.id);
+        std::thread::spawn(move || core.call("simulator_open", json!({}), caller))
+    };
+    board.wait("the open call", |events| relayed_calls(events, "simulator_open").0 == 1);
+    let (id, _) = relayed_calls(&board.events, "simulator_open").1.unwrap();
+    board.send(BoardRequest::ToolResult { call: id, result: WireToolResult::new(&ToolResult::text("opened")) });
+    assert_eq!(call.join().unwrap(), ("opened".to_string(), false));
+    // Already there before the call: not the caller's. A new one is.
+    let tablet = ElementInfo { id: Uuid::new(), name: "Tablet".into(), ..phone.clone() };
+    let call = {
+        let (core, caller) = (core.clone(), a.id);
+        std::thread::spawn(move || core.call("simulator_open", json!({}), caller))
+    };
+    board.wait("the second open call", |events| relayed_calls(events, "simulator_open").0 == 2);
+    board.send(BoardRequest::Elements(only(vec![phone.clone(), tablet.clone()])));
+    board.connect(a.id, tablet.id);
+    wait_until("the tablet's line", || core.lines().iter().any(|line| line.joins(a.id, tablet.id)));
+    let (id, _) = relayed_calls(&board.events, "simulator_open").1.unwrap();
+    board.send(BoardRequest::ToolResult { call: id, result: WireToolResult::new(&ToolResult::text("opened")) });
+    call.join().unwrap();
+    let (listed, _) = core.call("list_peers", json!({}), a.id);
+    let line_of = |name: &str| listed.lines().find(|line| line.contains(&format!("“{name}”"))).unwrap_or_default().to_string();
+    assert!(line_of("Tablet").contains("made by: you") && line_of("Phone").contains("made by: the user"), "{listed}");
+
+    // Another worktree: the board is asked first, and says no or yes.
+    let other = core.folder.join("other").to_string_lossy().into_owned();
+    let (refused, asked) = through_the_board(&core, &mut board, a.id, "agent_start", json!({"agent": "echo", "worktree": other}), &[("worktree_resolve", ToolResult::error("That isn't one of your worktrees."))]);
+    assert_eq!(refused, ("That isn't one of your worktrees.".to_string(), true));
+    assert_eq!(asked, [json!({"path": other})]);
+    assert_eq!(core.cards().len(), 1);
+    let (started, _) = through_the_board(&core, &mut board, a.id, "agent_start", json!({"agent": "echo", "name": "Far", "worktree": other}), &[("worktree_resolve", ToolResult::text("ok"))]);
+    assert_eq!(started, (format!("Started agent “Far” in {other}, connected to you. Tell it what to do with send_message."), false));
+    assert_eq!(core.card("Far").unwrap().worktree, other);
+    // Its own worktree needs no question.
+    let (near, _) = core.call("agent_start", json!({"agent": "echo", "name": "Near", "worktree": a.worktree}), a.id);
+    assert!(near.starts_with("Started agent “Near”, connected to you."), "{near}");
+    assert_eq!(relayed_calls(&board.events, "worktree_resolve").0, 2);
+
+    // No board: the question says so.
+    board.disconnect();
+    let (closed, failed) = core.call("agent_start", json!({"agent": "echo", "worktree": other}), a.id);
+    assert!(failed && closed == "Projects live in the board, which isn't open right now. Ask the user to open it, then try again.", "{closed}");
 }

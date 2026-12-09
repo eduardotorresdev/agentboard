@@ -109,6 +109,9 @@ impl<'a> ToolProvider<Turn<'a>> for SimulatorRelay {
     }
 
     fn call(&mut self, turn: &mut Turn<'a>, name: &str, arguments: &Map<String, Value>, caller: Uuid, reply: Reply) {
+        if name == "simulator_close" {
+            return crate::removal_tools::close(turn, &connections::ElementKind::simulator(), "simulator", arguments.get("simulator"), caller, crate::orchestrator::plain(reply));
+        }
         turn.relay(name, arguments, caller, reply)
     }
 }

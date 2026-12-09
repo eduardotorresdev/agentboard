@@ -47,6 +47,7 @@ mod post_it_tools;
 mod process_inspector;
 mod project_relay;
 mod release;
+mod removal_tools;
 mod runner_tools;
 mod simulator_relay;
 mod mac_build;
