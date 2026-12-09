@@ -49,6 +49,11 @@ fn source_capped(worktree: &Path, cap: usize) -> Result<Source, String> {
     let _ = std::fs::remove_file(&temp);
     if Path::new(&real_index).exists() {
         std::fs::copy(&real_index, &temp).map_err(|error| format!("Couldn't copy the index: {error}"))?;
+        // The copy keeps the index's mtime: git trusts a file's stat only when it is older than
+        // the index, so a newer copy would hide an edit of the same size made in that second.
+        if let Ok(modified) = std::fs::metadata(&real_index).and_then(|meta| meta.modified()) {
+            let _ = std::fs::File::options().write(true).open(&temp).and_then(|file| file.set_modified(modified));
+        }
     }
     let patch = git(worktree, &["add", "-N", "--", ".", ":!.build-mac"], Some(&temp)).and_then(|_| git(worktree, &["diff", "--binary", &base, "--", ".", ":!.build-mac"], Some(&temp)));
     let _ = std::fs::remove_file(&temp);
