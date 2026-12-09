@@ -166,7 +166,7 @@ private struct AppGauges: View {
         }
         .task {
             var previous: ProcessInspector.Sample?
-            let core = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("AgentBoardCore")
+            let core = AgentStore.helper
             while !Task.isCancelled {
                 // Sessions outlive a core handoff and end up under launchd, so each card is a root too.
                 let cards = Array(agents.statuses.compactMapValues(\.processID).values)

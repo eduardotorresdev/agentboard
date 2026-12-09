@@ -78,9 +78,11 @@ installed copy has switched. Docs (`docs/core.md`, `GOAL.md`) follow.
   Keychain login per organization; `agentboard core --restart` (exec in place, no service
   manager; refuses a Swift core); `agentboard core --take-over` (adopts a running Swift core's
   programs, lock, listener and state; tested against a Rust-written fake Swift sender only).
-- Phase 2 next. It is Swift work and needs Mac builds. The app and scripts call
-  `Contents/MacOS/agentboard-host core --take-over --socket <s>` once to leave the Swift core, and
-  `... core --restart --socket <s>` after every update from then on.
+- Phase 2, step 1 (written, not yet built on a Mac): the Rust binary is `Contents/Helpers/agentboard`
+  (`.build/Helpers/agentboard` for ./run), named as on Linux; the app launches `agentboard core`;
+  the app, ./run, ./install and update.sh replace the running core with `agentboard core
+  --take-over`, which adopts a Swift core or restarts a Rust one in place. Mac builds (`mac_build`)
+  run in the Rust core, so they work once a Mac runs this step.
 
 ## How the work runs
 

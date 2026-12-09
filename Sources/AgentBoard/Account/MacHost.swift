@@ -38,7 +38,7 @@ final class MacHost {
         let data = try? Data(contentsOf: folder.appendingPathComponent("host.json"))
         return data.flatMap { try? JSONDecoder().decode(Config.self, from: $0) }?.id
     }
-    private static var executable: URL? { Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("agentboard-host") }
+    private static var executable: URL? { AgentStore.helper }
 
     func setWanted(_ wanted: Bool, signedIn: Bool) {
         isWanted = wanted

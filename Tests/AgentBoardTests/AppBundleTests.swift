@@ -2,8 +2,8 @@ import Foundation
 import Testing
 
 /// `scripts/assemble-app`, as ./install runs it, on stand-in programs in a temporary folder: the
-/// app's executable stays the app's, and the host program sits beside it under its own name. On a
-/// case-insensitive disk a host program named "agentboard" took the app's place once.
+/// app's executable stays the app's, and the core sits in Helpers/ as "agentboard". On a
+/// case-insensitive disk an "agentboard" beside the app's executable took its place once.
 @Test func theAppBundleKeepsItsExecutableAndTheHostProgramApart() throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("assemble-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: root) }
@@ -25,6 +25,6 @@ import Testing
 
     let programs = app.appendingPathComponent("Contents/MacOS")
     #expect(try String(contentsOf: programs.appendingPathComponent("AgentBoard"), encoding: .utf8) == "the AgentBoard program")
-    #expect(try String(contentsOf: programs.appendingPathComponent("agentboard-host"), encoding: .utf8) == "the host program")
+    #expect(try String(contentsOf: app.appendingPathComponent("Contents/Helpers/agentboard"), encoding: .utf8) == "the host program")
     #expect(FileManager.default.fileExists(atPath: app.appendingPathComponent("Contents/Resources/AgentBoard_AgentBoard.bundle").path))
 }

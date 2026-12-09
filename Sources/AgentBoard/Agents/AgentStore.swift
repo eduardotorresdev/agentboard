@@ -294,22 +294,28 @@ final class AgentStore {
         }
     }
 
-    /// The core next to this executable, launched if it isn't running. `AGENTBOARD_LOCAL=1`
+    /// The core in the app's Helpers/ (`agentboard core`), launched if it isn't running. `AGENTBOARD_LOCAL=1`
     /// skips it, as bench builds do: programs then run in this process and end with it.
     nonisolated private static func connectCore() -> Result<CoreClient, CoreClient.Failure> {
         #if BENCH
         return .failure(.noCore)
         #else
         guard ProcessInfo.processInfo.environment["AGENTBOARD_LOCAL"] != "1", let executable = coreExecutable else { return .failure(.noCore) }
-        let result = CoreClient.open(launching: executable)
+        let result = CoreClient.open(launching: executable, arguments: ["core"])
         if case .failure(let failure) = result { NSLog("AgentBoard: no core at \(CoreProtocol.socketPath): \(failure)") }
         return result
         #endif
     }
 
     nonisolated private static var coreExecutable: URL? {
-        let url = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("AgentBoardCore")
-        return url.flatMap { FileManager.default.isExecutableFile(atPath: $0.path) ? $0 : nil }
+        helper.flatMap { FileManager.default.isExecutableFile(atPath: $0.path) ? $0 : nil }
+    }
+
+    /// `agentboard`, the core and host program, as on Linux: in Helpers/ beside MacOS/ (an app's
+    /// Contents/, or .build/ for ./run's builds), apart from the "AgentBoard" executable it would
+    /// be on a case-insensitive disk.
+    nonisolated static var helper: URL? {
+        Bundle.main.executableURL?.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Helpers/agentboard")
     }
 
     /// The core runs a build this one can't talk to. An older one is replaced with this build's,
@@ -330,7 +336,7 @@ final class AgentStore {
         Task.detached(priority: .userInitiated) {
             let replace = Process()
             replace.executableURL = executable
-            replace.arguments = ["--take-over"]
+            replace.arguments = ["core", "--take-over"]
             let replaced = (try? replace.run()).map { replace.waitUntilExit(); return replace.terminationStatus == 0 } ?? false
             guard !replaced else { return }
             await MainActor.run {

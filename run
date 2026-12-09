@@ -4,7 +4,7 @@
 # --restart-core: replaces the running core with the new build's, which takes its agents over
 #   without ending them. Every build does this by itself when the core's sources changed.
 # --kill-core: stops the running core first, ending its agents (for a core too old to hand over).
-# Agents run in the core (AgentBoardCore), not the app: relaunching the app keeps them running.
+# Agents run in the core (.build/Helpers/agentboard, the Rust core), not the app: relaunching the app keeps them running.
 # Ctrl+C stops the app; the core keeps the agents until the app quits with Cmd+Q.
 # Builds of the checkout keep a data folder of their own (projects, cards, core), so they never
 # touch the installed app's agents (see ./install). AGENTBOARD_HOME picks another.
@@ -20,9 +20,14 @@ for arg in "$@"; do
     esac
 done
 
-CORE_SOURCES="Sources/AgentBoardCore Sources/AgentRuntime Sources/TerminalCore Sources/Orchestration Sources/Connections"
+CORE_SOURCES="core/crates core/Cargo.toml core/Cargo.lock"
+CORE=.build/Helpers/agentboard
+# The core, where the app looks for it (Helpers/ beside the executable's folder).
+build_core() {
+    cargo build -p agentboard --manifest-path core/Cargo.toml && mkdir -p .build/Helpers && cp core/target/debug/agentboard "$CORE"
+}
 core_snapshot() {
-    find $CORE_SOURCES -type f -exec stat -f '%m %N' {} + 2>/dev/null | /sbin/md5
+    find $CORE_SOURCES -type f -not -path '*/target/*' -exec stat -f '%m %N' {} + 2>/dev/null | /sbin/md5
 }
 
 # The core sources the running core was last replaced with, per data folder.
@@ -34,7 +39,7 @@ take_over_core() {
     sources=$(core_snapshot)
     # Tried once per change: a core that can't hand over would cost every rebuild the attempt.
     echo "$sources" > "$STAMP"
-    .build/debug/AgentBoardCore --take-over && return 0
+    "$CORE" core --take-over && return 0
     echo "The running core couldn't hand its agents over (it may predate handing over)."
     echo "./run --kill-core starts the new one and ends them."
     return 1
@@ -48,15 +53,15 @@ replace_core_if_changed() {
 }
 
 if $KILL_CORE; then
-    swift build --product AgentBoardCore || exit 1
+    build_core || exit 1
     # Only this data folder's core: the one listening on its socket, whatever build it is.
-    SOCKET=$(.build/debug/AgentBoardCore --socket-path)
+    SOCKET=$("$CORE" core --socket-path)
     for pid in $(lsof -t -- "$SOCKET" 2>/dev/null); do
-        ps -o command= -p "$pid" | grep -q AgentBoardCore && kill -TERM "$pid" && echo "Stopped the running core (pid $pid)."
+        ps -o command= -p "$pid" | grep -Eq 'AgentBoardCore|agentboard core' && kill -TERM "$pid" && echo "Stopped the running core (pid $pid)."
     done
     core_snapshot > "$STAMP"
 elif $RESTART_CORE; then
-    swift build --product AgentBoardCore || exit 1
+    build_core || exit 1
     take_over_core
 fi
 
@@ -76,9 +81,7 @@ trap stop EXIT
 # Builds, then swaps the running app for the new one: a failed build leaves the old one up.
 start() {
     swift build || { echo "Build failed, waiting for changes..."; return 1; }
-    # The host program, next to the app's executable ("This Mac as host"), under its own name:
-    # "agentboard" is the app executable's name on a case-insensitive disk.
-    { cargo build -p agentboard --manifest-path core/Cargo.toml && cp core/target/debug/agentboard .build/debug/agentboard-host; } || { echo "Build failed, waiting for changes..."; return 1; }
+    build_core || { echo "Build failed, waiting for changes..."; return 1; }
     stop
     replace_core_if_changed
     .build/debug/AgentBoard &
@@ -89,7 +92,7 @@ start() {
 }
 
 snapshot() {
-    find Sources Package.swift -type f -exec stat -f '%m %N' {} + 2>/dev/null | /sbin/md5
+    find Sources Package.swift $CORE_SOURCES -type f -not -path '*/target/*' -exec stat -f '%m %N' {} + 2>/dev/null | /sbin/md5
 }
 
 if ! $WATCH; then

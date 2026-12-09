@@ -41,7 +41,7 @@ APP="$STAGE/dmg/AgentBoard.app"
 mkdir -p "$STAGE/dmg"
 scripts/build-app "$APP"
 # Nested programs first, then the app; hardened runtime and a timestamp are what notarization asks.
-for program in "$APP"/Contents/MacOS/*; do
+for program in "$APP"/Contents/MacOS/* "$APP"/Contents/Helpers/*; do
     [ "$program" = "$APP/Contents/MacOS/AgentBoard" ] && continue
     codesign --force --options runtime --timestamp --sign "$IDENTITY" "$program"
 done

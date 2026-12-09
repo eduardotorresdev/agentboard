@@ -30,7 +30,7 @@ STAGE=$(mktemp -d "$(dirname "$DEST")/.AgentBoard-update.XXXXXX") || fail "No pe
 ditto "$NEW" "$STAGE/AgentBoard.app"
 mv "$DEST" "$STAGE/previous.app"
 mv "$STAGE/AgentBoard.app" "$DEST"
-if ! "$DEST/Contents/MacOS/AgentBoardCore" --take-over; then
+if ! "$DEST/Contents/Helpers/agentboard" core --take-over; then
     mv "$DEST" "$STAGE/failed.app" && mv "$STAGE/previous.app" "$DEST"
     fail "The new version couldn't take the agents over; this one stays."
 fi
