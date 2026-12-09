@@ -29,5 +29,14 @@ plist = { version = "1", default-features = false }
 # Transliteration for `intents::slug` (Swift uses ICU Any-Latin; Latin-ASCII).
 deunicode = "1"
 
+# macOS reads videos with AVFoundation (Swift's way); Linux uses ffmpeg (`video_files.rs`).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL", "NSArray"] }
+objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "AVAsset", "AVAssetTrack", "AVAssetImageGenerator", "AVMediaFormat", "objc2-core-media", "objc2-core-graphics", "objc2-core-foundation"] }
+objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMTime"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "objc2", "CGImage", "CGColorSpace", "CGContext", "CGBitmapContext"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "objc2", "CFCGTypes"] }
+
 [dev-dependencies]
 libc.workspace = true

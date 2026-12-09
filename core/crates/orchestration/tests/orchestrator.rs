@@ -1663,22 +1663,19 @@ fn agents_create_and_read_videos() {
     assert!(stored(&core).is_empty());
 
     let clip = core.folder.join("clip.mp4");
-    let made = std::process::Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "testsrc=duration=2:size=320x240:rate=10", "-pix_fmt", "yuv420p"]).arg(&clip).status();
-    if !made.is_ok_and(|status| status.success()) {
-        return eprintln!("no ffmpeg to make a clip with: the rest of the video test is skipped");
-    }
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/clip.mp4"), &clip).unwrap();
     let (created, failed) = core.call("video_create", json!({"path": "clip.mp4"}), a.id);
     assert!(!failed && created == "Added video “Video” (320×240), connected to you.", "{created}");
     let record = core.images().remove(0);
-    assert!(record.is_video() && record.file.ends_with(".mp4") && record.duration.is_some_and(|duration| (duration - 2.0).abs() < 0.2), "{record:?}");
+    assert!(record.is_video() && record.file.ends_with(".mp4") && record.duration.is_some_and(|duration| (duration - 1.0).abs() < 0.2), "{record:?}");
     assert_eq!(core.context("UserPromptSubmit", a.id), None, "the agent made it");
     let (peers, _) = core.call("list_peers", json!({}), a.id);
-    assert!(peers.contains("- “Video” (video, id: ") && peers.contains("320×240, 2 s; read with video_read"), "{peers}");
+    assert!(peers.contains("- “Video” (video, id: ") && peers.contains("320×240, 1 s; read with video_read"), "{peers}");
     let read = core.call_result("video_read", json!({}), a.id);
     let content = read["content"].as_array().unwrap();
-    assert_eq!(content[0]["text"], "Video, 320×240 pixels, 2.0 s. 4 frames follow, each after the second it shows.");
+    assert_eq!(content[0]["text"], "Video, 320×240 pixels, 1.0 s. 4 frames follow, each after the second it shows.");
     assert_eq!(content.len(), 9, "{content:?}");
-    assert_eq!((content[1]["text"].as_str(), content[7]["text"].as_str()), (Some("At 0.25 s:"), Some("At 1.75 s:")));
+    assert_eq!((content[1]["text"].as_str(), content[7]["text"].as_str()), (Some("At 0.12 s:"), Some("At 0.88 s:")));
     let frame = serde_json::from_value::<runtime::Data>(content[2]["data"].clone()).unwrap().0;
     assert_eq!(imagesize::blob_size(&frame).map(|size| (size.width, size.height)).unwrap(), (320, 240));
     assert_eq!(core.call("image_read", json!({}), a.id).1, true, "a video isn't an image");

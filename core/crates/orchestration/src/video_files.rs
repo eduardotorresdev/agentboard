@@ -1,24 +1,39 @@
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+#[cfg(not(target_os = "macos"))]
+use std::process::{Command, Stdio};
+#[cfg(not(target_os = "macos"))]
+use std::sync::mpsc;
+
+#[cfg(not(target_os = "macos"))]
 use serde_json::Value;
 
 use connections::{Size, Uuid};
 
+#[cfg(target_os = "macos")]
+use crate::video_avfoundation as avfoundation;
 use crate::image_card::{extension, Failure, ImageFiles, Inspected, Stored};
 
-/// The programs videos are read with on a host: Swift reads them with AVFoundation.
+/// What videos are read with on a host: AVFoundation on a Mac (always there, as in Swift),
+/// `ffprobe` and `ffmpeg` elsewhere.
 #[derive(Clone, Debug)]
 pub struct VideoTools {
+    #[cfg(not(target_os = "macos"))]
     ffprobe: String,
+    #[cfg(not(target_os = "macos"))]
     ffmpeg: String,
 }
 
 impl VideoTools {
+    #[cfg(target_os = "macos")]
+    pub fn locate(_search_path: &str) -> Option<Self> {
+        Some(Self {})
+    }
+
     /// `ffprobe` and `ffmpeg` from `search_path`; none when either is missing.
+    #[cfg(not(target_os = "macos"))]
     pub fn locate(search_path: &str) -> Option<Self> {
         let find = |name| runtime::AgentCatalog::locate(name, search_path, &["/opt/homebrew/bin".to_string(), "/usr/local/bin".to_string()]);
         Some(Self { ffprobe: find("ffprobe")?, ffmpeg: find("ffmpeg")? })
@@ -26,7 +41,7 @@ impl VideoTools {
 }
 
 /// Videos live with the pictures (same folder, same record), so a board that predates them
-/// keeps its images as they are. Everything here that reads a video runs ffmpeg and blocks up
+/// keeps its images as they are. Everything here that reads a video reads it with ffmpeg or AVFoundation and blocks up
 /// to `TIMEOUT`: call it off the main loop.
 impl ImageFiles {
     /// The largest video taken: a few minutes of 1080p screen recording.
@@ -37,7 +52,7 @@ impl ImageFiles {
     pub const READ_FRAMES: usize = 4;
     /// The longer side of each sampled frame.
     pub const READ_FRAME_SIDE: u32 = 1024;
-    /// The longest any ffmpeg step may take.
+    /// The longest any ffmpeg or AVFoundation step may take.
     const TIMEOUT: Duration = Duration::from_secs(20);
 
     /// Any movie file, playable or not: these go through `store_video`, which says why it refuses.
@@ -104,20 +119,7 @@ impl ImageFiles {
     /// it); none otherwise or after `TIMEOUT`.
     pub fn video_info(path: &Path, tools: &VideoTools) -> Option<(Size, f64)> {
         let deadline = Instant::now() + Self::TIMEOUT;
-        let entries = "stream=width,height,duration:stream_tags=rotate:stream_side_data=rotation:format=duration";
-        let described = output(Command::new(&tools.ffprobe).args(["-v", "error", "-select_streams", "v:0", "-show_entries", entries, "-of", "json"]).arg(path), deadline)?;
-        let described: Value = serde_json::from_slice(&described).ok()?;
-        let stream = described.get("streams")?.get(0)?;
-        let number = |value: &Value| value.as_f64().or_else(|| value.as_str()?.parse().ok());
-        let (width, height) = (number(stream.get("width")?)?, number(stream.get("height")?)?);
-        let rotation = stream.get("side_data_list").and_then(Value::as_array).and_then(|list| list.iter().find_map(|data| number(data.get("rotation")?)));
-        let rotation = rotation.or_else(|| number(stream.get("tags")?.get("rotate")?)).unwrap_or(0.0);
-        let turned = (rotation.abs() / 90.0).round() as i64 % 2 == 1;
-        let size = if turned { Size::new(height, width) } else { Size::new(width, height) };
-        let seconds = described.get("format").and_then(|format| number(format.get("duration")?)).or_else(|| number(stream.get("duration")?))?;
-        if !(size.width > 0.0 && size.height > 0.0 && seconds.is_finite() && seconds >= 0.0) {
-            return None;
-        }
+        let (size, seconds) = describe(path, tools, deadline)?;
         for second in [0.0, Self::sample_times(seconds).last().copied().unwrap_or(0.0)] {
             frame(path, second, 64, tools, deadline)?;
         }
@@ -137,7 +139,7 @@ impl ImageFiles {
     pub fn reading_video(file: &str, data_folder: &Path, tools: &VideoTools) -> Option<Vec<(f64, Vec<u8>)>> {
         let path = Self::url(file, data_folder);
         let deadline = Instant::now() + Self::TIMEOUT;
-        let duration: f64 = String::from_utf8(output(Command::new(&tools.ffprobe).args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"]).arg(&path), deadline)?).ok()?.trim().parse().ok()?;
+        let duration = length(&path, tools, deadline)?;
         let mut frames: Vec<(f64, Vec<u8>)> = Vec::new();
         for second in Self::sample_times(duration) {
             if let Some(jpeg) = frame(&path, second, Self::READ_FRAME_SIDE, tools, deadline).filter(|jpeg| !frames.iter().any(|(_, seen)| seen == jpeg)) {
@@ -155,8 +157,52 @@ impl ImageFiles {
     }
 }
 
+/// The size and length `video_info` gives, as the backend reports them.
+#[cfg(target_os = "macos")]
+fn describe(path: &Path, _tools: &VideoTools, deadline: Instant) -> Option<(Size, f64)> {
+    let path = path.to_path_buf();
+    let ((width, height), seconds) = avfoundation::bounded(deadline.saturating_duration_since(Instant::now()), move || avfoundation::size_and_duration(&path))?;
+    Some((Size::new(width, height), seconds))
+}
+
+#[cfg(target_os = "macos")]
+fn length(path: &Path, _tools: &VideoTools, deadline: Instant) -> Option<f64> {
+    let path = path.to_path_buf();
+    avfoundation::bounded(deadline.saturating_duration_since(Instant::now()), move || avfoundation::duration(&path))
+}
+
+/// The frame at `second` exactly, as a JPEG at most `side` on its longer side; none when there
+/// is none there.
+#[cfg(target_os = "macos")]
+fn frame(path: &Path, second: f64, side: u32, _tools: &VideoTools, deadline: Instant) -> Option<Vec<u8>> {
+    let path = path.to_path_buf();
+    avfoundation::bounded(deadline.saturating_duration_since(Instant::now()), move || avfoundation::frame(&path, second, side))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn describe(path: &Path, tools: &VideoTools, deadline: Instant) -> Option<(Size, f64)> {
+    let entries = "stream=width,height,duration:stream_tags=rotate:stream_side_data=rotation:format=duration";
+    let described = output(Command::new(&tools.ffprobe).args(["-v", "error", "-select_streams", "v:0", "-show_entries", entries, "-of", "json"]).arg(path), deadline)?;
+    let described: Value = serde_json::from_slice(&described).ok()?;
+    let stream = described.get("streams")?.get(0)?;
+    let number = |value: &Value| value.as_f64().or_else(|| value.as_str()?.parse().ok());
+    let (width, height) = (number(stream.get("width")?)?, number(stream.get("height")?)?);
+    let rotation = stream.get("side_data_list").and_then(Value::as_array).and_then(|list| list.iter().find_map(|data| number(data.get("rotation")?)));
+    let rotation = rotation.or_else(|| number(stream.get("tags")?.get("rotate")?)).unwrap_or(0.0);
+    let turned = (rotation.abs() / 90.0).round() as i64 % 2 == 1;
+    let size = if turned { Size::new(height, width) } else { Size::new(width, height) };
+    let seconds = described.get("format").and_then(|format| number(format.get("duration")?)).or_else(|| number(stream.get("duration")?))?;
+    (size.width > 0.0 && size.height > 0.0 && seconds.is_finite() && seconds >= 0.0).then_some((size, seconds))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn length(path: &Path, tools: &VideoTools, deadline: Instant) -> Option<f64> {
+    String::from_utf8(output(Command::new(&tools.ffprobe).args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"]).arg(path), deadline)?).ok()?.trim().parse().ok()
+}
+
 /// The frame at `second` exactly (ffmpeg decodes from the keyframe before it), as a JPEG at most
 /// `side` on its longer side; none when there is none there.
+#[cfg(not(target_os = "macos"))]
 fn frame(path: &Path, second: f64, side: u32, tools: &VideoTools, deadline: Instant) -> Option<Vec<u8>> {
     let scale = format!("scale='min({side},iw)':'min({side},ih)':force_original_aspect_ratio=decrease");
     let mut command = Command::new(&tools.ffmpeg);
@@ -165,6 +211,7 @@ fn frame(path: &Path, second: f64, side: u32, tools: &VideoTools, deadline: Inst
 }
 
 /// What `command` printed when it ended well before `deadline`; it is killed at the deadline.
+#[cfg(not(target_os = "macos"))]
 fn output(command: &mut Command, deadline: Instant) -> Option<Vec<u8>> {
     let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let mut pipe = child.stdout.take()?;
