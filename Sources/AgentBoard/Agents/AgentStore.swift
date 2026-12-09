@@ -301,10 +301,25 @@ final class AgentStore {
         return .failure(.noCore)
         #else
         guard ProcessInfo.processInfo.environment["AGENTBOARD_LOCAL"] != "1", let executable = coreExecutable else { return .failure(.noCore) }
+        leaveSwiftCore(for: executable)
         let result = CoreClient.open(launching: executable, arguments: ["core"])
         if case .failure(let failure) = result { NSLog("AgentBoard: no core at \(CoreProtocol.socketPath): \(failure)") }
         return result
         #endif
+    }
+
+    /// Moves the agents of a Swift core this bundle still ships (`AgentBoardCore`, from before the
+    /// Rust core) to the Rust one, before connecting: an update by an older app's update.sh, or a
+    /// drag from the dmg, leaves it running, and it speaks the same protocol.
+    // shortcut: matched by this bundle's path; drop it with AgentBoardCore once every Mac switched.
+    nonisolated private static func leaveSwiftCore(for executable: URL) {
+        guard let swift = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("AgentBoardCore"),
+              !ProcessInspector.processes(running: swift).isEmpty else { return }
+        NSLog("AgentBoard: the Swift core runs; the Rust core takes its agents over")
+        let replace = Process()
+        replace.executableURL = executable
+        replace.arguments = ["core", "--take-over"]
+        if (try? replace.run()) != nil { replace.waitUntilExit() }
     }
 
     nonisolated private static var coreExecutable: URL? {
