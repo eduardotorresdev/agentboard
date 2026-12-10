@@ -832,6 +832,10 @@ fn wait_until_up(folder: &Path, patience: Duration, poll: Duration, waiting: imp
     let deadline = Instant::now() + patience;
     let mut waiting = Some(waiting);
     loop {
+        // `start` makes the folder before the waiter runs; gone means the network was stopped.
+        if !folder.is_dir() {
+            return Err("The project's network was stopped.".to_string());
+        }
         match read_waiting(folder) {
             Waiting::Go => return Ok(()),
             Waiting::Refused(reason) => return Err(reason),
