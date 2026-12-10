@@ -1448,6 +1448,8 @@ impl Turn<'_> {
                 if self.image(record.id).is_some() || !ImageFiles::is_plain_name(&record.file) || !ImageFiles::url(&record.file, &self.data_folder).exists() {
                     return;
                 }
+                // Only agents stack galleries: a board's stack names files nobody checked.
+                record.stack.clear();
                 // A dropped file's name reaches agents: no control or bidi characters.
                 record.name = BoardName::clean(&record.name).unwrap_or_else(|| if record.is_video() { "Video" } else { "Image" }.to_string());
                 self.insert_image(record, sender);
