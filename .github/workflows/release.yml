@@ -9,11 +9,13 @@ on:
     inputs:
       version: { description: "x.y.z", required: true }
       publish: { description: "Publish the GitHub release", type: boolean, default: true }
+      sign_only: { description: "Only sign the Linux hosts of a release already published (one made by scripts/release on a Mac)", type: boolean, default: false }
 permissions:
   contents: write
   actions: read
 jobs:
   release:
+    if: ${{ !inputs.sign_only }}
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
@@ -51,7 +53,7 @@ jobs:
   sign:
     # SHA256SUMS of the Linux hosts, signed: `agentboard update` installs nothing else.
     needs: release
-    if: ${{ inputs.publish }}
+    if: ${{ always() && inputs.publish && (inputs.sign_only || needs.release.result == 'success') }}
     runs-on: ubuntu-latest
     steps:
       - env:
