@@ -178,3 +178,103 @@ agentboard vpn status
   network. Either deny Docker in `vpn` mode or run rootless Docker inside the namespace.
 - Two projects on the same VPN: one tunnel each (simple, two sessions on the server) or a
   namespace shared per profile.
+
+## Implementation (v1)
+
+What ships first; where it differs from the design above, this wins.
+
+### Scope
+
+- Auth: `password`, `totp` (password plus a TOTP seed; `openconnect --token-mode=totp` makes the
+  codes) and `cookie` (a session cookie obtained elsewhere, on stdin). SSO through a browser card
+  and interactive OTP prompts come later; a tunnel whose sign-in fails goes `needs_auth`.
+- No sync engine yet (docs/pairing.md is not built): the Mac app is the source of truth and
+  pushes profiles and project networks to each connected Linux host with intents, and sends a
+  project's network with every intent about it. The host keeps what it was told.
+- Tailnet names inside a namespace come from a `hosts` file written from `tailscale status
+  --json` when the network comes up (no split DNS resolver yet).
+
+### The namespace (Rust, `orchestration::project_network`)
+
+Checked rootless on Ubuntu 24.04 (util-linux 2.39, passt, bubblewrap):
+
+```
+unshare --user --map-root-user --net sleep infinity          # the holder, pid H
+pasta --config-net -t none -u none -T none -U none \
+      --dns-forward 169.254.0.53 H                           # eth0 + NAT to the host
+nsenter -t H -U -n --preserve-credentials ip ...              # routes (as the namespace's root)
+nsenter -t H -U -n --preserve-credentials openconnect ...     # tun0, as the namespace's root
+nsenter -t H -U -n --preserve-credentials \
+  bwrap --unshare-user --uid <uid> --gid <gid> ...            # programs, as the real user
+```
+
+- `/dev/net/tun` must be usable by the user (0666 on stock Ubuntu).
+- Inside, the namespace's root is the user mapped to 0, so programs run through a nested
+  `bwrap --unshare-user --uid U --gid G` to be the user again (agents refuse to run as root).
+- `pasta -t auto` would forward ports bound inside, but on every interface of the host, so it is
+  not used: `dial_loopback` reaches a port through `agentboard network-connect` instead.
+- Per project, `<data folder>/networks/<key hash>/`: `resolv.conf`, `hosts`, `state.json`,
+  the holder's pid. Bound over `/etc/resolv.conf` and `/etc/hosts` in every program of it.
+  `isolated`: `nameserver 169.254.0.53` (pasta's DNS forward). `vpn`: the VPN's DNS servers and
+  search domains.
+- `vpn`: before `openconnect` starts, the default route is deleted (kill switch); the gateway's
+  addresses (resolved on the host, passed with `--resolve`) and the tailnet ranges
+  (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) are routed through `eth0`'s gateway. `openconnect
+  --script '<agentboard> network-script' --non-inter --passwd-on-stdin` (or `--cookie-on-stdin`;
+  `--token-mode=totp --token-secret=base32:<seed>`) sets `tun0`, the default route through it,
+  split routes when the server sends them, and the DNS files. A tunnel that drops is restarted
+  with backoff (1 s doubling to 60 s); a sign-in failure stops and goes `needs_auth`.
+- Holders, pasta and openconnect live in cgroup leaves of their own like other programs; a core
+  restarting in place keeps them (they are not its threads' children that die with it).
+
+### Storage on a host
+
+`<data folder>/networks.db` (SQLite, `PRAGMA user_version` migrations):
+
+- `vpn_profiles(id TEXT PRIMARY KEY, name, server, protocol, username, auth, updated)`
+- `project_networks(key TEXT PRIMARY KEY, repository TEXT, mode, profile, updated)`
+
+Secrets: `<data folder>/networks/secrets/<profile id>.json`, 0600, `VpnSecret`. The data folder
+is hidden from every sandbox.
+
+### Wire (intents, docs/bus.md)
+
+`IntentArgs` gains `network: ProjectNetwork?` (sent with every `worktree.*` and `git.*` intent
+about a project), `vpn_profile: VpnProfile?`, `vpn_secret: VpnSecret?` and `profile_id: String?`.
+`IntentResult` gains `networks: [NetworkStatus]?`.
+
+| Intent | Args | Does |
+|---|---|---|
+| `network.profile.set` | `vpn_profile`, `vpn_secret?` | Keeps the profile (and secret); restarts its tunnels. |
+| `network.profile.remove` | `profile_id` | Forgets it; its projects go down. |
+| `network.set` | `project`, `origin?`, `network` | Records the project's network (keyed by normalized origin, else folder) and applies it. |
+| `network.status` | | `networks`: every project network here. |
+
+Any intent carrying `network` records it first (as `network.set`). `worktree.create`'s clone and
+fetch, and every git command a board runs about a project, run inside its namespace (`ensure`
+first). A core that can't (`available` fails: a Mac, a host without the tools) answers `invalid`
+with the reason, for a project whose mode isn't `host`.
+
+JSON names are snake_case as in the Rust types (`vpn_profile`, `needs_auth`).
+
+### Mac app
+
+- VPN profiles per organization in the app's database; the secret in the Keychain.
+- A project's network (host, isolated, a VPN profile) in the app's database, chosen in the
+  project's menu.
+- When a Linux host connects, and when a profile or a project's network changes: the profiles in
+  use and each project's `network.set` go to every connected Linux host.
+- A project not on `host` shows each host's state; `needs_auth` and `failed` show their error and
+  let the user fix the profile. Creating a worktree of such a project on this Mac says it needs a
+  Linux host.
+
+### Command line (on a host)
+
+```
+agentboard network status
+agentboard network profile add <id> --name N --server S --protocol P [--user U] [--auth password|totp|cookie]   # secret on stdin
+agentboard network profile remove <id>
+agentboard network project <origin or folder> host|isolated|vpn:<profile id>
+```
+
+`agentboard setup` installs `passt`, `openconnect` and `iproute2` with apt.
