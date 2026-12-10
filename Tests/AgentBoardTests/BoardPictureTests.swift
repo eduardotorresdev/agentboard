@@ -8,8 +8,7 @@ import Testing
 /// `board_screenshot` as the board draws it: everything framed, a sketch included, fitted to
 /// `maxWidth`; or only the elements asked for; a summary with the counts beside the PNG.
 @MainActor @Test func boardPictureFramesTheBoardAndItsSketches() {
-    let agents = AgentStore(database: FileManager.default.temporaryDirectory.appendingPathComponent("abpicture-\(UUID().uuidString).sqlite"),
-                            connect: { .failure(.noCore) })
+    let agents = AgentStore(connect: { .failure(.noCore) })
     agents.sketches = [SketchItem(worktree: "/w", kind: .rect, points: [CGPoint(x: 1000, y: 300), CGPoint(x: 1160, y: 400)], organization: agents.organizationID)]
     let (ada, notes) = (UUID(), UUID())
     func element(_ id: UUID, _ name: String, _ kind: String, x: Double) -> [String: Any] {

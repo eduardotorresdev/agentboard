@@ -65,7 +65,7 @@ final class BrowserTab: NSObject {
     private var streamPaused = false
 
     static let world = WKContentWorld.world(name: "agentboard")
-    private static let agentScript: String = Bundle.module.url(forResource: "browser-agent", withExtension: "js")
+    private static let agentScript: String = Bundle.resources.url(forResource: "browser-agent", withExtension: "js")
         .flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
 
     init(device: BrowserDevice, store: WKWebsiteDataStore, loopbackAlias: String?, artifacts: URL) {

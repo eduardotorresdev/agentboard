@@ -347,10 +347,19 @@ enum BoardUpdate: Decodable {
     case streamTicket(card: UUID, port: Int?, token: String?)
     /// The answer to a createProject or createWorktree: the new folder, or why not.
     case created(request: UUID, path: String?, error: String?)
+    /// How far request `id` got: while a clone runs, each of git's lines.
+    case progress(id: UUID, progress: CreateProgress)
     /// How many messages wait for the user to finish the line typed in agent `id`'s terminal.
     case held(id: UUID, count: Int)
     /// A composer prompt agent `id` couldn't take: back to the composer with why.
     case promptReturned(id: UUID, text: String, reason: String)
+}
+
+/// `IntentProgress`: a step and, while cloning, git's last line.
+struct CreateProgress: Decodable, Equatable {
+    let step: String
+    var share: Double?
+    var line: String?
 }
 
 /// `BoardEvent.message`: a message travelled along a line.

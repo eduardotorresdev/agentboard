@@ -24,8 +24,7 @@ import Testing
 
 /// Changes to a board's sketches undo and redo in order.
 @MainActor @Test func sketchChangesUndoAndRedo() {
-    let agents = AgentStore(database: FileManager.default.temporaryDirectory.appendingPathComponent("absketch-\(UUID().uuidString).sqlite"),
-                            connect: { .failure(.noCore) })
+    let agents = AgentStore(connect: { .failure(.noCore) })
     let item = SketchItem(worktree: "/w", kind: .rect, points: [.zero, CGPoint(x: 10, y: 10)], organization: agents.organizationID)
     let moved = item.moved(by: CGPoint(x: 5, y: 0))
     agents.commitSketches(in: "/w", before: [], after: [item])

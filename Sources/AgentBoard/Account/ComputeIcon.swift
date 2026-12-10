@@ -19,7 +19,7 @@ struct ComputeIcon: View {
     /// 0 to 1; nil is a computer that can't be reached.
     let strain: Double?
 
-    private static let monitor = Bundle.module.url(forResource: "ComputeMonitor", withExtension: "png").flatMap(NSImage.init(contentsOf:))
+    private static let monitor = Bundle.resources.url(forResource: "ComputeMonitor", withExtension: "png").flatMap(NSImage.init(contentsOf:))
     /// Where the screen is in the monitor's picture, each side from 0 to 1.
     static let screen = CGRect(x: 0.064, y: 0.136, width: 0.873, height: 0.523)
     private static let framesPerSecond = 12.0

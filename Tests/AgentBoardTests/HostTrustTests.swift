@@ -162,26 +162,6 @@ private let otherKey = "B" + String(repeating: "A", count: 42) + "="
     #expect(Git.shortHash(of: "a").count == 8)
 }
 
-@Test func aProjectDoesntShareAHostsCloneWithAnotherOfTheSameName() throws {
-    let base = FileManager.default.temporaryDirectory.appendingPathComponent("abclones-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: base) }
-    let home = base.appendingPathComponent("home").path, origin = base.appendingPathComponent("repo")
-    try Git.createRepository(at: origin)
-    // The host already has a clone under this project's name, of another repository.
-    let usual = home + "/agentboard/projects/repo"
-    try FileManager.default.createDirectory(atPath: usual, withIntermediateDirectories: true)
-    try Git.run(["-C", usual, "init", "-q"])
-    try Git.run(["-C", usual, "remote", "add", "origin", "https://example.test/someone/repo.git"])
-
-    let args = IntentArgs(project: "/elsewhere/repo", origin: origin.path)
-    let clone = try #require(try Intents.repository(args, home: home, making: true))
-    #expect(clone != usual && clone.hasPrefix(usual + "-") && clone.count == usual.count + 9)
-    #expect(FileManager.default.fileExists(atPath: clone + "/.git"))
-    #expect(!FileManager.default.fileExists(atPath: usual + "/.git/refs/remotes/origin"), "the other clone was left alone")
-    // Found again.
-    #expect(try Intents.repository(args, home: home, making: false) == clone)
-}
-
 private func waitUntil(_ seconds: Double = 10, _ condition: @MainActor () -> Bool) async throws {
     let deadline = Date().addingTimeInterval(seconds)
     while await !condition(), Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
@@ -244,7 +224,7 @@ func theRealKeychainKeepsReplacesAndForgetsAToken() {
     #expect(HostStores.Boards(Data(#"{"error":"not_trusted"}"#.utf8)) == nil && HostStores.Boards(nil) == nil)
 }
 
-@MainActor @Test func aHostThatDoesNotTrustThisMacYetIsWaitedForAndAskedAgainEveryInterval() async throws {
+@MainActor @Test(.enabled(if: RustCore.binary != nil)) func aHostThatDoesNotTrustThisMacYetIsWaitedForAndAskedAgainEveryInterval() async throws {
     let rig = try await Rig()
     defer { rig.cleanUp() }
     let account = rig.hosts.account, socket = rig.socket, host = rig.host
@@ -298,7 +278,7 @@ func theRealKeychainKeepsReplacesAndForgetsAToken() {
         var asked: [UUID] = []
     }
     let said = Said()
-    let hosts = HostStores(local: AgentStore(database: file.deletingLastPathComponent().appendingPathComponent("cards.sqlite"), connect: { .failure(.noCore) }),
+    let hosts = HostStores(local: AgentStore(connect: { .failure(.noCore) }),
                            account: account, open: { host, _ in said.lock.withLock { said.asked.append(host) }; return .pending(trusted: 1) })
     let asked = { said.lock.withLock { said.asked } }
     // The hosts arrive: the one online is asked, once, and this Mac waits for it; the offline one isn't.
@@ -324,7 +304,7 @@ func theRealKeychainKeepsReplacesAndForgetsAToken() {
     #expect(asked().count == before)
 }
 
-@MainActor @Test func whatIsLargeTravelsOnAConnectionOfItsOwnAndASilentHostIsGivenUpOn() async throws {
+@MainActor @Test(.enabled(if: RustCore.binary != nil)) func whatIsLargeTravelsOnAConnectionOfItsOwnAndASilentHostIsGivenUpOn() async throws {
     let rig = try await Rig()
     defer { rig.cleanUp() }
     let socket = rig.socket, host = rig.host
@@ -358,7 +338,7 @@ func theRealKeychainKeepsReplacesAndForgetsAToken() {
     #expect(await store.run("cat", [file], bulk: true)?.output == large)
     #expect(count() == 2)
     // Idle, it is closed; the next large one opens another.
-    try await Task.sleep(for: .milliseconds(700))
+    try await Task.sleep(for: .seconds(2))
     #expect(await store.run("wc", ["-c"], input: large)?.status == 0)
     #expect(count() == 3 && store.core === own)
 

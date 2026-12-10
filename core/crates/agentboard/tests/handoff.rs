@@ -95,6 +95,7 @@ fn an_exec_keeps_the_pid_the_programs_and_their_screens() {
     board.socket.send_to(FrameKind::Data, id, b"before\r");
     board.until_shows(id, &mut terminal, "before");
 
+    let port = std::fs::read_to_string(folder.join("home/tools.port")).unwrap();
     // SAFETY: signals the core this test started.
     assert_eq!(unsafe { libc::kill(core.id() as i32, libc::SIGUSR2) }, 0);
     // The exec closes every board's connection.
@@ -102,6 +103,7 @@ fn an_exec_keeps_the_pid_the_programs_and_their_screens() {
 
     let (board, sessions) = Board::open(&path);
     assert!(core.try_wait().unwrap().is_none(), "the core is the same process, still running");
+    assert_eq!(std::fs::read_to_string(folder.join("home/tools.port")).unwrap(), port, "agents reach the tools where they did");
     let [(resumed, status)] = sessions.as_slice() else { panic!("{sessions:?}") };
     assert_eq!(*resumed, id);
     let pid = status.process_id.expect("the program runs");
@@ -113,6 +115,49 @@ fn an_exec_keeps_the_pid_the_programs_and_their_screens() {
     assert!(terminal.screen_text().join("\n").contains("ready"));
     board.socket.send_to(FrameKind::Data, id, b"after\r");
     board.until_shows(id, &mut terminal, "after");
+
+    board.socket.send_message(&CoreRequest::Shutdown {});
+    let deadline = Instant::now() + TIMEOUT;
+    while core.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the core never exited");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn core_restart_execs_the_core_and_keeps_its_programs() {
+    replaces_the_running_core_keeping_its_programs("--restart");
+}
+
+/// The scripts and the app always ask for `--take-over`: on a Rust core that is a restart in place.
+#[test]
+fn core_take_over_of_a_rust_core_restarts_it_in_place() {
+    replaces_the_running_core_keeping_its_programs("--take-over");
+}
+
+fn replaces_the_running_core_keeping_its_programs(flag: &str) {
+    let folder = std::env::temp_dir().join(format!("abrestart-{}", &Uuid::new().to_string()[..8]));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("core.sock").to_string_lossy().into_owned();
+    let mut core = Command::new(env!("CARGO_BIN_EXE_agentboard")).args(["core", "--socket", &path]).env("AGENTBOARD_HOME", folder.join("home")).stdin(Stdio::null()).spawn().unwrap();
+
+    let (board, _) = Board::open(&path);
+    let id = Uuid::new();
+    let environment: HashMap<String, String> = [("PATH", "/usr/bin:/bin"), ("TERM", "xterm-256color")].map(|(key, value)| (key.to_string(), value.to_string())).into();
+    let spec = LaunchSpec { executable: "/bin/sh".into(), arguments: vec!["-c".into(), "printf 'ready\\n'; exec cat".into()], environment, directory: "/".into() };
+    board.socket.send_message(&CoreRequest::Start { id, spec, cols: 40, rows: 8 });
+    let mut terminal = Terminal::new(40, 8);
+    board.until_shows(id, &mut terminal, "ready");
+
+    let restart = Command::new(env!("CARGO_BIN_EXE_agentboard")).args(["core", flag, "--socket", &path]).env("AGENTBOARD_HOME", folder.join("home")).output().unwrap();
+    assert!(restart.status.success(), "{}", String::from_utf8_lossy(&restart.stderr));
+    assert!(core.try_wait().unwrap().is_none(), "the core is the same process, still running");
+
+    let (board, sessions) = Board::open(&path);
+    let [(resumed, status)] = sessions.as_slice() else { panic!("{sessions:?}") };
+    assert_eq!(*resumed, id);
+    assert!(status.process_id.is_some());
 
     board.socket.send_message(&CoreRequest::Shutdown {});
     let deadline = Instant::now() + TIMEOUT;

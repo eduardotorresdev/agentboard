@@ -1,6 +1,8 @@
 //! `agentboard <command>`: one binary for everything the board runs outside itself.
 
 mod core;
+mod restart;
+mod take_over;
 
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -8,6 +10,7 @@ fn main() {
         Some("core") => core::run(&arguments[1..]),
         Some("host") => core::host(),
         Some("relay") => core::relay(&arguments[1..]),
+        Some("version") => println!("{}", orchestration::update::installed().unwrap_or_else(|| "unknown (installed by hand)".into())),
         Some("data-folder") => println!("{}", runtime::data_folder::url().display()),
         Some("login") => finish(host::login().and_then(|()| host::install_service()).and_then(|()| host::first_board())),
         Some("logout") => finish(host::logout()),
@@ -27,6 +30,7 @@ fn main() {
         Some("untrust") => finish(host::untrust(&arguments[1..].concat())),
         Some("service") if arguments.get(1).map(String::as_str) == Some("remove") => finish(host::uninstall_service()),
         Some("service") => finish(host::install_service()),
+        Some("update") => finish(core::update()),
         _ => {
             eprintln!("{}", core::USAGE);
             std::process::exit(2);

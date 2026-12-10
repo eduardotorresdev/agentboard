@@ -20,4 +20,12 @@ struct MacBuildFetchTests {
         #expect(written == ["/host/worktree/.build-mac/s1/App.ipa": Data("ipa".utf8)])
         #expect(fetched.artifacts?.map(\.path) == ["/host/worktree/.build-mac/s1/App.ipa", mac.path + "/App.xcarchive"])
     }
+
+    @Test @MainActor func statusShowsOnlyTheEndOfAHugeLog() {
+        let lines = (0..<200).map { "line \($0) " + String(repeating: "x", count: 300) }
+        let shown = MacBuildTools.tail(lines)
+        #expect(shown.count == MacBuildTools.statusCharacters + 1)
+        #expect(shown.hasPrefix("…") && shown.hasSuffix(lines.last!))
+        #expect(MacBuildTools.tail(["a", "b"]) == "a\nb")
+    }
 }

@@ -918,6 +918,9 @@ struct WorktreesView: View {
                             }
                         }
                     }
+                    if busy, let line = link.makingLine {
+                        Text(line).font(Theme.Font.caption.monospaced()).foregroundStyle(Theme.inkMuted).lineLimit(1).truncationMode(.middle)
+                    }
                     Text("WORKTREES").font(Theme.Font.eyebrow).tracking(Theme.Font.eyebrowTracking).foregroundStyle(Theme.inkMuted).padding(.top, 8)
                     ForEach(worktrees) { worktree in
                         NavigationLink(value: worktree) {

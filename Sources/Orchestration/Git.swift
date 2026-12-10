@@ -8,11 +8,23 @@ package struct Worktree: Identifiable, Hashable {
     package let branch: String?
     /// The host it lives on (see docs/hosts.md), where `path` is; nil is this Mac.
     package var host: UUID?
+    /// Made by the app, so locked with `Git.lockReason`: a workspace. Agents' own worktrees aren't.
+    package var isWorkspace: Bool
 
-    package init(path: String, branch: String?, host: UUID? = nil) {
+    package init(path: String, branch: String?, host: UUID? = nil, isWorkspace: Bool = false) {
         self.path = path
         self.branch = branch
         self.host = host
+        self.isWorkspace = isWorkspace
+    }
+
+    // Not `isWorkspace`: a selection restored without it is still the same worktree.
+    package static func == (lhs: Worktree, rhs: Worktree) -> Bool {
+        (lhs.path, lhs.branch, lhs.host) == (rhs.path, rhs.branch, rhs.host)
+    }
+
+    package func hash(into hasher: inout Hasher) {
+        hasher.combine(path); hasher.combine(branch); hasher.combine(host)
     }
 
     package var name: String { URL(fileURLWithPath: path).lastPathComponent }
@@ -92,16 +104,19 @@ package enum Git {
         for block in output.components(separatedBy: "\n\n") {
             var worktreePath: String?
             var branch: String?
+            var isWorkspace = false
             for line in block.split(separator: "\n") {
                 if line.hasPrefix("worktree ") {
                     worktreePath = String(line.dropFirst("worktree ".count))
                 } else if line.hasPrefix("branch ") {
                     branch = String(line.dropFirst("branch ".count))
                         .replacingOccurrences(of: "refs/heads/", with: "")
+                } else if line == "locked \(lockReason)" {
+                    isWorkspace = true
                 }
             }
             if let worktreePath {
-                result.append(Worktree(path: worktreePath, branch: branch))
+                result.append(Worktree(path: worktreePath, branch: branch, isWorkspace: isWorkspace))
             }
         }
         return result
@@ -453,4 +468,60 @@ private final class Collected: @unchecked Sendable {
     private var _output = Data(), _errors = Data()
     var output: Data { get { lock.withLock { _output } } set { lock.withLock { _output = newValue } } }
     var errors: Data { get { lock.withLock { _errors } } set { lock.withLock { _errors = newValue } } }
+}
+
+/// Helpers the app runs on this Mac: names for branches and folders, file states, the login PATH.
+extension Git {
+    /// "Fix the Login redirect!" → "fix-the-login-redirect"; other scripts are transliterated
+    /// ("Исправить вход" → "ispravit-vhod"). Empty when nothing usable is left (emoji only).
+    package static func slug(_ name: String) -> String {
+        let latin = name.applyingTransform(StringTransform("Any-Latin; Latin-ASCII; Lower"), reverse: false) ?? name.lowercased()
+        var slug = ""
+        // Whole words only, up to 60 characters.
+        for word in latin.split(whereSeparator: { !($0.isASCII && ($0.isLetter || $0.isNumber)) }) {
+            let next = slug.isEmpty ? String(word) : slug + "-" + word
+            if next.count > 60 { return slug.isEmpty ? String(word.prefix(60)) : slug }
+            slug = next
+        }
+        return slug
+    }
+
+    /// `git.status`'s `files`: each changed file by its state (see `IntentResult.files`).
+    package static func fileStates(in worktree: String) -> [String: String] {
+        let output = (try? Git.run(["-C", worktree, "--no-optional-locks", "status", "--porcelain", "-uall"], cancellable: false)) ?? ""
+        var states: [String: String] = [:]
+        for line in output.split(separator: "\n") where line.count > 3 {
+            let code = line.prefix(2)
+            var path = String(line.dropFirst(3))
+            if let arrow = path.range(of: " -> ") { path = String(path[arrow.upperBound...]) }
+            if path.hasPrefix("\""), path.hasSuffix("\""), path.count > 1 { path = String(path.dropFirst().dropLast()) }
+            states[path] = code == "??" ? "U" : code.contains("D") ? "D" : code.contains("A") ? "A" : "M"
+        }
+        return states
+    }
+
+    /// GUI apps get a minimal PATH; ask the user's interactive login shell for the real one
+    /// so tools installed through shell config (like ~/.local/bin) are found.
+    public static func loginShellPath() -> String {
+        #if !os(macOS)
+        return ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
+        #else
+        let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
+        let process = Process()
+        let pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: shell)
+        process.arguments = ["-l", "-i", "-c", "printf '\\n%s' \"$PATH\""]
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        let fallback = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
+        guard (try? process.run()) != nil else { return fallback }
+        // Shell config can block (prompts, tmux auto-attach); never wait more than a few seconds.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 5) { if process.isRunning { process.terminate() } }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        let path = String(decoding: data, as: UTF8.self).split(separator: "\n").last.map(String.init)
+        return path?.isEmpty == false ? path! : fallback
+        #endif
+    }
 }

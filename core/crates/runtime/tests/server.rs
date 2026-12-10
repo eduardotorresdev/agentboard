@@ -336,7 +336,7 @@ fn attaching_under_load_never_misses_or_repeats_a_byte() {
     let id = Uuid::new();
     let starter = Board::open(&core.path);
     // Colors, wrapping lines, tabs and more lines than the scrollback keeps.
-    starter.start(id, "i=0; while [ $i -lt 12000 ]; do printf '\\033[3%dm line %d\\033[0m\\tthe quick brown fox jumps over the lazy dog\\n' $((i % 8)) $i; i=$((i + 1)); done; printf 'finished\\n'; read line", 60, 20);
+    starter.start(id, "i=0; while [ $i -lt 12000 ]; do printf '\\033[3%dm line %d\\033[0m\\tthe quick brown fox jumps over the lazy dog\\n' $((i % 8)) $i; i=$((i + 1)); done; printf 'finished'; read line", 60, 20);
     let seed = u64::from_le_bytes(Uuid::new().as_bytes()[..8].try_into().unwrap());
     let attaching: Vec<_> = (0..20u64)
         .map(|client| {
@@ -358,7 +358,8 @@ fn attaching_under_load_never_misses_or_repeats_a_byte() {
     first.until_shows(&starter, "finished");
     let mirrors: Vec<_> = attaching.into_iter().map(|thread| thread.join().unwrap()).collect();
     // Everything the program printed is parsed by now (it waits on `read`), so the core's
-    // terminal is final; so is each mirror's, "finished" being the last output.
+    // terminal is final; so is each mirror's, "finished" being the last output (no newline
+    // after it, which could come in a later read than the word).
     let expected = core.snapshot(id);
     assert_eq!(first.terminal.snapshot(), expected, "the board that started it");
     let mut mid_stream = 0;
@@ -746,4 +747,24 @@ fn a_keystroke_echoes_through_the_core_in_well_under_a_frame() {
     println!("keystroke echo through the core: median {median:?}, p95 {p95:?}, max {worst:?} ({} keys)", latencies.len());
     assert!(p95 < Duration::from_millis(20), "median {median:?}, p95 {p95:?}");
     board.request(&CoreRequest::Close { id, grace: None });
+}
+
+/// A board on protocol 12 that never comes back is forgotten from a timer, which already holds
+/// the service: telling the service from there took it a second time and killed the core.
+#[test]
+fn a_board_that_never_resumes_is_forgotten_and_the_core_lives_on() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let service_log = log.clone();
+    let core = Fixture::with(60.0, move |handle| Recorder { handle, log: service_log, connected: Vec::new() });
+    core.handle.post(|_, server| server.resume_window = Duration::from_millis(100));
+
+    let board = Board::connect(&core.path);
+    board.request(&CoreRequest::Hello { version: 13, oldest: Some(12), answers_questions: None, resume: None });
+    let CoreEvent::Welcome { .. } = board.event() else { panic!() };
+    board.socket.close();
+    wait_until("the board forgotten", || log.lock().unwrap().iter().any(|line| line == "disconnected 1"));
+
+    let (sender, boards) = channel();
+    core.handle.post(move |service, server| sender.send((service.connected.len(), server.boards().len())).unwrap());
+    assert_eq!(boards.recv_timeout(TIMEOUT).unwrap(), (0, 0));
 }

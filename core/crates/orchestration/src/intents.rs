@@ -10,7 +10,7 @@ use runtime::Data;
 
 use crate::board_protocol::{IntentArgs, IntentEntry, IntentError, IntentProgress, IntentResult, IntentWorktree};
 use crate::image_card::ImageFiles;
-use crate::projects::{git, make_worktree, refs, start, worktree_location, Start};
+use crate::projects::{git, make_worktree, LOCK_REASON, refs, start, worktree_location, Start};
 
 /// The most `fs.read` answers with at once, until `bulk` streams it (docs/bus.md, step 3).
 pub const READ_LIMIT: i64 = 16 * 1024 * 1024;
@@ -69,7 +69,7 @@ pub fn perform_with(intent: &str, args: &IntentArgs, home: &Path, data_folder: &
             remove.extend(["--", worktree.as_str()]);
             if let Err(error) = git(Some(&repository), &remove) {
                 if unlocked {
-                    let _ = git(Some(&repository), &["worktree", "lock", "--reason", "kept by the board; remove it from the sidebar", "--", worktree]);
+                    let _ = git(Some(&repository), &["worktree", "lock", "--reason", LOCK_REASON, "--", worktree]);
                 }
                 return Err(failed(error));
             }
@@ -206,7 +206,8 @@ fn find(args: &IntentArgs, home: &Path, making: bool, progress: &dyn Fn(IntentPr
         std::fs::create_dir_all(parent).map_err(|error| failed(error.to_string()))?;
     }
     progress(IntentProgress { step: "cloning".into(), share: None, line: None });
-    git(None, &["clone", "--", origin, &text(&clone)]).map_err(failed)?;
+    // git's own progress lines ride on the step, so a board can show them as Swift's clone does.
+    crate::projects::clone_repository(origin, &clone, &|line| progress(IntentProgress { step: "cloning".into(), share: None, line: Some(line.to_string()) })).map_err(failed)?;
     Ok(Some(clone))
 }
 
@@ -253,15 +254,18 @@ fn worktrees(repository: &Path) -> Option<Vec<IntentWorktree>> {
     for block in output.split("\n\n") {
         let mut path = None;
         let mut branch = None;
+        let mut workspace = false;
         for line in block.lines() {
             if let Some(rest) = line.strip_prefix("worktree ") {
                 path = Some(rest.to_string());
             } else if let Some(rest) = line.strip_prefix("branch ") {
                 branch = Some(rest.trim_start_matches("refs/heads/").to_string());
+            } else if line.strip_prefix("locked ") == Some(LOCK_REASON) {
+                workspace = true;
             }
         }
         if let Some(path) = path {
-            listed.push(IntentWorktree { path, branch });
+            listed.push(IntentWorktree { path, branch, workspace });
         }
     }
     Some(listed)
@@ -344,13 +348,17 @@ pub fn check(name: &str, given: Option<&str>, repository: &Path) -> IntentResult
     answer(&base, Start::New, Some("tooMany"), None)
 }
 
+/// `name` as ASCII; symbols and emoji are dropped (deunicode would spell them out, ICU leaves them to the slug's filter).
+fn ascii_of(name: &str) -> String {
+    name.chars().map(|c| if c.is_alphanumeric() { deunicode::deunicode_char(c).unwrap_or(" ") } else { " " }).collect()
+}
+
 /// A slug of `name` for a core without the board's: lower-case ASCII letters and digits, words
-/// joined by dashes, up to 60 characters.
-/// shortcut: no transliteration (Swift uses ICU); the board sends its own slug in `branch`, so
-/// this only runs for a board that doesn't.
+/// joined by dashes, up to 60 characters. Accents and other scripts are transliterated first
+/// (Swift: ICU `Any-Latin; Latin-ASCII`).
 pub fn slug(name: &str) -> String {
     let mut slug = String::new();
-    for word in name.to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|word| !word.is_empty()) {
+    for word in ascii_of(name).to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|word| !word.is_empty()) {
         let next = if slug.is_empty() { word.to_string() } else { format!("{slug}-{word}") };
         if next.len() > 60 {
             return if slug.is_empty() { word.chars().take(60).collect() } else { slug };
@@ -472,6 +480,11 @@ mod tests {
         assert!(Path::new(&path).join(".git").exists());
         let listed = perform("worktree.list", &args(&repository), &root, &data).unwrap().worktrees.unwrap();
         assert_eq!(listed.iter().map(|each| each.branch.clone().unwrap_or_default()).collect::<Vec<_>>(), ["main", "fix-login"]);
+        // The app's worktree is a workspace; the checkout and an agent's plain `git worktree add` aren't.
+        git(Some(&repository), &["worktree", "add", "-b", "agent-own", "--", &text(&root.join("agent-own")), "main"]).unwrap();
+        let listed = perform("worktree.list", &args(&repository), &root, &data).unwrap().worktrees.unwrap();
+        let workspaces: Vec<_> = listed.iter().filter(|each| each.workspace).filter_map(|each| each.branch.as_deref()).collect();
+        assert_eq!((listed.len(), workspaces), (3, vec!["fix-login"]));
         // The branch is open in the worktree just made.
         let checked = perform("worktree.check", &IntentArgs { name: Some("fix-login".into()), ..args(&repository) }, &root, &data).unwrap();
         assert_eq!((checked.problem.as_deref(), checked.start.as_deref()), (Some("open"), Some("existing")));
@@ -554,7 +567,13 @@ mod tests {
         let origin = text(&repository);
         let other = IntentArgs { project: Some("/elsewhere/shop".into()), origin: Some(origin), ..Default::default() };
         let steps = std::cell::RefCell::new(vec![]);
-        let heard = |progress: IntentProgress| steps.borrow_mut().push(progress.step);
+        // A step once in the order taken: cloning repeats with each of git's lines.
+        let heard = |progress: IntentProgress| {
+            let mut steps = steps.borrow_mut();
+            if steps.last() != Some(&progress.step) {
+                steps.push(progress.step);
+            }
+        };
         perform_with("worktree.create", &IntentArgs { branch: Some("one".into()), ..other.clone() }, &home, &root, &heard).unwrap();
         assert_eq!(*steps.borrow(), ["cloning", "fetching"]);
         steps.borrow_mut().clear();
@@ -591,5 +610,11 @@ mod tests {
         // `printf github.com/me/shop | shasum -a 256`, first eight digits.
         assert_eq!(short_hash("github.com/me/shop"), "117a7de5");
         assert_eq!(slug("Fix the Login, now!"), "fix-the-login-now");
+        assert_eq!(slug("Corrigir ação"), "corrigir-acao");
+        assert_eq!(slug("Maçã São João"), "maca-sao-joao");
+        assert_eq!(slug("El niño"), "el-nino");
+        assert_eq!(slug("fix 🚀 login"), "fix-login");
+        assert_eq!(slug("日本語"), "ri-ben-yu");
+        assert_eq!(slug("!!!"), "");
     }
 }

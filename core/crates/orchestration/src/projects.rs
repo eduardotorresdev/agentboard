@@ -4,7 +4,12 @@
 //! names stays inside the projects folder, and clones come only from https or ssh.
 
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::collections::HashMap;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// What a create made, or why it didn't.
 pub type Created = Result<PathBuf, String>;
@@ -84,6 +89,11 @@ pub fn inside(projects: &Path, path: &Path) -> Result<PathBuf, String> {
 /// finds the name free; one that was there is never touched. If only the first commit fails
 /// (commit signing that can't run here, say), the repository stays and the error says so.
 pub fn create_project(projects: &Path, name: Option<&str>, clone: Option<&str>) -> Created {
+    create_project_with(projects, name, clone, &|_| {})
+}
+
+/// `create_project`, telling `progress` each of git's lines while it clones.
+pub fn create_project_with(projects: &Path, name: Option<&str>, clone: Option<&str>, progress: &dyn Fn(&str)) -> Created {
     if let Some(url) = clone {
         check_clone_url(url)?;
     }
@@ -103,7 +113,7 @@ pub fn create_project(projects: &Path, name: Option<&str>, clone: Option<&str>) 
         Err(error)
     };
     if let Some(url) = clone {
-        if let Err(error) = git(None, &["clone", "--", url, &destination.to_string_lossy()]) {
+        if let Err(error) = clone_repository(url, &destination, progress) {
             return undo(error);
         }
         return Ok(destination);
@@ -167,8 +177,15 @@ pub fn create_worktree(projects: &Path, repository: &Path, branch: &str) -> Crea
 /// `create_worktree` in any repository: a new branch starts from `base` (else HEAD), as origin
 /// has it when `from_origin` (a clone that is fetched, never pulled). With the path comes a
 /// warning when the worktree was made but a later step (a post-checkout hook) failed.
+/// Why the app locks the worktrees it makes. The lock lives in git, so any core tells a
+/// workspace from an agent's own worktree by it (`IntentWorktree::workspace`).
+pub const LOCK_REASON: &str = "kept by the board; remove it from the sidebar";
+
 pub fn make_worktree(repository: &Path, branch: &str, base: Option<&str>, from_origin: bool) -> Result<(PathBuf, Option<String>), String> {
     let repository = repository.to_path_buf();
+    // One create at a time per repository, as `Git.creationLock` does.
+    let lock = creation_lock(&repository);
+    let _creating = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let location = worktree_location(&repository, branch);
     if location.exists() {
         return Err(format!("{} already exists.", location.display()));
@@ -197,17 +214,17 @@ pub fn make_worktree(repository: &Path, branch: &str, base: Option<&str>, from_o
                 let head = if from_origin {
                     base.and_then(|base| at(format!("refs/remotes/origin/{base}")))
                         .or_else(|| at("refs/remotes/origin/HEAD".into()))
-                        .ok_or_else(|| format!("origin has no branch to start {branch} from. Push one, then try again."))?
+                        .ok_or_else(|| crate::l10n::l("origin has no branch to start %@ from. Push one, then try again.", &[&branch]))?
                 } else {
                     base.and_then(|base| at(format!("refs/heads/{base}")))
                         .or_else(|| at("HEAD".into()))
-                        .ok_or_else(|| "The repository has no commits yet. Make a first commit, then add worktrees.".to_string())?
+                        .ok_or_else(|| crate::l10n::l("The repository has no commits yet. Make a first commit, then add worktrees.", &[]))?
                 };
                 make_branch(head, &mut made_branch)?;
             }
         }
         // Locked as Swift does (`Git.lockReason`): a prune where the folder can't be seen keeps it.
-        git(Some(&repository), &["worktree", "add", "--lock", "--reason", "kept by the board; remove it from the sidebar", "--", &location.to_string_lossy(), branch])
+        git(Some(&repository), &["worktree", "add", "--lock", "--reason", LOCK_REASON, "--", &location.to_string_lossy(), branch])
     })();
     // A worktree in place when a later step failed (a post-checkout hook) is usable: kept, as Swift does.
     let error = match result {
@@ -225,31 +242,181 @@ pub fn make_worktree(repository: &Path, branch: &str, base: Option<&str>, from_o
     }
     if let Some(commit) = made_branch {
         if git(Some(&repository), &["update-ref", "-d", &format!("refs/heads/{branch}"), &commit]).is_err() && !refs(&repository, &format!("refs/heads/{branch}")).is_empty() {
-            left.push(format!("the branch {branch}"));
+            left.push(crate::l10n::l("the branch %@", &[&branch]));
         }
     }
     if left.is_empty() {
         Err(error)
     } else {
-        Err(format!("{error}\nLeft in place: {}.", left.join(", ")))
+        Err(format!("{error}\n{}", crate::l10n::l("Left in place: %@.", &[&left.join(", ")])))
     }
+}
+
+fn creation_lock(repository: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: Mutex<Option<HashMap<PathBuf, Arc<Mutex<()>>>>> = Mutex::new(None);
+    let key = std::fs::canonicalize(repository).unwrap_or_else(|_| repository.to_path_buf());
+    LOCKS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_or_insert_with(HashMap::new).entry(key).or_default().clone()
 }
 
 pub(crate) fn refs(repository: &Path, pattern: &str) -> Vec<String> {
     git(Some(repository), &["for-each-ref", "--format=%(refname)", pattern]).map(|out| out.lines().map(str::to_string).collect()).unwrap_or_default()
 }
 
-/// Runs git (in `directory` when given): its output, trimmed, or its last error line.
+/// Runs git (in `directory` when given): its output, trimmed, or what it wrote to stderr (all
+/// of it, as `Git.run` keeps). Stops git after `GIT_TIMEOUT`.
 pub(crate) fn git(directory: Option<&Path>, arguments: &[&str]) -> Result<String, String> {
-    let mut command = Command::new("git");
-    if let Some(directory) = directory {
-        command.arg("-C").arg(directory);
+    let directory = directory.map(|directory| directory.to_string_lossy().into_owned());
+    let mut all: Vec<&str> = Vec::new();
+    if let Some(directory) = &directory {
+        all.extend(["-C", directory]);
     }
-    // Never asks for a password on a terminal nobody sees: a clone that needs one fails.
-    let output = command.args(arguments).env("GIT_TERMINAL_PROMPT", "0").stdin(std::process::Stdio::null()).output().map_err(|error| format!("git didn't run: {error}"))?;
-    if output.status.success() {
-        return Ok(String::from_utf8_lossy(&output.stdout).trim().to_string());
+    all.extend(arguments);
+    let (ok, output, errors) = run_git(&all, GIT_TIMEOUT, |_| {})?;
+    if ok { Ok(output.trim().to_string()) } else { Err(failure_message(&errors, &all)) }
+}
+
+/// As `Git.run`'s `timeout` default.
+const GIT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// `path` with the usual tool folders appended, never in front, as `Git.searchPath` does: a
+/// core started outside a shell gets only /usr/bin:/bin, and hooks that call git-lfs would fail.
+pub(crate) fn search_path(path: Option<&str>) -> String {
+    let path = path.filter(|path| !path.is_empty()).unwrap_or("/usr/bin:/bin:/usr/sbin:/sbin");
+    let mut folders: Vec<&str> = path.split(':').filter(|folder| !folder.is_empty()).collect();
+    for extra in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        if !folders.contains(&extra) {
+            folders.push(extra);
+        }
     }
-    let errors = String::from_utf8_lossy(&output.stderr);
-    Err(errors.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("git failed.").trim().to_string())
+    folders.join(":")
+}
+
+/// What `Git.run` throws: git's whole stderr, trimmed, else "git <arguments> failed.".
+fn failure_message(errors: &str, arguments: &[&str]) -> String {
+    let message = errors.trim();
+    if message.is_empty() { format!("git {} failed.", arguments.join(" ")) } else { message.to_string() }
+}
+
+/// What a failed `git clone` says, as `LineBuffer.lastError` does: the last "fatal:" or
+/// "error:" line less its "fatal: ", else "git clone failed.".
+fn clone_failure(lines: &[String]) -> String {
+    lines.iter().rev().find(|line| line.starts_with("fatal:") || line.starts_with("error:")).map(|line| line.replace("fatal: ", "")).unwrap_or_else(|| "git clone failed.".into())
+}
+
+/// Runs git with `arguments` (holding any `-C`), reading its output and errors at the same
+/// time so a hook that writes a lot to either can't block it. `on_line` gets each stderr line
+/// as it comes (git rewrites progress with carriage returns). Stops git after `timeout`.
+/// Returns whether it succeeded, its stdout and its stderr.
+fn run_git(arguments: &[&str], timeout: Duration, mut on_line: impl FnMut(&str)) -> Result<(bool, String, String), String> {
+    let path = std::env::var("PATH").ok();
+    let mut child = Command::new("git")
+        .args(arguments)
+        .env("PATH", search_path(path.as_deref()))
+        // Never asks for a password on a terminal nobody sees: a clone that needs one fails.
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("git didn't run: {error}"))?;
+    let (sender, receiver) = channel::<(bool, Vec<u8>)>();
+    let pipes: [(bool, Option<Box<dyn Read + Send>>); 2] = [
+        (false, child.stdout.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>)),
+        (true, child.stderr.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>)),
+    ];
+    let mut open = 0;
+    for (is_errors, pipe) in pipes {
+        let Some(mut pipe) = pipe else { continue };
+        open += 1;
+        let sender = sender.clone();
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            while let Ok(count @ 1..) = pipe.read(&mut chunk) {
+                if sender.send((is_errors, chunk[..count].to_vec())).is_err() {
+                    return;
+                }
+            }
+            // An empty piece says this pipe is done.
+            let _ = sender.send((is_errors, Vec::new()));
+        });
+    }
+    drop(sender);
+    let (mut output, mut errors) = (Vec::new(), Vec::new());
+    let mut take = |(is_errors, chunk): (bool, Vec<u8>)| {
+        if chunk.is_empty() {
+            open -= 1;
+        } else if is_errors {
+            for line in String::from_utf8_lossy(&chunk).split(['\r', '\n']).map(str::trim).filter(|line| !line.is_empty()) {
+                on_line(line);
+            }
+            errors.extend(chunk);
+        } else {
+            output.extend(chunk);
+        }
+        open
+    };
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        while let Ok(message) = receiver.try_recv() {
+            take(message);
+        }
+        if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(crate::l10n::l("git took too long and was stopped.", &[]));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // A hook's leftover child may keep a pipe open; don't wait on it forever.
+    let give_up = Instant::now() + Duration::from_secs(10);
+    while take_open(&mut take, &receiver, give_up) {}
+    Ok((status.success(), String::from_utf8_lossy(&output).into_owned(), String::from_utf8_lossy(&errors).into_owned()))
+}
+
+/// Takes one more piece within the wait; false when every pipe is done or the wait is over.
+fn take_open(take: &mut impl FnMut((bool, Vec<u8>)) -> usize, receiver: &Receiver<(bool, Vec<u8>)>, give_up: Instant) -> bool {
+    match receiver.recv_timeout(give_up.saturating_duration_since(Instant::now())) {
+        Ok(message) => take(message) > 0,
+        Err(_) => false,
+    }
+}
+
+/// Clones `url` into `destination`, telling `progress` each of git's progress lines, as `Git.clone` does.
+pub(crate) fn clone_repository(url: &str, destination: &Path, progress: &dyn Fn(&str)) -> Result<(), String> {
+    let mut lines = Vec::new();
+    let (ok, _, _) = run_git(&["clone", "--progress", "--", url, &destination.to_string_lossy()], GIT_TIMEOUT, |line| {
+        lines.push(line.to_string());
+        progress(line);
+    })?;
+    if ok { Ok(()) } else { Err(clone_failure(&lines)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_gets_the_tool_folders_last_and_once() {
+        assert_eq!(search_path(Some("/usr/bin:/bin")), "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin");
+        assert_eq!(search_path(Some("/usr/local/bin:/usr/bin")), "/usr/local/bin:/usr/bin:/opt/homebrew/bin");
+        assert_eq!(search_path(None), "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin");
+        assert_eq!(search_path(Some("")), search_path(None));
+    }
+
+    #[test]
+    fn failures_keep_all_of_stderr_or_name_the_command() {
+        assert_eq!(failure_message("  warning: x\nfatal: y\n", &["status"]), "warning: x\nfatal: y");
+        assert_eq!(failure_message(" \n", &["-C", "/r", "gc"]), "git -C /r gc failed.");
+    }
+
+    #[test]
+    fn clone_failures_keep_the_last_fatal_or_error_line() {
+        let lines = |text: &[&str]| text.iter().map(|line| line.to_string()).collect::<Vec<_>>();
+        assert_eq!(clone_failure(&lines(&["Cloning into 'x'...", "fatal: repository 'u' not found"])), "repository 'u' not found");
+        assert_eq!(clone_failure(&lines(&["error: first", "error: second", "hint: h"])), "error: second");
+        assert_eq!(clone_failure(&lines(&["Receiving objects: 5%"])), "git clone failed.");
+    }
 }

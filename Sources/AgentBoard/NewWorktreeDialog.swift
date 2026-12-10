@@ -375,7 +375,7 @@ final class WorktreeDraft {
     /// "Fix the Login redirect!" → "fix-the-login-redirect"; other scripts are transliterated
     /// ("Исправить вход" → "ispravit-vhod"). Empty when nothing usable is left (emoji only).
     /// Sent with `worktree.check`, so every core numbers the same slug.
-    nonisolated static func slug(_ name: String) -> String { Intents.slug(name) }
+    nonisolated static func slug(_ name: String) -> String { Git.slug(name) }
 
     /// The repository a worktree folder is made beside: `<repository>-worktrees/<branch>`.
     nonisolated static func home(of check: Check) -> String {

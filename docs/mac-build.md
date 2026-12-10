@@ -32,9 +32,11 @@ agent (host)            host core                  Mac app (board)            Ma
   ◀──────────── reply: exit, diagnostics, artifacts ───────────────────────────
 ```
 
-- The Mac tools are listed by every core and run by the board, exactly like the simulator tools:
-  `core/crates/orchestration/src/mac_build_relay.rs` copies `simulator_relay.rs`
-  (`call` → `turn.relay`). With no Mac board open the call fails with "No Mac is open to build on."
+- The Mac tools are listed by every core and run by the board, like the simulator tools:
+  `core/crates/orchestration/src/mac_build_relay.rs` (`call` → `turn.relay_then`). The source
+  request's git runs on a thread of its own, never the core's, which must keep answering boards.
+  A relayed call goes to the newest board that is connected, never one away waiting to resume
+  while another is there. With no Mac board open the call fails with "No Mac is open to build on."
 - The Mac app handles them in `Sources/AgentBoard/MacBuild/MacBuildTools.swift` (like
   `SimulatorTools.swift`): it checks the settings and the queue, then sends the intents below to
   its own core over the bus.
@@ -53,8 +55,11 @@ agent (host)            host core                  Mac app (board)            Ma
 | `app_store_upload` | `ipa` (an ipa id or a path in the worktree) | build number, processing state |
 | `app_store_submit` | `version`, `build` | review state |
 
-Each call blocks until its stage ends (like `browser_wait`) and streams log lines to the agent's
-card as progress. The agent never sends a command line.
+`mac_build` and `mac_sign` answer as soon as the stage is queued, with the id the host core gave
+it; the stage's result reaches the agent later as a message (the core's `tell`, queued like any
+message until the agent is free). A build outlasts any tool call's clock (an agent's HTTP request
+gives up after about a minute), and the agent needn't poll: `mac_build_status` is only for a look at
+the log meanwhile (its last 8000 characters). The agent never sends a command line.
 
 ## What the host core puts in a source request
 

@@ -8,7 +8,7 @@ runtime = { path = "../runtime" }
 orchestration = { path = "../orchestration" }
 host = { path = "../host" }
 libc.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 terminal = { path = "../terminal" }
-serde_json.workspace = true

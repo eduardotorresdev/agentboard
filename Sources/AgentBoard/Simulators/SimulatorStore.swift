@@ -559,7 +559,7 @@ final class SimulatorStore {
     /// there; its log is read every two seconds for progress. Then opens the cards waiting.
     func installAndroidSDK(for id: UUID) {
         guard let record = record(id), installing[record.host] == nil, let machine = machine(for: record) else { return }
-        guard let url = Bundle.module.url(forResource: "android-sdk", withExtension: "sh"), let script = try? String(contentsOf: url, encoding: .utf8) else { return }
+        guard let url = Bundle.resources.url(forResource: "android-sdk", withExtension: "sh"), let script = try? String(contentsOf: url, encoding: .utf8) else { return }
         let host = record.host
         installing[host] = L("Installing the Android SDK…")
         screens.keys.forEach { onScreenChange?($0) }

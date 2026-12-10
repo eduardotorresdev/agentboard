@@ -3,7 +3,7 @@
 **No development action on AgentBoard interrupts an agent running in it.**
 
 The board is disposable: it can crash, be rebuilt or be replaced, and the agents don't notice.
-The core (`AgentBoardCore`, see `docs/core.md`) is the only process that must stay up, and even
+The core (`agentboard core`, Rust, see `docs/core.md`) is the only process that must stay up, and even
 it can be replaced by a newer build without losing anything.
 
 Starting point: the core spike (branch `spike/core-daemon`). Sessions already live in the core

@@ -119,7 +119,6 @@ final class AgentStore {
     @ObservationIgnored var onGitStatus: ((String, IntentResult) -> Void)?
     /// A core in this process, when the real one couldn't be reached: programs then end with
     /// the board.
-    @ObservationIgnored private var local: InProcessCore?
     /// Sessions that mirror the core's, on the connection they were last attached on.
     /// By the number of the connection (`connection`): a client's address can be reused by the
     /// next one, so it can't tell connections apart.
@@ -216,9 +215,8 @@ final class AgentStore {
     /// Why the host can't be reached, when it is more than being offline (see `HostStores`).
     @ObservationIgnored var downReason: (() -> String?)?
 
-    /// `database`: where a core in this process keeps the cards (the data folder's by default).
-    /// `connect` finds the core (the one next to this executable by default; another in tests).
-    init(database: URL? = nil, connect: (@Sendable () -> Result<CoreClient, CoreClient.Failure>)? = nil,
+    /// `connect` finds the core (the app's own by default; another in tests).
+    init(connect: (@Sendable () -> Result<CoreClient, CoreClient.Failure>)? = nil,
          host: (id: UUID, name: String)? = nil) {
         self.host = host
         if let host { dataFolder = DataFolder.url.appendingPathComponent("hosts/\(host.id.uuidString)", isDirectory: true) }
@@ -226,6 +224,9 @@ final class AgentStore {
         if host != nil {
             // Over the network: quicker to say the host can't be reached.
             link.patience = 2
+            // A host keeps an away board's events this long (the core's Journal::AGE): a line
+            // that won't open meanwhile is the network or a busy host, not a lost session.
+            link.resumeWindow = 300
         }
         link.onConnect = { [weak self] client, state, waiting in self?.connected(client, state.applying(waiting)) }
         link.onEvent = { [weak self] event in self?.received(event) }
@@ -234,10 +235,7 @@ final class AgentStore {
         link.onResumed = { [weak self] _ in self?.resendIntents() }
         link.onIncompatible = { [weak self] core in self?.incompatible(core) }
         Task { [self] in
-            let started = host != nil ? await link.start(retrying: true) : await link.start { [weak self] in
-                self?.local = try? InProcessCore(database: database)
-                return self?.local?.socketPath
-            }
+            let started = await link.start(retrying: host != nil)
             if !started { unavailable() }
         }
     }
@@ -294,22 +292,69 @@ final class AgentStore {
         }
     }
 
-    /// The core next to this executable, launched if it isn't running. `AGENTBOARD_LOCAL=1`
+    /// The core in the app's Helpers/ (`agentboard core`), launched if it isn't running. `AGENTBOARD_LOCAL=1`
     /// skips it, as bench builds do: programs then run in this process and end with it.
     nonisolated private static func connectCore() -> Result<CoreClient, CoreClient.Failure> {
         #if BENCH
         return .failure(.noCore)
         #else
         guard ProcessInfo.processInfo.environment["AGENTBOARD_LOCAL"] != "1", let executable = coreExecutable else { return .failure(.noCore) }
-        let result = CoreClient.open(launching: executable)
+        replaceOlderCore(with: executable)
+        let result = CoreClient.open(launching: executable, arguments: ["core"])
         if case .failure(let failure) = result { NSLog("AgentBoard: no core at \(CoreProtocol.socketPath): \(failure)") }
         return result
         #endif
     }
 
+    /// Hands the running core's agents to this app's core when that one was installed after it
+    /// started: a drag from the dmg or an older app's update.sh replaces the files but leaves the
+    /// old core (Rust or Swift) running. `core --take-over` restarts a Rust one in place.
+    nonisolated private static func replaceOlderCore(with executable: URL) {
+        var file = stat()
+        // ctime, not mtime: a copy keeps the build's mtime but is changed when it lands here.
+        guard stat(executable.path, &file) == 0, let pid = corePeer(), let started = startTime(of: pid),
+              started < file.st_ctimespec.tv_sec else { return }
+        NSLog("AgentBoard: the running core (pid \(pid)) predates this app's; it takes over")
+        let replace = Process()
+        replace.executableURL = executable
+        replace.arguments = ["core", "--take-over"]
+        if (try? replace.run()) != nil { replace.waitUntilExit() }
+    }
+
+    /// The process serving the core's socket, if one answers.
+    nonisolated private static func corePeer() -> pid_t? {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        let path = CoreProtocol.socketPath.utf8CString
+        guard path.count <= MemoryLayout.size(ofValue: address.sun_path) else { return nil }
+        withUnsafeMutableBytes(of: &address.sun_path) { bytes in path.withUnsafeBytes { bytes.copyMemory(from: $0) } }
+        let connected = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        }
+        guard connected == 0 else { return nil }
+        var pid: pid_t = 0
+        var length = socklen_t(MemoryLayout<pid_t>.size)
+        return getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &length) == 0 && pid > 0 ? pid : nil
+    }
+
+    nonisolated private static func startTime(of pid: pid_t) -> Int? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        return proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size ? Int(info.pbi_start_tvsec) : nil
+    }
+
     nonisolated private static var coreExecutable: URL? {
-        let url = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("AgentBoardCore")
-        return url.flatMap { FileManager.default.isExecutableFile(atPath: $0.path) ? $0 : nil }
+        helper.flatMap { FileManager.default.isExecutableFile(atPath: $0.path) ? $0 : nil }
+    }
+
+    /// `agentboard`, the core and host program, as on Linux: in Helpers/ beside MacOS/ (an app's
+    /// Contents/, or .build/ for ./run's builds), apart from the "AgentBoard" executable it would
+    /// be on a case-insensitive disk.
+    nonisolated static var helper: URL? {
+        Bundle.main.executableURL?.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Helpers/agentboard")
     }
 
     /// The core runs a build this one can't talk to. An older one is replaced with this build's,
@@ -330,7 +375,7 @@ final class AgentStore {
         Task.detached(priority: .userInitiated) {
             let replace = Process()
             replace.executableURL = executable
-            replace.arguments = ["--take-over"]
+            replace.arguments = ["core", "--take-over"]
             let replaced = (try? replace.run()).map { replace.waitUntilExit(); return replace.terminationStatus == 0 } ?? false
             guard !replaced else { return }
             await MainActor.run {

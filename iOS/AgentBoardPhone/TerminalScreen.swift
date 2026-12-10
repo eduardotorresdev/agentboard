@@ -1,5 +1,4 @@
 import AgentRuntime
-import CryptoKit
 import PhotosUI
 import SwiftUI
 import TerminalCore
@@ -194,16 +193,10 @@ struct TerminalPage: View {
             link.composerNotices[card.id] = "Couldn't attach the picture."
             return
         }
-        let digest = SHA256.hash(data: data).prefix(8).map { String(format: "%02x", $0) }.joined()
         let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
-        guard let ran = await link.run("agentboard", ["data-folder"]), ran.status == 0 else {
-            link.composerNotices[card.id] = "Couldn't attach the picture."
-            return
-        }
-        let folder = String(decoding: ran.output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        let path = (folder as NSString).appendingPathComponent("attachments/\(digest)-picture.\(ext)")
+        let path: String
         do {
-            _ = try await link.ask("fs.write", ["path": path, "data": data.base64EncodedString()])
+            path = try await link.uploadAttachment(data, named: "picture.\(ext)")
         } catch {
             link.composerNotices[card.id] = "Couldn't attach the picture: \(error.localizedDescription)"
             return

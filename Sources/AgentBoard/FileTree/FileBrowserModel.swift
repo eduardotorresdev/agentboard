@@ -172,7 +172,7 @@ final class FileBrowserModel {
             if let host {
                 states = (try? await host()?.ask("git.status", IntentArgs(worktree: root, files: true)))?.files ?? [:]
             } else {
-                states = await Task.detached { Intents.fileStates(in: root) }.value
+                states = await Task.detached { Git.fileStates(in: root) }.value
             }
             var status: [String: Character] = [:]
             for (path, state) in states {

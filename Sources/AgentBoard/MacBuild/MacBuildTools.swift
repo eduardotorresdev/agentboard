@@ -33,7 +33,8 @@ final class MacBuildTools {
         case "mac_build", "mac_sign":
             let sign = name == "mac_sign"
             if let refusal = MacBuildSettings.load().refusal(sign: sign, remote: agents.host != nil) { return .error(refusal) }
-            let id = UUID().uuidString.lowercased()
+            // The core names the stage (it tells the caller the result under that id); an older core doesn't.
+            let id = text("id") ?? UUID().uuidString.lowercased()
             let args: IntentArgs
             let lane: MacBuildQueue.Lane
             if sign {
@@ -136,7 +137,16 @@ final class MacBuildTools {
         guard let id = id ?? queue.ids(of: caller).first else { return .text("Nothing of yours is queued or running.") }
         if let position = queue.position(of: id) { return .text("\(id): waiting, number \(position) in the queue.") }
         guard let entry = queue.entry(id) else { return .error("No build “\(id)” is queued or running.") }
-        return .text("\(id): running.\n" + entry.log.suffix(MacBuildQueue.logLines).joined(separator: "\n"))
+        return .text("\(id): running.\n" + Self.tail(entry.log.suffix(MacBuildQueue.logLines)))
+    }
+
+    /// Characters of log `mac_build_status` shows at most: xcodebuild's lines run to thousands each.
+    static let statusCharacters = 8000
+
+    /// The end of `lines`, joined, at most `statusCharacters` long.
+    static func tail<Lines: Collection<String>>(_ lines: Lines) -> String {
+        let joined = lines.joined(separator: "\n")
+        return joined.count <= statusCharacters ? joined : "…" + joined.suffix(statusCharacters)
     }
 
     /// The core's answer as JSON, with the id the later stages take it by.

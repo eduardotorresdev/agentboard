@@ -280,7 +280,7 @@ private func names(_ manifest: Vault.Manifest, _ section: String = "mcp") -> [St
         var asked: [String] = []
     }
     let host = Host(), held = Writer.key.base64EncodedString()
-    let hosts = HostStores(local: AgentStore(database: file.deletingLastPathComponent().appendingPathComponent("cards.sqlite"), connect: { .failure(.noCore) }),
+    let hosts = HostStores(local: AgentStore(connect: { .failure(.noCore) }),
                            account: account, open: { _, carrying in
         guard case .vault = carrying else { return .failed }
         var pair: [Int32] = [0, 0]

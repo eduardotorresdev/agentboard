@@ -387,6 +387,9 @@ pub struct IntentWorktree {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// Made by the app (locked with `LOCK_REASON`), so a workspace; agents' own worktrees aren't.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workspace: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

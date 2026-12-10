@@ -2,30 +2,6 @@ import Foundation
 import Testing
 import Connections
 
-/// A board element made from its description in `mcp.json`.
-@MainActor
-private class SampleElement: BoardElement {
-    let id: UUID
-    let name: String
-    let kind: ElementKind
-    let detail: String?
-    let unavailableReason: String?
-    let queueNote: String?
-
-    init(_ sample: [String: Any]) {
-        id = UUID(uuidString: sample["id"] as! String)!
-        name = sample["name"] as! String
-        kind = ElementKind(rawValue: sample["kind"] as! String)
-        detail = sample["detail"] as? String
-        unavailableReason = sample["unavailable"] as? String
-        queueNote = sample["queueNote"] as? String
-    }
-}
-
-private final class SampleEndpoint: SampleElement, MessageEndpoint {
-    func receive(_ message: Message, from sender: any BoardElement) {}
-}
-
 /// Writes the JSON of this module's wire types to `core/fixtures/connections`, where the Rust
 /// core's tests check that it decodes and encodes them the same way (docs/hosts.md).
 @MainActor
@@ -51,78 +27,6 @@ struct ConnectionsFixtures {
         try write([drawn, routed, half], "connections")
         try write(Message(id: ids[0], from: ids[1], to: ids[2], text: "Run the tests:\n“all” of them, please/thanks ✅",
                           date: Date(timeIntervalSinceReferenceDate: 784_111_222.5)), "message")
-
-        // The token an agent launched by this core authenticates with: the Rust core must derive the same.
-        let secret = Data((0..<32).map { UInt8($0 * 7 + 3) })
-        let token: [String: Any] = [
-            "secret": secret.map { Int($0) },
-            "element": ids[0].uuidString,
-            "token": ToolServer(catalog: ToolCatalog([]), secret: secret).token(for: ids[0]),
-        ]
-        try JSONSerialization.data(withJSONObject: token, options: [.sortedKeys, .prettyPrinted])
-            .write(to: folder.appendingPathComponent("token.json"))
-    }
-
-    /// What agents read: the server's instructions, the tools as listed, and what calls answer,
-    /// for a board described in the same file, so the Rust core can set it up and compare.
-    @Test func writesToolAnswers() async throws {
-        let ids = Self.ids.map(\.uuidString)
-        let elements: [[String: Any]] = [
-            ["id": ids[0], "name": "Claude", "kind": "agent", "endpoint": true],
-            ["id": ids[1], "name": "Claude 2", "kind": "agent", "endpoint": true, "unavailable": "it exited"],
-            ["id": ids[2], "name": "Dev server", "kind": "runner", "endpoint": false, "detail": "runs `npm run dev`"],
-            ["id": ids[3], "name": "Notes", "kind": "postit", "endpoint": false, "detail": "shown to connected callers only"],
-            ["id": ids[4], "name": "Busy", "kind": "agent", "endpoint": true, "queueNote": "it goes in after the messages before it"],
-            ["id": ids[5], "name": "Coder", "kind": "agent", "endpoint": true, "detail": "two\nlines"],
-            ["id": ids[6], "name": "Loner", "kind": "agent", "endpoint": true],
-        ]
-        let connections = [[ids[0], ids[1]], [ids[2], ids[0]], [ids[0], ids[4]], [ids[5], ids[0]]]
-        let bus = MessageBus()
-        for sample in elements {
-            bus.register(sample["endpoint"] as? Bool == true ? SampleEndpoint(sample) : SampleElement(sample))
-        }
-        for line in connections { bus.connect(UUID(uuidString: line[0])!, UUID(uuidString: line[1])!) }
-        let catalog = ToolCatalog([MessagingTools(bus: bus)])
-
-        func call(_ name: String, _ arguments: [String: Any] = [:]) -> [String: Any] {
-            ["jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": ["name": name, "arguments": arguments]]
-        }
-        func send(_ to: String, _ message: String = "Run the tests") -> [String: Any] {
-            call("send_message", ["to": to, "message": message])
-        }
-        let (me, loner, nobody) = (ids[0], ids[6], ids[7])
-        let requests: [(String, [String: Any])] = [
-            (me, ["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": "2025-03-26"]]),
-            (nobody, ["jsonrpc": "2.0", "id": "a", "method": "initialize"]),
-            (me, ["jsonrpc": "2.0", "id": 2, "method": "ping"]),
-            (me, ["jsonrpc": "2.0", "id": 3, "method": "tools/list"]),
-            (me, ["jsonrpc": "2.0", "id": 4, "method": "resources/list"]),
-            (me, ["jsonrpc": "2.0", "method": "notifications/initialized"]),
-            (me, call("list_peers")),
-            (loner, call("list_peers")),
-            (nobody, call("list_peers")),
-            (me, send("coder")),
-            (me, send("“Coder”")),
-            (me, send(ids[5].lowercased())),
-            (me, send("Busy")),
-            (me, send("Claude 2")),
-            (me, send("Dev server")),
-            (me, send("Notes")),
-            (me, send("Coder", " \n ")),
-            (loner, send("Claude")),
-            (nobody, send("Claude")),
-            (me, call("nope")),
-        ]
-        var exchanges: [[String: Any]] = []
-        for (caller, request) in requests {
-            let answer = await catalog.respond(to: try JSONSerialization.data(withJSONObject: request), caller: UUID(uuidString: caller)!)
-            exchanges.append(["caller": caller, "request": request, "response": try answer.map { try JSONSerialization.jsonObject(with: $0) } ?? NSNull()])
-        }
-        let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("core/fixtures/connections")
-        try JSONSerialization.data(withJSONObject: ["elements": elements, "connections": connections, "exchanges": exchanges],
-                                   options: [.sortedKeys, .prettyPrinted])
-            .write(to: folder.appendingPathComponent("mcp.json"))
     }
 
     /// Names as `BoardName` cleans them: the Rust core must cut and keep the same characters.

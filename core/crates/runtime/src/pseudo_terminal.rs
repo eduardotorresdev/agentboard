@@ -31,7 +31,9 @@ pub fn isolate_programs() {
 
 /// `own` is `/proc/self/cgroup`: `0::/<path>` on cgroup v2.
 fn split_cgroup(own: &str, root: &Path) -> Option<PathBuf> {
-    let base = root.join(own.lines().find_map(|line| line.strip_prefix("0::/"))?);
+    let own = own.lines().find_map(|line| line.strip_prefix("0::/"))?;
+    // A core exec'd in place is already in the `core` it made: its base is the one above.
+    let base = root.join(own.strip_suffix("/core").unwrap_or(own));
     let _ = std::fs::create_dir(base.join("core"));
     std::fs::write(base.join("core/cgroup.procs"), "0").ok()?;
     // Per-program memory figures are what the OOM daemon picks by.
@@ -83,6 +85,7 @@ impl PseudoTerminal {
             wake_read,
             wake: wake.clone(),
             exited: Arc::new(AtomicBool::new(false)),
+            orphan: Arc::new(AtomicBool::new(false)),
             disconnected: false,
             master: None,
             pid: 0,
@@ -200,6 +203,8 @@ fn wake(fd: &OwnedFd) {
 const HEAVY_READ: usize = 1024;
 #[cfg(not(target_vendor = "apple"))]
 const HEAVY_READ: usize = 4096;
+/// What `on_exit` gets for a program that wasn't this process's child: its status is lost.
+pub const UNKNOWN_EXIT: i32 = -1;
 /// The most read in one turn before commands (input, signals) get theirs.
 const READ_TURN: usize = 1024 * 1024;
 
@@ -209,6 +214,8 @@ struct Worker {
     wake: Arc<OwnedFd>,
     /// Set by the thread that waits for the program to exit.
     exited: Arc<AtomicBool>,
+    /// The program isn't this process's child (it was adopted): there is no wait status to read.
+    orphan: Arc<AtomicBool>,
     /// The `PseudoTerminal` was dropped: no more commands come.
     disconnected: bool,
     master: Option<OwnedFd>,
@@ -432,7 +439,8 @@ impl Worker {
         self.reading = true;
         self.paused_until = None;
         self.exited = Arc::new(AtomicBool::new(false));
-        let (exited, wake_fd) = (self.exited.clone(), self.wake.clone());
+        self.orphan = Arc::new(AtomicBool::new(false));
+        let (exited, orphan, wake_fd) = (self.exited.clone(), self.orphan.clone(), self.wake.clone());
         // Waits for the exit without reaping: the pid stays the program's until this thread
         // reaps it, so a signal sent meanwhile can't reach another process.
         let waiter = std::thread::Builder::new().name("agentboard.exit".into()).stack_size(64 * 1024).spawn(move || {
@@ -442,8 +450,19 @@ impl Worker {
                     let mut info: libc::siginfo_t = std::mem::zeroed();
                     libc::waitid(libc::P_PID, child as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT)
                 };
-                if waited == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                if waited == 0 {
                     break;
+                }
+                match io::Error::last_os_error().raw_os_error() {
+                    Some(libc::EINTR) => {}
+                    // Not our child (a program another core handed over): its parent reaps it and
+                    // its status is lost, as in the Swift core.
+                    Some(libc::ECHILD) => {
+                        orphan.store(true, Ordering::Release);
+                        crate::process_exit::wait_exit(child, None);
+                        break;
+                    }
+                    _ => break,
                 }
             }
             exited.store(true, Ordering::Release);
@@ -514,9 +533,9 @@ impl Worker {
         if self.pid <= 0 {
             return;
         }
-        let mut status = 0;
+        let mut status = UNKNOWN_EXIT;
         // SAFETY: waitpid writes the status of our own child.
-        if unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) } != self.pid {
+        if !self.orphan.load(Ordering::Acquire) && unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) } != self.pid {
             return;
         }
         self.pid = 0;
@@ -549,6 +568,9 @@ mod cgroup_tests {
         assert_eq!(split_cgroup("0::/user/unit.service\n", &root), Some(root.join("user/unit.service")));
         assert_eq!(std::fs::read_to_string(root.join("user/unit.service/core/cgroup.procs")).unwrap(), "0");
         assert_eq!(std::fs::read_to_string(root.join("user/unit.service/cgroup.subtree_control")).unwrap(), "+memory");
+        // Exec'd in place: already in `core`, the base stays the same.
+        assert_eq!(split_cgroup("0::/user/unit.service/core\n", &root), Some(root.join("user/unit.service")));
+        assert!(!root.join("user/unit.service/core/core").exists());
         // cgroup v1, or a cgroup that isn't there to split: left alone.
         assert_eq!(split_cgroup("5:memory:/user\n", &root), None);
         assert_eq!(split_cgroup("0::/missing\n", &root), None);

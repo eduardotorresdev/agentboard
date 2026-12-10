@@ -17,6 +17,8 @@
 //!   thread of its own and posts what it found.
 
 mod attention;
+mod orchestrator_handoff;
+pub mod update;
 mod board_protocol;
 pub mod board_deltas;
 mod browser_relay;
@@ -45,6 +47,7 @@ mod post_it_tools;
 mod process_inspector;
 mod project_relay;
 mod release;
+mod removal_tools;
 mod runner_tools;
 mod simulator_relay;
 mod mac_build;
@@ -53,6 +56,8 @@ mod mac_build_source;
 mod sandbox;
 mod sketch;
 mod transcript_context;
+#[cfg(target_os = "macos")]
+mod video_avfoundation;
 mod video_files;
 mod worktree_tools;
 mod worktree_watch;
@@ -71,6 +76,7 @@ pub use file_tree::FileTreeRecord;
 pub use sketch::{SketchItem, SketchKind};
 pub use image_group::{Direction, ImageGroup};
 pub use image_card::{Failure, ImageFiles, ImageRecord, Inspected, Kind, Stored};
+pub use orchestrator_handoff::from_swift as state_from_swift;
 pub use orchestrator::{login_shell_path, Options, Orchestrator, TerminalLine, Turn};
 pub use post_it::PostItRecord;
 pub use sandbox::wrap_command;

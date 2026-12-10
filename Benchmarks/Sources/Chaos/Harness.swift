@@ -35,7 +35,7 @@ final class Instance: @unchecked Sendable {
     func replaceCore() -> Bool {
         let process = Process()
         process.executableURL = core
-        process.arguments = ["--take-over"]
+        process.arguments = ["core", "--take-over"]
         process.environment = environment
         process.standardOutput = FileHandle.nullDevice
         guard (try? process.run()) != nil else { return false }

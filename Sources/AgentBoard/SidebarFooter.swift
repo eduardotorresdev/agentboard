@@ -33,8 +33,8 @@ private let blockShape = RoundedRectangle(cornerRadius: Theme.Radius.card, style
 private struct CaffeinateButton: View {
     private let caffeinate = Caffeinate.shared
     @State private var isHovered = false
-    private static let on = Bundle.module.image(forResource: "CaffeinateOn")
-    private static let off = Bundle.module.image(forResource: "CaffeinateOff")
+    private static let on = Bundle.resources.image(forResource: "CaffeinateOn")
+    private static let off = Bundle.resources.image(forResource: "CaffeinateOff")
 
     var body: some View {
         let isOn = caffeinate.isOn
@@ -166,7 +166,7 @@ private struct AppGauges: View {
         }
         .task {
             var previous: ProcessInspector.Sample?
-            let core = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("AgentBoardCore")
+            let core = AgentStore.helper
             while !Task.isCancelled {
                 // Sessions outlive a core handoff and end up under launchd, so each card is a root too.
                 let cards = Array(agents.statuses.compactMapValues(\.processID).values)
@@ -508,7 +508,7 @@ private struct AgentUsageBlock: View {
     private static let symbols: [String: NSImage] = {
         let names = ["claude": "ClaudeSymbol", "codex": "CodexSymbol",
                      "antigravity": "AntigravitySymbol", "copilot": "CopilotSymbol"]
-        return names.compactMapValues { Bundle.module.url(forResource: $0, withExtension: "svg").flatMap(NSImage.init(contentsOf:)) }
+        return names.compactMapValues { Bundle.resources.url(forResource: $0, withExtension: "svg").flatMap(NSImage.init(contentsOf:)) }
     }()
 
     private var hasAnyUsage: Bool {

@@ -44,10 +44,10 @@ use crate::{browser_relay::BrowserRelay, simulator_relay::SimulatorRelay, card_t
 /// Lives on the main loop, as the `CoreServer`'s service: nothing here is locked. Tool calls
 /// arrive from the tool server's threads as closures posted to the loop (`CoreHandle`), and so
 /// do timers and what worker threads found.
-// shortcut: no handoff to a newer core (`prepareHandOff`, `handOffState`, `Inherited`), port it with the runtime's when a Rust core must be replaced without ending its programs.
+/// An exec in place hands its in-memory state on: see orchestrator_handoff.rs.
 pub struct Orchestrator {
     bus: MessageBus,
-    store: Store,
+    pub(crate) store: Store,
 }
 
 /// Everything the orchestrator keeps but the lines, which the bus has: the two are borrowed
@@ -89,8 +89,8 @@ pub struct Store {
     /// Agents whose context already points at the decision guide.
     pub(crate) pointed_at_decisions: HashSet<Uuid>,
     /// Agent endpoints, so messages held while an agent waits on the developer go out once it's answered.
-    agent_endpoints: HashMap<Uuid, AgentEndpoint>,
-    tool_server: ToolServer,
+    pub(crate) agent_endpoints: HashMap<Uuid, AgentEndpoint>,
+    pub(crate) tool_server: ToolServer,
     /// The user's real PATH, resolved off the main loop at launch (the login shell can be slow).
     search_path: Option<String>,
     /// Where agents reach the tool server; none if it couldn't start (agents then launch without it).
@@ -106,7 +106,9 @@ pub struct Store {
     /// Boards that run the board-only tools (browsers, simulators): the ones that said which
     /// elements they have. A phone never does, and would leave a tool call unanswered.
     pub(crate) tool_boards: Vec<CoreBoard>,
-    tool_calls: HashMap<Uuid, (CoreBoard, Reply)>,
+    /// Whether the once-a-second look at the watched worktrees is running (see worktree_watch.rs).
+    pub(crate) worktree_timer: bool,
+    tool_calls: HashMap<Uuid, (CoreBoard, Relayed)>,
     /// The board serving card streams, and how to reach them.
     streams: Option<(CoreBoard, i64, String)>,
     /// What the bus did since it was last asked (see `Turn::flush_bus`).
@@ -154,6 +156,14 @@ impl Options {
     pub fn new(data_folder: impl Into<PathBuf>) -> Self {
         Self { database: None, data_folder: data_folder.into(), providers: AgentCatalog::all().to_vec(), search_path: None }
     }
+}
+
+/// What runs when a board answers a relayed tool call.
+pub(crate) type Relayed = Box<dyn FnOnce(&mut Turn, ToolResult) + Send>;
+
+/// Answers a tool call with whatever the board said.
+pub(crate) fn plain(reply: Reply) -> Relayed {
+    Box::new(move |_, result| reply.send(result))
 }
 
 /// The orchestrator for the length of one call on the main loop, with the server to act on.
@@ -302,6 +312,7 @@ impl Orchestrator {
             elements: HashMap::new(),
             boards: Vec::new(),
             tool_boards: Vec::new(),
+            worktree_timer: false,
             tool_calls: HashMap::new(),
             streams: None,
             bus_events,
@@ -664,11 +675,11 @@ pub(crate) fn is_inline_space(scalar: char) -> bool {
 
 /// An agent as the message bus sees it: a message is typed into its terminal as a prompt.
 #[derive(Default)]
-struct AgentEndpoint {
+pub(crate) struct AgentEndpoint {
     /// Prompts waiting their turn: each is pasted and submitted before the next, so two
     /// arriving together don't run into one line. Agents' messages waiting in a row go in as
     /// one prompt that names each sender.
-    outbox: VecDeque<Queued>,
+    pub(crate) outbox: VecDeque<Queued>,
     delivering: bool,
     /// An agent's message just came: more may follow within `GATHER`, to go in with it.
     gathering: bool,
@@ -683,7 +694,8 @@ struct AgentEndpoint {
     reported_held: usize,
 }
 
-struct Queued {
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Queued {
     text: String,
     /// Typed in the card's composer: given back to the board, never dropped silently.
     from_user: bool,
@@ -698,6 +710,10 @@ struct Queued {
 }
 
 impl Queued {
+    pub(crate) fn copy(&self) -> Self {
+        Self { text: self.text.clone(), from_user: self.from_user, sender: self.sender, from: self.from.clone(), decision: self.decision, event_key: self.event_key.clone() }
+    }
+
     /// The prompt for agents' messages delivered together, in the order they came.
     fn prompt(messages: &[(String, String)]) -> String {
         if let [(name, text)] = messages {
@@ -1149,6 +1165,14 @@ impl TerminalLine {
 // MARK: Boards
 
 impl CoreService for Orchestrator {
+    fn hand_off(&mut self, _server: &mut CoreServer<Self>) -> (Value, Vec<std::os::fd::RawFd>) {
+        self.hand_off_state()
+    }
+
+    fn resumed(&mut self, server: &mut CoreServer<Self>, state: Value, descriptors: Vec<std::os::fd::RawFd>) {
+        self.resume_from(server, state, descriptors);
+    }
+
     fn board_connected(&mut self, _server: &mut CoreServer<Self>, board: &CoreBoard) -> Option<Vec<u8>> {
         if !self.store.boards.contains(board) {
             self.store.boards.push(board.clone());
@@ -1186,9 +1210,10 @@ impl CoreService for Orchestrator {
         }
         self.turn(server).questions_lost_their_board();
         let calls: Vec<Uuid> = self.store.tool_calls.iter().filter(|(_, pending)| &pending.0 == board).map(|(call, _)| *call).collect();
+        let mut turn = self.turn(server);
         for call in calls {
-            if let Some((_, reply)) = self.store.tool_calls.remove(&call) {
-                reply.send(ToolResult::error("The board closed before the browser answered. Try again once it is open."));
+            if let Some((_, done)) = turn.tool_calls.remove(&call) {
+                done(&mut turn, ToolResult::error("The board closed before it answered. Try again once it is open."));
             }
         }
     }
@@ -1233,8 +1258,10 @@ impl Turn<'_> {
         catalog.add(WorktreeTools);
         catalog.add(crate::release::AppStoreTools);
         catalog.add(CardTools);
+        catalog.add(crate::removal_tools::RemovalTools);
         catalog.add(LayoutTools);
         catalog.add(DecisionTools);
+        catalog.add(crate::update::UpdateTools);
         if let Some(request) = catalog.serve(self, request) {
             match request.kind {
                 RequestKind::Question => self.ask(request),
@@ -1277,6 +1304,31 @@ impl Turn<'_> {
     pub(crate) fn connect(&mut self, x: Uuid, y: Uuid) {
         self.bus.connect(x, y, (None, None));
         self.flush_bus();
+    }
+
+    /// Takes one line off the board.
+    pub(crate) fn disconnect_line(&mut self, id: Uuid) {
+        self.bus.disconnect(id);
+        self.flush_bus();
+    }
+
+    pub(crate) fn remove_file_tree(&mut self, id: Uuid, sender: Option<&CoreBoard>) {
+        if self.file_tree(id).is_some() {
+            self.disconnect_element(id);
+            self.file_trees.retain(|tree| tree.id != id);
+            self.save(|database| database.delete_file_tree(id));
+            self.broadcast(&BoardEvent::FileTreeRemoved(only(id)), sender);
+        }
+    }
+
+    pub(crate) fn remove_chat(&mut self, id: Uuid, sender: Option<&CoreBoard>) {
+        if self.chat(id).is_some() {
+            self.disconnect_element(id);
+            self.chats.retain(|chat| chat.id != id);
+            self.chat_messages.retain(|message| message.chat != id);
+            self.save(|database| database.delete_chat(id));
+            self.broadcast(&BoardEvent::ChatRemoved(only(id)), sender);
+        }
     }
 
     /// Takes an element's lines off the board.
@@ -1376,8 +1428,8 @@ impl Turn<'_> {
             BoardRequest::StartRunner(Unlabelled { value: id }) => self.start_runner(id),
             BoardRequest::StopRunner(Unlabelled { value: id }) => self.stop_runner(id, None),
             BoardRequest::ToolResult { call, result } => {
-                if let Some((_, reply)) = self.tool_calls.remove(&call) {
-                    reply.send(result.result());
+                if let Some((_, done)) = self.tool_calls.remove(&call) {
+                    done(self, result.result());
                 }
             }
             BoardRequest::AddPostIt(Unlabelled { value: record }) => {
@@ -1438,14 +1490,7 @@ impl Turn<'_> {
                 tree.name = BoardName::clean(&record.name).unwrap_or_else(|| tree.name.clone());
                 tree.frame = record.frame;
             }),
-            BoardRequest::RemoveFileTree(Unlabelled { value: id }) => {
-                if self.file_tree(id).is_some() {
-                    self.disconnect_element(id);
-                    self.file_trees.retain(|tree| tree.id != id);
-                    self.save(|database| database.delete_file_tree(id));
-                    self.broadcast(&BoardEvent::FileTreeRemoved(only(id)), sender);
-                }
-            }
+            BoardRequest::RemoveFileTree(Unlabelled { value: id }) => self.remove_file_tree(id, sender),
             BoardRequest::AddChat(Unlabelled { value: record }) => {
                 if self.chat(record.id).is_none() {
                     self.save(|database| database.save_chat(&record));
@@ -1457,15 +1502,7 @@ impl Turn<'_> {
                 chat.name = BoardName::clean(&record.name).unwrap_or_else(|| chat.name.clone());
                 chat.frame = record.frame;
             }),
-            BoardRequest::RemoveChat(Unlabelled { value: id }) => {
-                if self.chat(id).is_some() {
-                    self.disconnect_element(id);
-                    self.chats.retain(|chat| chat.id != id);
-                    self.chat_messages.retain(|message| message.chat != id);
-                    self.save(|database| database.delete_chat(id));
-                    self.broadcast(&BoardEvent::ChatRemoved(only(id)), sender);
-                }
-            }
+            BoardRequest::RemoveChat(Unlabelled { value: id }) => self.remove_chat(id, sender),
             BoardRequest::SendChat { chat, agent, text } => {
                 if let Err(reason) = self.board.send_chat(chat, agent, &text) {
                     board.send(&BoardEvent::PromptReturned { id: chat, text, reason }.encoded());
@@ -1496,7 +1533,14 @@ impl Turn<'_> {
             BoardRequest::AnswerQuestions { id, answers } => self.answer_questions(id, answers),
             BoardRequest::AnswerDecision { id, answer } => self.board.answer_decision(id, answer),
             BoardRequest::CreateProject { request, name, clone } => {
-                self.create(request, board, move |projects| crate::projects::create_project(projects, name.as_deref(), clone.as_deref()));
+                // git's clone lines go to the asking board as `progress` of the request, as an intent's do.
+                let asking = board.clone();
+                self.create(request, board, move |projects| {
+                    crate::projects::create_project_with(projects, name.as_deref(), clone.as_deref(), &|line| {
+                        let progress = crate::IntentProgress { step: "cloning".into(), share: None, line: Some(line.to_string()) };
+                        asking.send(&BoardEvent::Progress { id: request, progress }.encoded());
+                    })
+                });
             }
             BoardRequest::CreateWorktree { request, project, branch } => {
                 self.create(request, board, move |projects| crate::projects::create_worktree(projects, Path::new(&project), &branch));
@@ -1548,7 +1592,7 @@ impl Turn<'_> {
             let changed = done.is_ok();
             // A listed project is watched from then on: its core pushes `worktrees` and `git`.
             if let (Ok(result), "worktree.list") = (&done, intent.as_str()) {
-                crate::worktree_watch::watch(&args, result.worktrees.as_deref().unwrap_or_default(), &handle, &home, &data_folder);
+                crate::worktree_watch::watch(&args, result.worktrees.as_deref().unwrap_or_default(), &handle);
             }
             let (ok, error) = match done {
                 Ok(result) => (Some(result), None),
@@ -1596,25 +1640,50 @@ impl Turn<'_> {
 
     /// Runs a tool only a board can (a browser's) on a connected one.
     pub(crate) fn relay(&mut self, name: &str, arguments: &Map<String, Value>, caller: Uuid, reply: Reply) {
-        let Some(board) = self.boards.iter().find(|board| self.tool_boards.contains(board)).cloned() else {
+        let before: HashSet<Uuid> = self.elements.keys().copied().collect();
+        let opens = name.ends_with("_open");
+        self.relay_then(
+            name,
+            arguments,
+            caller,
+            Box::new(move |turn, result| {
+                // What the board added for this call (a browser, a simulator) and connected to the caller is the caller's own.
+                if opens && !result.is_error {
+                    let peers = turn.bus.graph().peers(caller);
+                    let added: Vec<Uuid> = turn.elements.keys().filter(|id| !before.contains(id) && peers.contains(id)).copied().collect();
+                    added.into_iter().for_each(|id| turn.made(id, caller));
+                }
+                reply.send(result)
+            }),
+        );
+    }
+
+    /// Like `relay`, and runs `done` with what the board answered.
+    pub(crate) fn relay_then(&mut self, name: &str, arguments: &Map<String, Value>, caller: Uuid, done: Relayed) {
+        // The newest board that is connected now; one away (waiting to resume) only when no other
+        // is: a Mac that came back as a new board leaves its old self away for minutes.
+        let tool_boards: Vec<&CoreBoard> = self.boards.iter().rev().filter(|board| self.tool_boards.contains(board)).collect();
+        let Some(board) = tool_boards.iter().find(|board| !board.is_away()).or(tool_boards.first()).map(|board| (*board).clone()) else {
             let lives_in_sidebar = ["project_", "worktree_", "host_"].iter().any(|prefix| name.starts_with(prefix));
             let place = if lives_in_sidebar {
                 "Projects live"
+            } else if name.starts_with("simulator_") {
+                "Simulators run"
             } else if name == "board_move" {
                 "Browsers and simulators live"
             } else if name == "board_screenshot" {
                 "Pictures of boards are drawn"
-            } else if name.starts_with("simulator_") {
-                "Simulators run"
+            } else if name.starts_with("board_") {
+                "The user confirms removals"
             } else {
                 "Browsers run"
             };
-            return reply.send(ToolResult::error(format!("{place} in the board, which isn't open right now. Ask the user to open it, then try again.")));
+            return done(self, ToolResult::error(format!("{place} in the board, which isn't open right now. Ask the user to open it, then try again.")));
         };
         let call = Uuid::new();
         let arguments = Data(serde_json::to_vec(arguments).unwrap_or_else(|_| b"{}".to_vec()));
         board.send(&BoardEvent::ToolCall { call, name: name.to_string(), arguments, caller }.encoded());
-        self.tool_calls.insert(call, (board, reply));
+        self.tool_calls.insert(call, (board, done));
     }
 
     // MARK: Cards
@@ -1759,16 +1828,16 @@ impl Turn<'_> {
             return self.launch_runner(&record, runner, &session, &search_path);
         }
         let Some(provider) = self.providers.iter().find(|provider| provider.id() == record.provider_id).copied() else {
-            return session.fail(l(&format!("Unknown agent “{}”.", record.provider_id)));
+            return session.fail(l("Unknown agent “%@”.", &[&record.provider_id]));
         };
         if !Path::new(&record.worktree).exists() {
-            return session.fail(l("This worktree no longer exists on disk."));
+            return session.fail(l("This worktree no longer exists on disk.", &[]));
         }
         let home = runtime::data_folder::home_directory();
         let Some(executable) = AgentCatalog::locate(provider.executable(), &search_path, &AgentCatalog::fallback_directories(&home.to_string_lossy())) else {
             return session.fail(match provider.install_command() {
-                Some(install) => l(&format!("{} is not installed. Install it in a terminal with “{install}”, then click this card.", provider.title())),
-                None => l(&format!("Could not find “{}” in your PATH.", provider.executable())),
+                Some(install) => l("%@ is not installed. Install it in a terminal with “%@”, then click this card.", &[provider.title(), &install]),
+                None => l("Could not find “%@” in your PATH.", &[provider.executable()]),
             });
         };
         let mut environment = provider.environment(environment());

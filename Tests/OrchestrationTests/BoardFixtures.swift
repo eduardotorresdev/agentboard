@@ -289,7 +289,6 @@ struct BoardFixtures {
                                eventSources: [Self.eventSource, Self.bareEventSource], imageGroups: [group],
                                sketches: [Self.stroke, Self.sketch], chats: [Self.chat], chatMessages: [Self.chatMessage])
         try write(state, "state")
-        try write([Self.stroke, Self.sketch].map(LayoutTools.sketchLine), "layout_sketches")
         // What a core that predates post-its, attention and images sends.
         var old = BoardState(cards: [Self.plain], connections: [], runners: RunnerReport())
         old.postIts = nil

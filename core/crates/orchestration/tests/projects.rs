@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Once;
 
-use orchestration::projects::{self, check_clone_url, check_name, create_project, create_worktree, inside, Start};
+use orchestration::projects::{self, check_clone_url, check_name, create_project, create_project_with, create_worktree, inside, Start};
 
 /// A fresh folder; git (for the whole test process) reads only a config made here, never the
 /// user's, and rewrites `https://repos.invalid/` to local bare repositories.
@@ -108,6 +108,17 @@ fn a_new_project_is_a_repository_on_main_with_a_first_commit() {
     std::fs::write(made.join("notes"), "mine").unwrap();
     assert!(create_project(&projects, Some("app"), None).unwrap_err().contains("already exists"));
     assert_eq!(std::fs::read_to_string(made.join("notes")).unwrap(), "mine");
+}
+
+#[test]
+fn a_clone_tells_its_progress_line_by_line() {
+    let projects = scratch().join("projects");
+    let url = remote(&format!("shop-{}", uuid()));
+    let lines = std::sync::Mutex::new(Vec::new());
+    create_project_with(&projects, None, Some(&url), &|line| lines.lock().unwrap().push(line.to_string())).unwrap();
+    let lines = lines.into_inner().unwrap();
+    // Several lines (git words them in the machine's language), carriage-return rewrites split apart.
+    assert!(lines.len() > 1 && lines.iter().all(|line| !line.contains('\r')), "{lines:?}");
 }
 
 #[test]

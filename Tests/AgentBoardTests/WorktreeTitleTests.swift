@@ -169,8 +169,7 @@ private func storeWithWorktree() throws -> (ProjectStore, Project, Worktree) {
 
 @MainActor @Test func theToolTitlesTheCallersWorktreeOverTheUsersTitle() async throws {
     let (store, _, worktree) = try storeWithWorktree()
-    let agents = AgentStore(database: FileManager.default.temporaryDirectory.appendingPathComponent("abcards-\(UUID().uuidString).sqlite"),
-                            connect: { .failure(.noCore) })
+    let agents = AgentStore(connect: { .failure(.noCore) })
     let tools = ProjectTools(projects: store, agents: agents)
     let caller = AgentRecord(id: UUID(), worktree: worktree.path, providerID: "claude", name: "Claude",
                              frame: .zero, organization: store.organizationID)
@@ -211,10 +210,12 @@ private func waitUntil(_ condition: () -> Bool) async throws {
 }
 
 /// Runners through the board's store and a core: a runner's sidebar state follows how it ended.
-@MainActor @Test func runnerStatesFollowTheirPrograms() async throws {
+@MainActor @Test(.enabled(if: RustCore.binary != nil)) func runnerStatesFollowTheirPrograms() async throws {
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("abrunners-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-    let agents = AgentStore(database: folder.appendingPathComponent("cards.sqlite"), connect: { .failure(.noCore) })
+    let core = try RustCore()
+    defer { core.stop() }
+    let agents = AgentStore(connect: core.connect)
     try await waitUntil { agents.core != nil }
     func state(_ id: UUID) -> CardStatus { CardStatus.runner(agents.statuses[id], running: agents.runningRunners.contains(id)) }
     func run(_ command: String) -> UUID {
@@ -228,7 +229,7 @@ private func waitUntil(_ condition: () -> Bool) async throws {
     // Stopped at once, before the core may have launched it: the stop must still hold.
     agents.stopRunner(stopped)
     try await waitUntil { state(failing) == .crashed && state(finishing) == .stopped && state(stopped) == .stopped }
-    #expect(state(failing) == .crashed)
+    #expect(state(failing) == .crashed, "\(String(describing: agents.statuses[failing]))")
     #expect(state(finishing) == .stopped)
     #expect(state(stopped) == .stopped, "\(String(describing: agents.statuses[stopped]))")
 }
@@ -259,8 +260,7 @@ private func waitUntil(_ condition: () -> Bool) async throws {
     store.rename(loose, to: "Life")
     #expect(store.displayName(of: loose) == "Life")
 
-    let agents = AgentStore(database: FileManager.default.temporaryDirectory.appendingPathComponent("abcards-\(UUID().uuidString).sqlite"),
-                            connect: { .failure(.noCore) })
+    let agents = AgentStore(connect: { .failure(.noCore) })
     let tools = ProjectTools(projects: store, agents: agents)
     let caller = AgentRecord(id: UUID(), worktree: loose.path, providerID: "claude", name: "Claude",
                              frame: .zero, organization: store.organizationID)
@@ -286,8 +286,8 @@ private func waitUntil(_ condition: () -> Bool) async throws {
 @MainActor @Test func onlyWorkspacesAreListedAndOldWorktreesBecomeOnes() throws {
     let (store, project, workspace) = try storeWithWorktree()
     #expect(store.worktrees[project.id] == [workspace])
-    // An agent's worktree, made straight through git: not a workspace.
-    try Git.addWorktree(branch: "agent-work", to: project.path)
+    // An agent's worktree, made straight through git (not locked by the app): not a workspace.
+    _ = try Git.run(["-C", project.path, "worktree", "add", "-b", "agent-work", "--", project.path + "-agent-work"])
     store.reload()
     let agents = try #require(Git.worktrees(at: project.path)?.last { $0.branch == "agent-work" }?.path)
     #expect(store.worktrees[project.id] == [workspace])
@@ -304,8 +304,8 @@ private func waitUntil(_ condition: () -> Bool) async throws {
     let migrated = ProjectStore(databaseURL: url)
     let id = try #require(migrated.projects.first { $0.path == project.path }?.id)
     #expect(Set(migrated.worktrees[id]?.map(\.branch) ?? []) == ["eduardo/fix-login", "agent-work"])
-    // Only once: a worktree made after that isn't one.
-    _ = try Git.addWorktree(branch: "later", to: project.path)
+    // Only once: an agent's worktree made after that isn't one.
+    _ = try Git.run(["-C", project.path, "worktree", "add", "-b", "later", "--", project.path + "-later"])
     #expect(ProjectStore(databaseURL: url).worktrees[id]?.count == 2)
 }
 
@@ -361,4 +361,21 @@ private func waitUntil(_ condition: () -> Bool) async throws {
 
     try database.removeLooseWorkspace(full)
     #expect(try Database(url: url).looseWorkspaces(in: organization).isEmpty)
+}
+
+@Test func onlyTheAppsWorktreesAreWorkspaces() throws {
+    let repository = FileManager.default.temporaryDirectory.appendingPathComponent("ws-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: repository) }
+    _ = isolatedGitConfig
+    try Git.createRepository(at: repository)
+    let made = try Git.createWorktree(branch: "made", in: repository.path)
+    // An agent's own worktree: plain git, no lock.
+    _ = try Git.run(["-C", repository.path, "worktree", "add", "-b", "agent", "--", repository.path + "-agent"])
+    defer { try? FileManager.default.removeItem(atPath: repository.path + "-agent") }
+    let listed = try #require(Git.worktrees(at: repository.path))
+    #expect(listed.count == 3)
+    #expect(listed.filter(\.isWorkspace).map(\.branch) == ["made"])
+    #expect(made.path.hasSuffix("made"))
+    // The flag doesn't change which worktree it is.
+    #expect(Worktree(path: made.path, branch: "made") == Worktree(path: made.path, branch: "made", isWorkspace: true))
 }
