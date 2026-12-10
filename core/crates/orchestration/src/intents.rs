@@ -229,8 +229,9 @@ fn usual_clone(project: &str, home: &Path) -> PathBuf {
     home.join("agentboard/projects").join(name)
 }
 
-fn origin_url(repository: &Path) -> Option<String> {
-    git(Some(repository), &["remote", "get-url", "origin"]).ok().filter(|url| !url.is_empty())
+/// The URL origin was set to, before any `url.*.insteadOf` rewrite: the one the board sends.
+pub(crate) fn origin_url(repository: &Path) -> Option<String> {
+    git(Some(repository), &["config", "--get", "remote.origin.url"]).ok().filter(|url| !url.is_empty())
 }
 
 /// A repository URL as one text for every way of writing it, as `Git.normalized` does.
@@ -630,6 +631,21 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(home.join("agentboard/projects")).unwrap().flatten().map(|entry| entry.file_name()).collect();
         assert!(left.is_empty(), "{left:?}");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn finds_its_clone_when_an_insteadof_rewrites_origin() {
+        let (root, repository) = repository();
+        let home = root.join("home");
+        let other = IntentArgs { project: Some("/elsewhere/shop".into()), origin: Some(text(&repository)), ..Default::default() };
+        let clone = repository_of(&other, &home, true);
+        git(Some(&clone), &["config", &format!("url.{}.insteadOf", text(&root.join("mirror.git"))), &text(&repository)]).unwrap();
+        assert_eq!(repository_of(&other, &home, false), clone);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn repository_of(args: &IntentArgs, home: &Path, making: bool) -> PathBuf {
+        super::repository(args, home, making).unwrap().unwrap()
     }
 
     #[test]

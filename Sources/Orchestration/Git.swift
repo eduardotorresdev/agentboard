@@ -90,9 +90,10 @@ package enum Git {
         SHA256.hash(data: Data(text.utf8)).prefix(4).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// The repository's `origin` URL; nil when it has none.
+    /// The repository's `origin` URL as configured, before any `url.*.insteadOf` rewrite (which
+    /// is this machine's, not the host's); nil when it has none.
     package static func originURL(of repository: String) -> String? {
-        let url = (try? run(["-C", repository, "remote", "get-url", "origin"]))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let url = (try? run(["-C", repository, "config", "--get", "remote.origin.url"]))?.trimmingCharacters(in: .whitespacesAndNewlines)
         return url?.isEmpty == false ? url : nil
     }
 

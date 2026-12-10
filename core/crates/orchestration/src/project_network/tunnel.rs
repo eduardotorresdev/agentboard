@@ -38,8 +38,8 @@ pub(super) fn default_gateway(json: &str) -> Option<String> {
 }
 
 /// The commands, run in the namespace before `openconnect`, that keep the tailnet and the VPN
-/// gateway reachable through `eth0` and then remove `eth0`'s default route: from then on the
-/// only way to the rest of the world is the tunnel (the kill switch).
+/// gateway reachable through `eth0` and then remove `eth0`'s default route: until the tunnel is
+/// up nothing else leaves (the kill switch); a split tunnel then puts it back (`script.rs`).
 pub(super) fn routing_commands(gateways: &Gateways, servers: &[IpAddr]) -> Vec<Vec<String>> {
     let mut commands: Vec<Vec<String>> = Vec::new();
     let mut route = |family: &str, destination: String, gateway: &str| {

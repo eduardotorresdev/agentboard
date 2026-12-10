@@ -5,10 +5,11 @@
 //! Routing policy (the kill switch): the namespace has no default route but the VPN's.
 //! - The server sends no split-include: the default route (v4, and v6 when it gave an address)
 //!   goes through the tunnel. Everything leaves through the VPN.
-//! - The server sends split-include networks: only those go through the tunnel and there is
-//!   NO default route. Everything else (the internet) is unreachable from the project instead of
-//!   leaking onto the host's network.
-//! - Split-exclude networks are ignored: with no default route there is nothing to exclude from.
+//! - The server sends split-include networks: only those go through the tunnel and the rest (the
+//!   internet, the agent's own API included) goes out through `eth0` as it would on the host: the
+//!   script puts `eth0`'s default route back once the tunnel is up and takes it away again when the
+//!   tunnel goes down, so nothing leaves while the VPN is reconnecting.
+//! - Split-exclude networks are ignored: a full tunnel takes everything.
 //! - The tailnet's ranges and the gateway's own addresses already go out through `eth0` (routes
 //!   set before openconnect starts, see `tunnel.rs`); a pushed route equal to a tailnet range is
 //!   skipped so it can't replace that one, any more specific one wins as routes do.
@@ -18,8 +19,7 @@
 //! `openvpn` runs this too (`--up`, `--route-up`, `--down`, with `--ifconfig-noexec`; openvpn adds the routes itself): its
 //! environment (`script_type`, `dev`, `ifconfig_*`, `route_network_<n>`, `foreign_option_<n>`)
 //! is planned by `openvpn_plan` under the same policy: only a pushed `redirect-gateway` (or a
-//! pushed default route) puts the default route on the tunnel; otherwise the pushed routes are
-//! all there is and the kill switch stays.
+//! pushed default route) puts the default route on the tunnel; otherwise it is a split tunnel.
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -52,6 +52,9 @@ pub(super) struct Plan {
     pub commands: Vec<Vec<String>>,
     /// The namespace's `resolv.conf`, when the event changes it.
     pub resolv_conf: Option<String>,
+    /// Whether the internet goes out through `eth0` (true: a split tunnel is up) or nowhere
+    /// (false: the tunnel went down, the kill switch is back); None leaves it as it is.
+    pub direct: Option<bool>,
 }
 
 const TAILNET: [&str; 2] = ["100.64.0.0/10", "fd7a:115c:a1e0::/48"];
@@ -112,7 +115,7 @@ pub(super) fn plan(env: &HashMap<String, String>) -> Plan {
     let device = value(env, "TUNDEV").unwrap_or("tun0");
     match value(env, "reason").unwrap_or("") {
         "connect" | "reconnect" => connect_plan(env, device),
-        "disconnect" => Plan { commands: vec![ip(&["addr", "flush", "dev", device])], resolv_conf: Some(WAITING_RESOLV.to_string()) },
+        "disconnect" => Plan { commands: vec![ip(&["addr", "flush", "dev", device])], resolv_conf: Some(WAITING_RESOLV.to_string()), direct: Some(false) },
         // `pre-init` loads the tun module (the namespace already has /dev/net/tun) and
         // `attempt-reconnect` precedes a retry that keeps the tunnel as it is.
         _ => Plan::default(),
@@ -121,6 +124,7 @@ pub(super) fn plan(env: &HashMap<String, String>) -> Plan {
 
 fn connect_plan(env: &HashMap<String, String>, device: &str) -> Plan {
     let mut commands = Vec::new();
+    let mut split = false;
     let mut link = vec!["link", "set", "dev", device];
     let mtu = value(env, "INTERNAL_IP4_MTU").filter(|mtu| mtu.parse::<u32>().is_ok());
     if let Some(mtu) = mtu {
@@ -137,6 +141,7 @@ fn connect_plan(env: &HashMap<String, String>, device: &str) -> Plan {
             commands.push(ip(&["route", "replace", &format!("{network}/{length}"), "dev", device]));
         }
         let include = split_include(env, "CISCO_SPLIT_INC", "CISCO_SPLIT_INC");
+        split |= !include.is_empty();
         if include.is_empty() {
             commands.push(ip(&["route", "replace", "default", "dev", device]));
         }
@@ -154,6 +159,7 @@ fn connect_plan(env: &HashMap<String, String>, device: &str) -> Plan {
         let length = own_length.or_else(|| value(env, "INTERNAL_IP6_NETMASK").and_then(|mask| mask.split_once('/')).and_then(|(_, length)| length.parse().ok())).unwrap_or(128);
         commands.push(ip(&["-6", "addr", "replace", &format!("{address}/{length}"), "dev", device]));
         let include = split_include(env, "CISCO_IPV6_SPLIT_INC", "CISCO_IPV6_SPLIT_INC");
+        split |= !include.is_empty();
         if include.is_empty() {
             commands.push(ip(&["-6", "route", "replace", "default", "dev", device]));
         }
@@ -164,7 +170,7 @@ fn connect_plan(env: &HashMap<String, String>, device: &str) -> Plan {
             }
         }
     }
-    Plan { commands, resolv_conf: resolv_conf(env) }
+    Plan { commands, resolv_conf: resolv_conf(env), direct: split.then_some(true) }
 }
 
 /// Whether openvpn's `script_type` is one that brings the tunnel up.
@@ -214,7 +220,7 @@ fn openvpn_plan(env: &HashMap<String, String>) -> Plan {
     let device = value(env, "dev").unwrap_or("tun0");
     let script_type = value(env, "script_type").unwrap_or("");
     if script_type == "down" {
-        return Plan { commands: vec![ip(&["addr", "flush", "dev", device])], resolv_conf: Some(WAITING_RESOLV.to_string()) };
+        return Plan { commands: vec![ip(&["addr", "flush", "dev", device])], resolv_conf: Some(WAITING_RESOLV.to_string()), direct: Some(false) };
     }
     let routing = script_type == "route-up";
     if !openvpn_up(script_type) && !routing {
@@ -248,7 +254,7 @@ fn openvpn_plan(env: &HashMap<String, String>) -> Plan {
     }
 
     if !routing {
-        return Plan { commands, resolv_conf: openvpn_resolv_conf(env) };
+        return Plan { commands, resolv_conf: openvpn_resolv_conf(env), direct: None };
     }
     commands.clear();
 
@@ -304,7 +310,7 @@ fn openvpn_plan(env: &HashMap<String, String>) -> Plan {
             commands.push(ip(&["-6", "route", "replace", "default", "dev", device]));
         }
     }
-    Plan { commands, resolv_conf: None }
+    Plan { commands, resolv_conf: None, direct: (!redirect).then_some(true) }
 }
 
 /// The `state.json` an event leaves: up on connect, down on disconnect, nothing otherwise.
@@ -341,6 +347,17 @@ fn is_essential(command: &[String]) -> bool {
     matches!(words.get(1), Some(&"link") | Some(&"addr")) && words.get(2) != Some(&"flush")
 }
 
+/// `eth0`'s default route back (a split tunnel is up) or away again (the kill switch).
+fn direct_commands(gateways: &super::tunnel::Gateways, direct: bool) -> Vec<Vec<String>> {
+    [("-4", &gateways.v4), ("-6", &gateways.v6)]
+        .into_iter()
+        .filter_map(|(family, gateway)| {
+            let gateway = gateway.as_deref()?;
+            Some(if direct { ip(&[family, "route", "replace", "default", "via", gateway, "dev", "eth0"]) } else { ip(&[family, "route", "del", "default", "dev", "eth0"]) })
+        })
+        .collect()
+}
+
 /// `agentboard network-script`.
 pub fn run() -> i32 {
     let env: HashMap<String, String> = std::env::vars().collect();
@@ -348,7 +365,11 @@ pub fn run() -> i32 {
         eprintln!("agentboard network-script: {} is not set", super::FOLDER_VARIABLE);
         return 1;
     };
-    let plan = plan(&env);
+    let mut plan = plan(&env);
+    if let Some(direct) = plan.direct {
+        let gateways = std::fs::read(folder.join("gateways.json")).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+        plan.commands.extend(direct_commands(&gateways, direct));
+    }
     let mut status = 0;
     for command in &plan.commands {
         let program = find_tool(&command[0]).map(|path| path.to_string_lossy().into_owned()).unwrap_or_else(|| command[0].clone());
@@ -427,7 +448,8 @@ mod tests {
         ]));
         let text = lines(&plan);
         assert_eq!(text, ["ip link set dev tun0 up", "ip addr replace 10.9.8.7/32 dev tun0", "ip route replace 10.9.8.0/24 dev tun0", "ip route replace 10.0.0.0/8 dev tun0", "ip route replace 172.16.0.0/12 dev tun0"]);
-        assert!(!text.iter().any(|line| line.contains("default")), "split tunnel keeps the kill switch");
+        assert!(!text.iter().any(|line| line.contains("default")), "the tunnel takes no default route");
+        assert_eq!(plan.direct, Some(true), "the rest goes out through eth0");
         assert!(plan.resolv_conf.is_none());
     }
 
@@ -442,6 +464,7 @@ mod tests {
     fn disconnect_clears_dns_and_the_other_events_do_nothing() {
         let plan_down = plan(&environment(&[("reason", "disconnect"), ("TUNDEV", "tun3")]));
         assert_eq!(lines(&plan_down), ["ip addr flush dev tun3"]);
+        assert_eq!(plan_down.direct, Some(false), "the kill switch is back");
         assert_eq!(plan_down.resolv_conf.as_deref(), Some(WAITING_RESOLV));
         for reason in ["pre-init", "attempt-reconnect", "", "something-new"] {
             assert_eq!(plan(&environment(&[("reason", reason)])), Plan::default(), "{reason}");
@@ -454,6 +477,16 @@ mod tests {
         assert_eq!(up, ScriptState { state: "up".into(), error: None, since: 100, address: Some("10.1.1.1".into()), dns: vec!["10.0.0.1".into()] });
         assert_eq!(state_for(&environment(&[("reason", "disconnect")]), 5).unwrap().state, "down");
         assert_eq!(state_for(&environment(&[("reason", "pre-init")]), 5), None);
+    }
+
+    #[test]
+    fn a_split_tunnel_puts_eth0_default_back_and_down_takes_it_away() {
+        let both = super::super::tunnel::Gateways { v4: Some("192.168.100.1".into()), v6: Some("fe80::1".into()) };
+        let up: Vec<String> = direct_commands(&both, true).iter().map(|command| command.join(" ")).collect();
+        assert_eq!(up, ["ip -4 route replace default via 192.168.100.1 dev eth0", "ip -6 route replace default via fe80::1 dev eth0"]);
+        let down: Vec<String> = direct_commands(&both, false).iter().map(|command| command.join(" ")).collect();
+        assert_eq!(down, ["ip -4 route del default dev eth0", "ip -6 route del default dev eth0"]);
+        assert!(direct_commands(&Default::default(), true).is_empty(), "no gateway known: the kill switch stays");
     }
 
     #[test]
@@ -504,11 +537,13 @@ mod tests {
         assert_eq!(text.last().unwrap(), "ip route replace default dev tun0");
         let pushed_default = plan(&environment(&[("script_type", "route-up"), ("ifconfig_local", "10.8.0.2"), ("ifconfig_netmask", "255.255.255.0"), ("route_network_1", "0.0.0.0"), ("route_netmask_1", "0.0.0.0")]));
         assert_eq!(lines(&pushed_default).last().unwrap(), "ip route replace default dev tun0");
-        // No redirect: the pushed routes only, and the kill switch keeps its place.
+        assert_eq!(def1.direct, None, "a full tunnel keeps the kill switch");
+        // No redirect: the pushed routes only, and the rest goes out through eth0.
         let split = plan(&environment(&[("script_type", "route-up"), ("ifconfig_local", "10.8.0.2"), ("ifconfig_netmask", "255.255.255.0"), ("route_network_1", "10.0.0.0"), ("route_netmask_1", "255.0.0.0"), ("route_network_2", "172.16.5.9"), ("route_ipv6_network_1", "fd00:1::/48")]));
         let text = lines(&split);
         assert_eq!(text, ["ip route replace 10.0.0.0/8 dev tun0", "ip route replace 172.16.5.9/32 dev tun0", "ip -6 route replace fd00:1::/48 dev tun0"]);
         assert!(!text.iter().any(|line| line.contains("default")));
+        assert_eq!(split.direct, Some(true));
         assert!(split.resolv_conf.is_none());
         // A redirect flag of "0" is not one.
         assert!(!lines(&plan(&environment(&[("script_type", "route-up"), ("ifconfig_local", "10.8.0.2"), ("redirect_gateway", "0")]))).iter().any(|line| line.contains("default")));

@@ -188,7 +188,7 @@ pub fn key_for_target(target: &str) -> (String, Option<PathBuf>) {
         return (crate::intents::normalized(target), None);
     }
     let folder = folder.canonicalize().unwrap_or_else(|_| folder.to_path_buf());
-    let origin = crate::projects::git(Some(&folder), &["remote", "get-url", "origin"]).ok().filter(|url| !url.is_empty());
+    let origin = crate::intents::origin_url(&folder);
     match origin {
         Some(origin) => (crate::intents::normalized(&origin), Some(folder)),
         None => (folder.to_string_lossy().into_owned(), Some(folder)),
