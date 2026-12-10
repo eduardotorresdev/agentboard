@@ -1359,6 +1359,204 @@ mod tests {
         let _ = std::fs::remove_dir_all(folder);
     }
 
+    // ---- OpenVPN end to end ----
+    //
+    // Need the server of `core/scripts/openvpn-e2e.sh up` (as root) and a regular user:
+    //   AGENTBOARD_OPENVPN_E2E=/tmp/openvpn-e2e AGENTBOARD_EXE=<agentboard> <test binary> --ignored --test-threads=1 smoke_openvpn
+    // They skip (pass) without that variable. The last one stops the server.
+
+    /// The folder `AGENTBOARD_OPENVPN_E2E` names, or `None` (the test skips).
+    fn openvpn_e2e() -> Option<PathBuf> {
+        let Some(folder) = std::env::var_os("AGENTBOARD_OPENVPN_E2E").map(PathBuf::from) else {
+            eprintln!("skipped: AGENTBOARD_OPENVPN_E2E names the folder of core/scripts/openvpn-e2e.sh");
+            return None;
+        };
+        built_agentboard();
+        Some(folder)
+    }
+
+    fn e2e_profile(protocol: &str, server: &str) -> VpnProfile {
+        VpnProfile { id: "work".into(), name: "Work".into(), server: server.into(), protocol: protocol.into(), username: Some("alice".into()), auth: VpnAuth::Password }
+    }
+
+    fn e2e_secret(e2e: &Path, password: &str) -> VpnSecret {
+        VpnSecret { secret: Some(password.into()), totp: None, config: Some(std::fs::read_to_string(e2e.join("client.ovpn")).unwrap()) }
+    }
+
+    fn e2e_networks(name: &str, profile: VpnProfile, secret: VpnSecret) -> (Networks, PathBuf) {
+        let folder = std::env::temp_dir().join(format!("pn-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let networks = Networks::new(&folder);
+        networks.set_profile(profile, Some(secret)).unwrap();
+        networks.set_project("e2e/app", None, ProjectNetwork { mode: NetworkMode::Vpn, profile: Some("work".into()) }).unwrap();
+        (networks, folder)
+    }
+
+    /// Runs `script` as the user inside the namespace: `(success, stdout and stderr)`.
+    fn in_namespace(namespace: &Namespace, script: &str) -> (bool, String) {
+        let mut command = namespace.prefix();
+        command.extend(["sh", "-c", script].map(String::from));
+        let output = std::process::Command::new(&command[0]).args(&command[1..]).stdin(std::process::Stdio::null()).output().unwrap();
+        (output.status.success(), format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)))
+    }
+
+    fn auth_attempts(e2e: &Path) -> usize {
+        std::fs::read_to_string(e2e.join("auth-attempts.log")).unwrap_or_default().lines().count()
+    }
+
+    /// Everything the tunnel must give: the server's own network, its DNS, the kill switch.
+    fn assert_tunnel_is_the_only_way(namespace: &Namespace) {
+        let (ok, page) = in_namespace(namespace, "curl -s --max-time 10 http://10.8.0.1:8080/");
+        assert!(ok && page.trim() == "reachable-only-through-the-vpn", "{page}");
+        let (_, resolv) = in_namespace(namespace, "cat /etc/resolv.conf");
+        assert!(resolv.contains("nameserver 10.8.0.1"), "{resolv}");
+        let (_, defaults) = in_namespace(namespace, "ip route show default; ip -6 route show default; echo ---; ip route; ip -6 route");
+        let default_routes = defaults.split("---").next().unwrap_or_default();
+        assert!(default_routes.contains("default dev tun0") && !default_routes.contains("eth0"), "the default route is the tunnel's only: {defaults}");
+        let (_, elsewhere) = in_namespace(namespace, "ip route get 1.1.1.1");
+        assert!(elsewhere.contains("dev tun0"), "{elsewhere}");
+        let (_, server) = in_namespace(namespace, "ip route get 10.99.0.2");
+        assert!(server.contains("dev eth0"), "the server itself is reached outside the tunnel: {server}");
+    }
+
+    #[test]
+    #[ignore]
+    fn smoke_openvpn_a_signs_in_and_everything_goes_through_the_tunnel() {
+        let Some(e2e) = openvpn_e2e() else { return };
+        let (networks, folder) = e2e_networks("ovpn-up", e2e_profile("openvpn", "vpn.test"), e2e_secret(&e2e, "secret"));
+        let started = Instant::now();
+        let namespace = networks.ensure("e2e/app", Duration::from_secs(60)).unwrap().unwrap();
+        eprintln!("up after {:?}", started.elapsed());
+        assert_eq!(networks.statuses()[0].state, NetworkState::Up);
+        assert_tunnel_is_the_only_way(&namespace);
+        networks.shutdown();
+        assert!(!system::is_running(namespace.holder));
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    #[ignore]
+    fn smoke_openvpn_b_a_refused_password_is_needs_auth_and_never_retried() {
+        let Some(e2e) = openvpn_e2e() else { return };
+        let (networks, folder) = e2e_networks("ovpn-auth", e2e_profile("openvpn", "vpn.test"), e2e_secret(&e2e, "wrong"));
+        let before = auth_attempts(&e2e);
+        let started = Instant::now();
+        let error = networks.ensure("e2e/app", Duration::from_secs(60)).unwrap_err();
+        eprintln!("ensure answered after {:?}: {error}", started.elapsed());
+        assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+        assert!(error.contains("refused the username or password"), "{error}");
+        assert_eq!(networks.statuses()[0].state, NetworkState::NeedsAuth);
+        // Asking again changes nothing and neither does time: the same password would be refused again.
+        assert!(networks.ensure("e2e/app", Duration::from_secs(5)).is_err());
+        std::thread::sleep(Duration::from_secs(20));
+        assert_eq!(auth_attempts(&e2e) - before, 1, "the server saw more than one sign-in");
+        assert_eq!(networks.statuses()[0].state, NetworkState::NeedsAuth);
+        // The right password, saved, signs in at once.
+        networks.set_profile(e2e_profile("openvpn", "vpn.test"), Some(e2e_secret(&e2e, "secret"))).unwrap();
+        let namespace = networks.ensure("e2e/app", Duration::from_secs(60)).unwrap().unwrap();
+        assert_eq!(networks.statuses()[0].state, NetworkState::Up);
+        assert_eq!(auth_attempts(&e2e) - before, 2);
+        assert_tunnel_is_the_only_way(&namespace);
+        networks.shutdown();
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    #[ignore]
+    fn smoke_openvpn_c_an_openvpn_server_asked_as_anyconnect_ends_with_the_protocol_hint() {
+        let Some(e2e) = openvpn_e2e() else { return };
+        let (networks, folder) = e2e_networks("ovpn-wrong", e2e_profile("anyconnect", "https://vpn.test:1194"), e2e_secret(&e2e, "secret"));
+        let before = auth_attempts(&e2e);
+        let started = Instant::now();
+        // The server speaks OpenVPN on TCP or UDP 1194 (the script's E2E_PROTO); openconnect dials TCP.
+        let tcp = std::fs::read_to_string(e2e.join("client.ovpn")).unwrap().lines().any(|line| line.trim() == "proto tcp");
+        if !tcp {
+            // Nothing listens on TCP 1194: pasta doesn't pass the refusal on, so each attempt waits out the kernel's SYN retries (~2 min).
+            eprintln!("skipped: needs the server on TCP (E2E_PROTO=tcp)");
+            return;
+        }
+        let first = networks.ensure("e2e/app", Duration::from_secs(90)).unwrap_err();
+        eprintln!("ensure answered after {:?}: {first}", started.elapsed());
+        // It tries a bounded number of times (5, backing off 1+2+4+8 s) and then says `failed`.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !matches!(networks.statuses()[0].state, NetworkState::Failed | NetworkState::NeedsAuth) {
+            assert!(Instant::now() < deadline, "still trying after 60 s: {:?}", networks.statuses()[0]);
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        eprintln!("ended after {:?}: {:?}", started.elapsed(), networks.statuses()[0]);
+        std::thread::sleep(Duration::from_secs(15));
+        let after = networks.statuses()[0].clone();
+        assert!(matches!(after.state, NetworkState::Failed | NetworkState::NeedsAuth), "{after:?}");
+        let error = after.error.unwrap_or_default();
+        assert!(error.contains("Check the profile's protocol"), "{error}");
+        assert_eq!(auth_attempts(&e2e), before, "no OpenVPN sign-in happened");
+        // `ensure` on a failed network is a user action: one more attempt at most, not before the quiet minute.
+        assert!(networks.ensure("e2e/app", Duration::from_secs(5)).is_err());
+        assert!(matches!(networks.statuses()[0].state, NetworkState::Failed | NetworkState::NeedsAuth));
+        networks.shutdown();
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// A server that restarts (its management socket takes `signal SIGUSR1`): the connection drops,
+    /// openvpn restarts itself in place and the network leaves `up` and comes back to it.
+    #[test]
+    #[ignore]
+    fn smoke_openvpn_y_a_server_that_restarts_is_followed_down_and_up_again() {
+        let Some(e2e) = openvpn_e2e() else { return };
+        let (networks, folder) = e2e_networks("ovpn-restart", e2e_profile("openvpn", "vpn.test"), e2e_secret(&e2e, "secret"));
+        let namespace = networks.ensure("e2e/app", Duration::from_secs(60)).unwrap().unwrap();
+        let before = auth_attempts(&e2e);
+        let mut management = UnixStream::connect(e2e.join("mgmt")).expect("the server's management socket");
+        std::io::Write::write_all(&mut management, b"signal SIGUSR1\nquit\n").unwrap();
+        let started = Instant::now();
+        let mut left = None;
+        while started.elapsed() < Duration::from_secs(90) {
+            let state = networks.statuses()[0].state;
+            if state != NetworkState::Up && left.is_none() {
+                left = Some(started.elapsed());
+                eprintln!("left up after {:?}: {state:?}", started.elapsed());
+            }
+            if left.is_some() && state == NetworkState::Up {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        eprintln!("up again after {:?}, sign-ins: {}", started.elapsed(), auth_attempts(&e2e) - before);
+        assert!(left.is_some(), "the network never left up");
+        assert_eq!(networks.statuses()[0].state, NetworkState::Up, "the network didn't come back");
+        assert_tunnel_is_the_only_way(&namespace);
+        networks.shutdown();
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// Last: it stops the server (through its management socket), as a provider going away.
+    #[test]
+    #[ignore]
+    fn smoke_openvpn_z_a_server_that_goes_away_takes_the_network_down_and_nothing_leaks() {
+        let Some(e2e) = openvpn_e2e() else { return };
+        let (networks, folder) = e2e_networks("ovpn-gone", e2e_profile("openvpn", "vpn.test"), e2e_secret(&e2e, "secret"));
+        let namespace = networks.ensure("e2e/app", Duration::from_secs(60)).unwrap().unwrap();
+        assert_tunnel_is_the_only_way(&namespace);
+        let mut management = UnixStream::connect(e2e.join("mgmt")).expect("the server's management socket");
+        std::io::Write::write_all(&mut management, b"signal SIGTERM\nquit\n").unwrap();
+        let stopped = Instant::now();
+        while networks.statuses()[0].state == NetworkState::Up {
+            assert!(stopped.elapsed() < Duration::from_secs(90), "the network is still up 90 s after the server went away");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        eprintln!("left up after {:?}: {:?}", stopped.elapsed(), networks.statuses()[0]);
+        // Whatever the tunnel does now, nothing may reach the world through eth0.
+        for _ in 0..10 {
+            let (_, routes) = in_namespace(&namespace, "ip route show default; ip -6 route show default");
+            assert!(!routes.contains("eth0"), "a default route leaks through eth0: {routes}");
+            let (reached, text) = in_namespace(&namespace, "curl -s --max-time 3 http://1.1.1.1/ -o /dev/null");
+            assert!(!reached, "reached the internet with the VPN down: {text}");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        networks.shutdown();
+        assert!(!system::is_running(namespace.holder));
+        let _ = std::fs::remove_dir_all(folder);
+    }
 
     #[test]
     fn a_worktrees_git_file_leads_to_its_clone() {

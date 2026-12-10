@@ -238,14 +238,22 @@ nsenter -t H -U -n --preserve-credentials \
   `<folder>/openvpn.conf` (0600; `remote` names replaced by addresses resolved on the host;
   `daemon`, `up`, `plugin` and similar directives dropped) and `<folder>/auth` (0600, user and
   password), both deleted when the attempt ends. Flags: `--dev tun0 --dev-type tun
-  --auth-user-pass --auth-nocache --script-security 2 --route-noexec --ifconfig-noexec
-  --up-restart --up/--down '<exe> network-script'`. The script reads openvpn's environment:
-  the default route goes through the tunnel only with a pushed `redirect-gateway`; otherwise
-  only the pushed routes do (kill switch). `AUTH_FAILED` is `needs_auth`. The profile's `server`
-  is only a label. `openvpn` is needed only for such profiles.
-- An `openconnect` failure that looks like a wrong protocol ("Failed to complete
-  authentication", XML or 404 answers) says: "Check the profile's protocol; for an OpenVPN
-  server, import its .ovpn."
+  --auth-user-pass --auth-nocache --auth-retry none --script-security 2 --ifconfig-noexec
+  --up-restart --up/--route-up/--down '<exe> network-script'`. openvpn adds the pushed routes itself
+  (not `--route-noexec`: it hides them, `redirect-gateway` included, from the script); the script sets
+  the address and DNS at `up` and marks the tunnel `up` at `route-up`, once the routes are in. Only a
+  pushed `redirect-gateway` (or default route) leaves a default route on the tunnel; otherwise only the
+  pushed routes work (kill switch). When openvpn restarts itself in place (the server restarted or
+  went away) `down` makes the network leave `up` (`connecting`) and `route-up` brings it back.
+  `AUTH_FAILED` is `needs_auth` (openvpn exits 0 on it, so it is read from its output) and is never
+  retried. The profile's `server` is only a label. `openvpn` is needed only for such profiles.
+- An `openconnect` failure that looks like a wrong protocol (a TLS handshake that fails, XML or
+  404 answers) says: "Check the profile's protocol; for an OpenVPN server, import its .ovpn."
+  A server that was never reached (name not found, connection refused, timeouts) is network
+  trouble, retried and finally `failed`, not `needs_auth`: openconnect ends those with "Failed to
+  complete authentication" too.
+- Checked end to end against a real OpenVPN server in a container: `core/scripts/openvpn-e2e.sh`
+  and the `smoke_openvpn_*` tests (see the header of `project_network.rs`'s tests).
 - The supervisor writes `state.json` (`{"state", "error"?, "since"}`) on every transition. Starting
   a program (`sandbox::wrap`) never waits for a VPN: it starts the network (`Networks::start`) and
   the launch is `nsenter ... -- agentboard network-wait <folder> -- bwrap ...`, which polls

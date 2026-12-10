@@ -160,7 +160,18 @@ pub(super) fn openconnect_arguments(profile: &VpnProfile, secret: &VpnSecret, re
 /// Spanish words are for a message that came in anyway.
 pub(super) fn looks_like_auth_failure(stderr: &str) -> bool {
     let text = stderr.to_lowercase();
+    // openconnect ends every failure of its first request with "Failed to complete
+    // authentication", also when the server was never reached: that is network trouble.
+    if never_reached_the_server(&text) {
+        return false;
+    }
     ["auth", "login", "password", "cookie", "credential", "autenticação", "autenticacao", "autenticación", "autenticacion", "senha", "contraseña", "contrasena"].iter().any(|word| text.contains(word))
+}
+
+/// Whether (lowercased) `openconnect` output says it couldn't talk to the server at all: not
+/// found, refused, unreachable, or a TLS handshake that failed.
+fn never_reached_the_server(text: &str) -> bool {
+    ["failed to open https connection", "failed to connect to", "getaddrinfo failed", "ssl connection failure", "connection refused", "connection timed out", "network is unreachable", "no route to host"].iter().any(|word| text.contains(word))
 }
 
 /// `openvpn`'s way of saying the server refused the username or password (its output also
@@ -177,6 +188,14 @@ const PROTOCOL_HINT: &str = "Check the profile's protocol; for an OpenVPN server
 /// AnyConnect: "Failed to complete authentication", a page that isn't XML, a 404).
 pub(super) fn with_protocol_hint(reason: &str, output: &str) -> String {
     let text = output.to_lowercase();
+    // A server that doesn't speak TLS on that port (an OpenVPN server on TCP answers a TLS
+    // hello with nothing it understands) is the wrong protocol; one that isn't there is not.
+    if text.contains("ssl connection failure") && !reason.contains(PROTOCOL_HINT) {
+        return format!("{}. {PROTOCOL_HINT}", reason.trim_end_matches(['.', ' ']));
+    }
+    if never_reached_the_server(&text) {
+        return reason.to_string();
+    }
     let wrong = ["failed to complete authentication", "unexpected 404", "unexpected http", "unexpected result", "404 not found", "xml", "unknown protocol", "unexpected"].iter().any(|word| text.contains(word));
     if wrong && !reason.contains(PROTOCOL_HINT) {
         return format!("{}. {PROTOCOL_HINT}", reason.trim_end_matches(['.', ' ']));
@@ -185,11 +204,19 @@ pub(super) fn with_protocol_hint(reason: &str, output: &str) -> String {
 }
 
 /// The line of `lines` that says why it ended: the last one that names a failure, else the last.
+/// openconnect's closing lines are generic ("Failed to open HTTPS connection to x", "Failed to
+/// complete authentication"): a specific line before them ("Failed to connect to x: Connection
+/// refused", "getaddrinfo failed ...") is the better answer when there is one.
 pub(super) fn failure_reason(lines: &[String], program: &str) -> String {
-    let named = lines.iter().rev().find(|line| {
+    let names_failure = |line: &&String| {
         let lower = line.to_lowercase();
         ["fail", "error", "denied", "refused", "invalid", "unauthorized", "unable", "cannot", "timed out"].iter().any(|word| lower.contains(word))
-    });
+    };
+    let generic = |line: &&String| {
+        let lower = line.to_lowercase();
+        lower.starts_with("failed to open https connection") || lower.starts_with("failed to complete authentication") || lower.starts_with("failed to connect to host")
+    };
+    let named = lines.iter().rev().filter(names_failure).find(|line| !generic(line)).or_else(|| lines.iter().rev().find(names_failure));
     let line = named.or_else(|| lines.iter().rev().find(|line| !line.trim().is_empty())).map(|line| line.trim().to_string()).unwrap_or_else(|| format!("{program} ended without saying why"));
     line.chars().take(300).collect()
 }
@@ -396,8 +423,10 @@ fn openvpn_device(config: &str) -> (&'static str, &'static str) {
 
 /// `openvpn`'s arguments, run in the namespace. The imported file is read first, and what is
 /// after it wins: the engine sets the device, the credentials file, and has the script (`up`
-/// and `down`) do the address, routes and DNS from openvpn's environment (`--route-noexec`,
-/// `--ifconfig-noexec`). `--up-restart` runs them again when openvpn restarts itself.
+/// and `down`) do the address and DNS from openvpn's environment (`--ifconfig-noexec`) and mark the tunnel up
+/// once its routes are in (`route-up`); openvpn adds the pushed routes itself, `redirect-gateway` included
+/// (`--route-noexec` would hide them from everybody: it gives the script no route at all). `--up-restart` runs
+/// the scripts again when openvpn restarts itself.
 pub(super) fn openvpn_arguments(folder: &Path, executable: &str, config: &str, with_credentials: bool) -> Vec<String> {
     let (device, kind) = openvpn_device(config);
     let script = format!("{} network-script", shell_quote(executable));
@@ -405,8 +434,8 @@ pub(super) fn openvpn_arguments(folder: &Path, executable: &str, config: &str, w
     if with_credentials {
         arguments.extend(["--auth-user-pass".to_string(), folder.join("auth").display().to_string()]);
     }
-    arguments.extend(["--auth-nocache", "--script-security", "2", "--route-noexec", "--ifconfig-noexec", "--up-restart"].map(String::from));
-    arguments.extend(["--up".to_string(), script.clone(), "--down".to_string(), script]);
+    arguments.extend(["--auth-nocache", "--auth-retry", "none", "--script-security", "2", "--ifconfig-noexec", "--up-restart"].map(String::from));
+    arguments.extend(["--up".to_string(), script.clone(), "--route-up".to_string(), script.clone(), "--down".to_string(), script]);
     arguments.extend(["--setenv".to_string(), super::FOLDER_VARIABLE.to_string(), folder.display().to_string()]);
     arguments.extend(["--writepid".to_string(), folder.join("openvpn.pid").display().to_string(), "--verb".to_string(), "3".to_string()]);
     arguments
@@ -712,15 +741,25 @@ fn attempt(shared: &Shared, key: &str, epoch: u64, kick: u64, ready: Ready) -> O
     }
 
     let mut up_since: Option<Instant> = None;
+    let mut currently_up = false;
     let outcome = loop {
         if shared.current(key, epoch) != Some(kick) {
             system::terminate(pid);
             let _ = child.wait();
             break Outcome::Cancelled;
         }
-        if up_since.is_none() && std::fs::read(&state_file).ok().and_then(|bytes| serde_json::from_slice::<ScriptState>(&bytes).ok()).is_some_and(|state| state.state == "up" && state.since >= started) {
-            up_since = Some(Instant::now());
-            shared.report(key, epoch, NetworkState::Up, None);
+        // The scripts of the VPN program keep `state.json`: `up` when the tunnel has its routes, `down`
+        // when it lets them go (openvpn restarts itself in place when the server goes away, with its
+        // process still running). The network follows it both ways.
+        if let Some(state) = std::fs::read(&state_file).ok().and_then(|bytes| serde_json::from_slice::<ScriptState>(&bytes).ok()).filter(|state| state.since >= started) {
+            if state.state == "up" && !currently_up {
+                currently_up = true;
+                up_since.get_or_insert_with(Instant::now);
+                shared.report(key, epoch, NetworkState::Up, None);
+            } else if state.state != "up" && currently_up {
+                currently_up = false;
+                shared.report(key, epoch, NetworkState::Connecting, None);
+            }
         }
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -729,17 +768,20 @@ fn attempt(shared: &Shared, key: &str, epoch: u64, kick: u64, ready: Ready) -> O
                 // openvpn logs to stdout; openconnect's own errors are on stderr (its stdout is chatter).
                 let stderr: Vec<String> = if program == Program::Openvpn { output.stdout.iter().chain(output.stderr.iter()).cloned().collect() } else { output.stderr.iter().cloned().collect() };
                 let all: Vec<String> = output.stdout.iter().chain(output.stderr.iter()).cloned().collect();
-                let reason = if stderr.is_empty() { failure_reason(&all, program.name()) } else { failure_reason(&stderr, program.name()) };
+                let reason = if program == Program::Openconnect || stderr.is_empty() { failure_reason(&all, program.name()) } else { failure_reason(&stderr, program.name()) };
                 let reason = if status.success() && up_since.is_some() { "the connection ended".to_string() } else { reason };
                 let text = stderr.join("\n");
-                if up_since.is_none() && !status.success() {
-                    match program {
-                        Program::Openvpn if openvpn_auth_failure(&text) => break Outcome::NeedsAuth("The OpenVPN server refused the username or password (AUTH_FAILED).".to_string()),
-                        Program::Openconnect if looks_like_auth_failure(&text) => break Outcome::NeedsAuth(with_protocol_hint(&reason, &text)),
-                        _ => {}
-                    }
+                // openconnect says "Failed to connect to ..." on its stdout (progress), so what it printed in all tells whether the server was reached.
+                let everything = all.join("\n");
+                // openvpn ends with status 0 when it stops itself on AUTH_FAILED ("SIGTERM[soft,auth-failure]"),
+                // so its sign-in refusal is read from what it printed, not from its status.
+                if program == Program::Openvpn && openvpn_auth_failure(&text) {
+                    break Outcome::NeedsAuth("The OpenVPN server refused the username or password (AUTH_FAILED).".to_string());
                 }
-                let reason = if up_since.is_none() && program == Program::Openconnect { with_protocol_hint(&reason, &text) } else { reason };
+                if up_since.is_none() && !status.success() && program == Program::Openconnect && !never_reached_the_server(&everything.to_lowercase()) && looks_like_auth_failure(&text) {
+                    break Outcome::NeedsAuth(with_protocol_hint(&reason, &everything));
+                }
+                let reason = if up_since.is_none() && program == Program::Openconnect { with_protocol_hint(&reason, &everything) } else { reason };
                 break Outcome::Dropped { was_up: up_since.is_some(), uptime: up_since.map(|since| since.elapsed()).unwrap_or_default(), reason };
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(150)),
@@ -979,12 +1021,15 @@ mod tests {
                 "--auth-user-pass",
                 "/data/networks/ab/auth",
                 "--auth-nocache",
+                "--auth-retry",
+                "none",
                 "--script-security",
                 "2",
-                "--route-noexec",
                 "--ifconfig-noexec",
                 "--up-restart",
                 "--up",
+                "'/opt/agent board/agentboard' network-script",
+                "--route-up",
                 "'/opt/agent board/agentboard' network-script",
                 "--down",
                 "'/opt/agent board/agentboard' network-script",
@@ -1000,6 +1045,25 @@ mod tests {
         let without = openvpn_arguments(Path::new("/f"), "/bin/a", "dev tap\n", false);
         assert!(!without.contains(&"--auth-user-pass".to_string()));
         assert_eq!(&without[2..6], ["--dev", "tap0", "--dev-type", "tap"], "the file's tap is kept");
+    }
+
+    #[test]
+    fn a_server_that_was_never_reached_is_network_trouble_not_a_refused_sign_in() {
+        // What openconnect 9 prints (stderr), as seen against a closed port, an unknown name and an OpenVPN server on TCP.
+        let refused = ["Failed to connect to 10.99.0.2:9999: Connection refused", "Failed to connect to host 10.99.0.2", "Failed to open HTTPS connection to 10.99.0.2", "Failed to complete authentication"].join("\n");
+        let unknown = ["getaddrinfo failed for host 'vpn.invalid': Name or service not known", "Failed to open HTTPS connection to vpn.invalid", "Failed to complete authentication"].join("\n");
+        let tls = ["SSL connection failure: Error in the pull function.", "Failed to open HTTPS connection to vpn.test", "Failed to complete authentication"].join("\n");
+        for text in [&refused, &unknown, &tls] {
+            assert!(!looks_like_auth_failure(text), "{text}");
+        }
+        let lines = |text: &str| text.lines().map(String::from).collect::<Vec<_>>();
+        assert_eq!(failure_reason(&lines(&refused), "openconnect"), "Failed to connect to 10.99.0.2:9999: Connection refused");
+        assert!(failure_reason(&lines(&unknown), "openconnect").starts_with("getaddrinfo failed"));
+        // Only a TLS handshake that fails says the other end isn't speaking AnyConnect.
+        assert_eq!(with_protocol_hint("Failed to connect to 10.99.0.2:9999: Connection refused", &refused), "Failed to connect to 10.99.0.2:9999: Connection refused");
+        assert!(with_protocol_hint("SSL connection failure: Error in the pull function.", &tls).ends_with(PROTOCOL_HINT));
+        // A wrong password still is one.
+        assert!(looks_like_auth_failure("Login failed.\nFailed to complete authentication"));
     }
 
     #[test]
