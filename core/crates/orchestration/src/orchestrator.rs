@@ -1538,7 +1538,10 @@ impl Turn<'_> {
                 let data_folder = self.data_folder.clone();
                 self.create(request, board, move |projects| {
                     // A project whose network a board already recorded here clones inside it.
-                    let _namespace = match clone.as_deref().map(|url| crate::network_intents::scope_for_clone(&crate::network_intents::Live, url, &data_folder)) {
+                    let _namespace = match clone.as_deref().map(|url| crate::network_intents::scope_for_clone(&crate::network_intents::Live, url, &data_folder, &|line| {
+                        let progress = crate::IntentProgress { step: "network".into(), share: None, line: Some(line.to_string()) };
+                        asking.send(&BoardEvent::Progress { id: request, progress }.encoded());
+                    })) {
                         Some(Err(reason)) => return Err(reason),
                         Some(Ok(scope)) => scope,
                         None => None,

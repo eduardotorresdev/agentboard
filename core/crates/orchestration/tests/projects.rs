@@ -132,6 +132,8 @@ fn a_clone_takes_its_name_from_the_url_and_a_failed_one_leaves_nothing() {
     let failed = create_project(&projects, Some("gone"), Some("https://repos.invalid/missing.git"));
     assert!(failed.is_err());
     assert!(!projects.join("gone").exists(), "the failed clone's folder stays");
+    let left: Vec<_> = std::fs::read_dir(&projects).unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).filter(|name| name.contains(".partial-")).collect();
+    assert!(left.is_empty(), "{left:?}");
     assert!(create_project(&projects, Some("x"), Some("file:///etc")).unwrap_err().contains("https or ssh"));
     assert!(!projects.join("x").exists());
 }
@@ -189,7 +191,15 @@ fn a_failed_worktree_undoes_its_branch_and_folder_only() {
     assert!(!projects.join("app-worktrees").exists(), "the folder it made stays");
     assert_eq!(git(&repository, &["branch", "--list", "main"]), "* main");
 
-    // The worktree can't be written: the branch it made goes again.
+    // An empty folder an earlier failed first worktree left goes with the next failure.
+    std::fs::create_dir_all(projects.join("app-worktrees")).unwrap();
+    assert!(create_worktree(&projects, &repository, "main").is_err());
+    assert!(!projects.join("app-worktrees").exists());
+    // The worktree can't be written: the branch it made goes again. (Root writes anywhere.)
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
     let parent = projects.join("app-worktrees");
     std::fs::create_dir_all(&parent).unwrap();
     std::fs::set_permissions(&parent, std::os::unix::fs::PermissionsExt::from_mode(0o555)).unwrap();
@@ -197,5 +207,5 @@ fn a_failed_worktree_undoes_its_branch_and_folder_only() {
     std::fs::set_permissions(&parent, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     assert!(failed.is_err());
     assert_eq!(git(&repository, &["branch", "--list", "fix"]), "", "the branch it made stays");
-    assert!(parent.exists(), "a folder that was there goes");
+    assert!(!parent.exists(), "an empty folder a failed first worktree left goes");
 }
