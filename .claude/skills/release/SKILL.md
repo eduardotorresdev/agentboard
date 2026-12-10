@@ -21,6 +21,10 @@ https://github.com/eduardotorresdev/agentboard/releases/latest/download/AgentBoa
    and read its tail; it ends with the release URL.
 4. Check: `curl -sL -o /dev/null -w "%{http_code} %{size_download}\n" <latest download URL>` gives 200
    and ~14 MB.
+5. Sign the Linux hosts: `gh workflow run release --ref main -f version=<x.y.z> -f sign_only=true`.
+   It adds `SHA256SUMS` and `SHA256SUMS.sig` (the key is only in GitHub's secrets); hosts update
+   only to a signed release. `gh workflow run release -f version=<x.y.z>` instead does steps 3 to 5
+   on GitHub.
 
 `scripts/release <x.y.z> --no-publish` stops at a notarized `dist/AgentBoard.dmg`, for trying it first.
 
