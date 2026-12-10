@@ -175,7 +175,8 @@ struct Rig {
 }
 
 @MainActor @Test(.enabled(if: RustCore.binary != nil)) func worktreesAreCreatedListedAndRemovedOnAHostThroughItsCore() async throws {
-    let rig = try await Rig()
+    // This Mac apart: with the same core, it would hear the host's worktrees as its own.
+    let rig = try await Rig(localCore: false)
     defer { rig.cleanUp() }
     let clone = rig.home.appendingPathComponent("agentboard/projects/repo").path
     let caller = AgentRecord(id: UUID(), worktree: rig.repo.path, providerID: "claude", name: "Agent", frame: .zero,
