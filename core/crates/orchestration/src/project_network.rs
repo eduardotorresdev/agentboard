@@ -918,7 +918,19 @@ impl Networks {
                         let alive = read_pid(&folder.join("holder.pid")).is_some_and(|pid| is_holder(pid, &folder));
                         // A namespace kept from before a restart in place is up as far as `isolated` goes.
                         let state = if alive && row.network.mode == NetworkMode::Isolated { NetworkState::Up } else { NetworkState::Down };
-                        (state, std::fs::metadata(folder.join("holder.pid")).and_then(|meta| meta.modified()).ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()).map_or_else(now, |elapsed| elapsed.as_secs() as i64), None)
+                        let since = std::fs::metadata(folder.join("holder.pid")).and_then(|meta| meta.modified()).ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()).map_or_else(now, |elapsed| elapsed.as_secs() as i64);
+                        // Another process (the core, for `agentboard network status`) runs it: what
+                        // its state file says, error included.
+                        let written = std::fs::read(folder.join("state.json")).ok().and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+                        let written_state = written.as_ref().and_then(|value| serde_json::from_value::<NetworkState>(value.get("state")?.clone()).ok());
+                        match (alive, written_state) {
+                            (true, Some(written_state)) => (
+                                written_state,
+                                written.as_ref().and_then(|value| value.get("since")?.as_i64()).unwrap_or(since),
+                                written.as_ref().and_then(|value| value.get("error")?.as_str().map(String::from)),
+                            ),
+                            _ => (state, since, written.as_ref().and_then(|value| value.get("error")?.as_str().map(String::from))),
+                        }
                     }
                 };
                 NetworkStatus { project: row.key, mode: row.network.mode, profile: row.network.profile, state, since, error }

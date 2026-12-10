@@ -4,7 +4,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, ToSocketAddrs};
-use std::path::Path;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -409,7 +410,43 @@ pub(super) fn openvpn_config(config: &str, resolved: &BTreeMap<String, Vec<IpAdd
         text.push_str(line);
         text.push('\n');
     }
+    text.push_str(&legacy_cipher_lines(config));
     text
+}
+
+/// openvpn 2.6 negotiates only `data-ciphers` (GCM and ChaCha20 by default): a file of an older
+/// server that names a `cipher` (often AES-256-CBC) and no `data-ciphers` connects, gets its
+/// routes, then fails with "negotiated cipher not allowed". Its cipher is allowed too.
+pub(super) fn legacy_cipher_lines(config: &str) -> String {
+    let mut cipher = None;
+    for (_, line) in outside_blocks(config) {
+        match config_words(line).as_slice() {
+            [word, ..] if word == "data-ciphers" || word == "ncp-ciphers" => return String::new(),
+            [word, value, ..] if word == "cipher" => cipher = Some(value.clone()),
+            _ => {}
+        }
+    }
+    let Some(cipher) = cipher else { return String::new() };
+    let mut allowed = vec!["AES-256-GCM", "AES-128-GCM", "CHACHA20-POLY1305"];
+    if !allowed.iter().any(|known| known.eq_ignore_ascii_case(&cipher)) {
+        allowed.push(&cipher);
+    }
+    format!("data-ciphers {}\ndata-ciphers-fallback {cipher}\n", allowed.join(":"))
+}
+
+/// A line of openvpn's output that says the session can't work as configured: it would retry it
+/// forever (signing in each time), so the network stops and shows it instead.
+pub(super) fn openvpn_configuration_error(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    ["options error", "process-push-msg-failed", "negotiated cipher not allowed", "failed to import crypto options", "cannot load certificate", "cannot load ca certificate"].iter().any(|marker| lower.contains(marker))
+}
+
+/// The last line of openvpn's output that says what went wrong, for the board.
+pub(super) fn openvpn_last_error(lines: &[String]) -> Option<String> {
+    lines.iter().rev().find(|line| {
+        let lower = line.to_lowercase();
+        lower.contains("error") || lower.contains("auth_failed") || lower.contains("negotiated cipher") || lower.contains("failed")
+    }).map(|line| line.trim().chars().take(300).collect())
 }
 
 /// The tunnel device the file asks for: `tap` when it says so, else `tun`.
@@ -507,6 +544,8 @@ impl Schedule {
 
 enum Outcome {
     NeedsAuth(String),
+    /// Can't work as configured: no retry until the profile changes.
+    Failed(String),
     Dropped { was_up: bool, uptime: Duration, reason: String },
     Cancelled,
 }
@@ -545,6 +584,12 @@ pub(super) fn supervise(shared: Arc<Shared>, key: String, epoch: u64) {
                     return;
                 }
                 // Kicked (the profile changed): `restart` already reset the schedule.
+            }
+            Outcome::Failed(reason) => {
+                eprintln!("agentboard core: project network {key}: {reason}");
+                shared.ended_attempt(&key, epoch);
+                shared.give_up(&key, epoch, reason);
+                return;
             }
             Outcome::NeedsAuth(reason) => {
                 eprintln!("agentboard core: project network {key}: sign-in refused: {reason}");
@@ -687,9 +732,13 @@ struct Output {
     stderr: VecDeque<String>,
 }
 
-fn collect(stream: impl std::io::Read + Send + 'static, output: Arc<Mutex<Output>>, errors: bool) {
+fn collect(stream: impl std::io::Read + Send + 'static, output: Arc<Mutex<Output>>, errors: bool, log: Option<PathBuf>) {
     std::thread::spawn(move || {
+        let mut log = log.and_then(|path| std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path).ok());
         for line in BufReader::new(stream).lines().map_while(Result::ok) {
+            if let Some(file) = log.as_mut() {
+                let _ = writeln!(file, "{line}");
+            }
             let mut output = output.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let lines = if errors { &mut output.stderr } else { &mut output.stdout };
             if lines.len() == 60 {
@@ -737,12 +786,17 @@ fn attempt(shared: &Shared, key: &str, epoch: u64, kick: u64, ready: Ready) -> O
         let _ = stdin.write_all(ready.stdin.as_bytes());
     }
     let output = Arc::new(Mutex::new(Output::default()));
+    // What the program says, for the user to read when it fails (`<folder>/<program>.log`, the
+    // last run's; credentials go on stdin or in a file, never in its output).
+    let log = folder.join(format!("{}.log", program.name()));
+    let _ = std::fs::remove_file(&log);
     if let Some(stdout) = child.stdout.take() {
-        collect(stdout, output.clone(), false);
+        collect(stdout, output.clone(), false, Some(log.clone()));
     }
     if let Some(stderr) = child.stderr.take() {
-        collect(stderr, output.clone(), true);
+        collect(stderr, output.clone(), true, Some(log));
     }
+    let mut shown_error: Option<String> = None;
 
     let mut up_since: Option<Instant> = None;
     let mut currently_up = false;
@@ -788,7 +842,24 @@ fn attempt(shared: &Shared, key: &str, epoch: u64, kick: u64, ready: Ready) -> O
                 let reason = if up_since.is_none() && program == Program::Openconnect { with_protocol_hint(&reason, &everything) } else { reason };
                 break Outcome::Dropped { was_up: up_since.is_some(), uptime: up_since.map(|since| since.elapsed()).unwrap_or_default(), reason };
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(150)),
+            Ok(None) => {
+                if program == Program::Openvpn && !currently_up {
+                    let lines: Vec<String> = output.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).stdout.iter().cloned().collect();
+                    if let Some(line) = lines.iter().find(|line| openvpn_configuration_error(line)) {
+                        let reason = format!("The VPN can't connect as configured: {}", line.trim().chars().take(300).collect::<String>());
+                        system::terminate(pid);
+                        let _ = child.wait();
+                        break Outcome::Failed(reason);
+                    }
+                    // While it keeps trying, the board sees why.
+                    let last = openvpn_last_error(&lines);
+                    if last.is_some() && last != shown_error {
+                        shown_error = last.clone();
+                        shared.report(key, epoch, NetworkState::Connecting, last);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(150))
+            }
             Err(error) => break Outcome::Dropped { was_up: up_since.is_some(), uptime: Duration::ZERO, reason: error.to_string() },
         }
     };
@@ -1082,5 +1153,29 @@ mod tests {
         profile.username = None;
         assert_eq!(openvpn_missing(&profile, &VpnSecret { secret: None, ..with_file.clone() }), None, "a certificate alone signs in");
         assert_eq!(openvpn_credentials(&profile, &with_file), None);
+    }
+
+    #[test]
+    fn a_legacy_cipher_is_allowed_unless_the_file_says_which() {
+        let config = "client\ncipher AES-256-CBC\nremote vpn.example.com 1194\n<ca>\ncipher NOT-THIS\n</ca>\n";
+        assert_eq!(legacy_cipher_lines(config), "data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-256-CBC\ndata-ciphers-fallback AES-256-CBC\n");
+        assert!(openvpn_config(config, &BTreeMap::new()).ends_with("data-ciphers-fallback AES-256-CBC\n"));
+        assert_eq!(legacy_cipher_lines("cipher AES-256-CBC\ndata-ciphers AES-256-CBC\n"), "");
+        assert_eq!(legacy_cipher_lines("client\n"), "");
+        assert_eq!(legacy_cipher_lines("cipher AES-256-GCM\n"), "data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305\ndata-ciphers-fallback AES-256-GCM\n");
+    }
+
+    #[test]
+    fn openvpn_configuration_errors_stop_and_say_why() {
+        let lines: Vec<String> = [
+            "PUSH: Received control message: 'PUSH_REPLY,route 10.0.0.0'",
+            "Error: negotiated cipher not allowed - AES-256-CBC not in AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305",
+            "OPTIONS ERROR: failed to import crypto options",
+            "SIGUSR1[soft,process-push-msg-failed] received, process restarting",
+            "Restart pause, 256 second(s)",
+        ].map(String::from).to_vec();
+        assert!(lines.iter().any(|line| openvpn_configuration_error(line)));
+        assert!(!openvpn_configuration_error("TLS Error: TLS key negotiation failed to occur within 60 seconds"));
+        assert_eq!(openvpn_last_error(&lines).as_deref(), Some("SIGUSR1[soft,process-push-msg-failed] received, process restarting"));
     }
 }
