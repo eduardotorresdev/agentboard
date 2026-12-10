@@ -98,8 +98,8 @@ inside the namespace, connected to the core over a Unix socket. A connection to
 
 ## Sign-in and MFA
 
-- Password or token: asked once in the app, sent to the host over the paired channel, kept in
-  its secret store.
+- Password or token: asked once in the app, kept in the Mac's Keychain, sent to each host over
+  the paired channel, kept in its secret store.
 - SAML or SSO: the host runs `openconnect --authenticate` inside the namespace; the login page is
   opened as a browser card on the board (whose traffic goes through that project's network),
   and the resulting cookie goes to `openconnect` on stdin.
@@ -115,17 +115,43 @@ inside the namespace, connected to the core over a Unix socket. A connection to
 - `openconnect` runs in its own cgroup leaf (`vpn-<project>`), like agents, so OOM handling
   never takes it with the core.
 
+## Configured once, inherited by every host
+
+The setting belongs to the project, and projects are replicated (docs/pairing.md,
+"Organizations and projects"), so it is made once, from the Mac app or any board, and every
+paired Linux host with a checkout of the project applies it. One Rust core runs everywhere
+(docs/rust-core-everywhere.md): the code is the same on the Mac and on Linux, and the namespace
+part is `cfg(target_os = "linux")`.
+
+- **On the Mac app**: the project's settings get a Network section (host, isolated, VPN) and a
+  VPN profiles list in the organization's settings. A Mac checkout of a `vpn` project shows
+  "Needs a Linux host" and runs on the host's network; the Mac is where it is configured, not
+  where it runs.
+- **What is replicated** (lane `sync`, HLC like every replicated row): the profile without its
+  secret, and the project's mode and profile. A host paired after the fact gets them with the
+  rest of the organization.
+- **The secret** (password or token) is never a replicated row. Saving it on the Mac keeps it in
+  the Mac's Keychain and sends it, over the paired channel, to each host with `control` that has
+  a checkout of the project; each keeps it in its own secret store. A new checkout on another
+  host asks the Mac for it (or asks the user when no board holding it is online). Removing the
+  profile or unpairing a host deletes it there.
+- **SSO and MFA happen per host**, since the session cookie is the host's own. The login opens
+  as a browser card on the Mac board whose traffic goes through that host's project network;
+  the code prompt shows "waiting for you" on the board. No VPN client runs on the Mac.
+- **State is per host**: each checkout reports `down`, `connecting`, `needs_auth`, `up` or
+  `failed`; the project shows one per host.
+
 ## Storage
 
-In the host's `agentboard.db`, local tables (never replicated):
+In `agentboard.db` (every host and the apps' cache):
 
-- `vpn_profiles(id, name, server, protocol, username, auth, created)`: `auth` is
-  `password | token | sso`. No secret in the database.
-- `project_network(project, mode, profile?, keep_up)`.
+- Replicated `vpn_profiles(id TEXT PRIMARY KEY, organization, name, server, protocol, username,
+  auth, hlc TEXT, deleted INTEGER)`: `auth` is `password | token | sso`. No secret.
+- Replicated `projects` gains `network TEXT` (`host | isolated | vpn`) and `vpn_profile TEXT`.
+- Local `project_network_state(project, state, since, error)`, never replicated.
 
-The secret goes in the host's secret store keyed by profile id. Boards see a project's mode and
-state (`down`, `connecting`, `needs_auth`, `up`, `failed`) as part of the project's status,
-never the profile's server or secret.
+Secrets: the Mac's Keychain, and on each Linux host a 0600 store outside every sandbox, keyed by
+profile id. Never in a database, never in a sync row.
 
 ## Requirements on the host
 
@@ -137,6 +163,7 @@ never the profile's server or secret.
 ## Commands
 
 ```
+# on a host, without the app (the same rows the app writes)
 agentboard vpn add <name> --server vpn.example.com --protocol anyconnect --user me
 agentboard vpn login <name>          # asks for the password or runs the SSO flow
 agentboard project add <url> --network vpn:<name>   # clone through the VPN
