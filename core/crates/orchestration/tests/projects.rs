@@ -204,7 +204,8 @@ fn a_failed_worktree_undoes_its_branch_and_folder_only() {
     std::fs::create_dir_all(&parent).unwrap();
     std::fs::set_permissions(&parent, std::os::unix::fs::PermissionsExt::from_mode(0o555)).unwrap();
     let failed = create_worktree(&projects, &repository, "fix");
-    std::fs::set_permissions(&parent, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    // Gone already when the failure took the empty folder with it.
+    let _ = std::fs::set_permissions(&parent, std::os::unix::fs::PermissionsExt::from_mode(0o755));
     assert!(failed.is_err());
     assert_eq!(git(&repository, &["branch", "--list", "fix"]), "", "the branch it made stays");
     assert!(!parent.exists(), "an empty folder a failed first worktree left goes");
