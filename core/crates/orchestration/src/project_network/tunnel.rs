@@ -370,7 +370,7 @@ mod tests {
 
     #[test]
     fn password_profiles_read_the_password_from_stdin() {
-        let secret = VpnSecret { secret: Some("hunter2".into()), totp: None };
+        let secret = VpnSecret { secret: Some("hunter2".into()), totp: None, config: None };
         let (arguments, stdin) = openconnect_arguments(&profile(VpnAuth::Password), &secret, &["203.0.113.9".parse().unwrap()], "/opt/agent board/agentboard", Path::new("/data/token")).unwrap();
         assert_eq!(
             arguments,
@@ -392,7 +392,7 @@ mod tests {
 
     #[test]
     fn totp_profiles_give_openconnect_the_seed() {
-        let secret = VpnSecret { secret: Some("pw".into()), totp: Some("jbsw y3dp-ehpk 3pxp".into()) };
+        let secret = VpnSecret { secret: Some("pw".into()), totp: Some("jbsw y3dp-ehpk 3pxp".into()), config: None };
         let (arguments, stdin) = openconnect_arguments(&profile(VpnAuth::Totp), &secret, &[], "/bin/agentboard", Path::new("/data/token")).unwrap();
         assert!(arguments.contains(&"--passwd-on-stdin".to_string()));
         assert!(arguments.contains(&"--token-mode=totp".to_string()));
@@ -401,7 +401,7 @@ mod tests {
         assert_eq!(token_file_text(&secret).unwrap(), "base32:JBSWY3DPEHPK3PXP");
         assert!(!arguments.iter().any(|argument| argument.starts_with("--resolve")), "nothing resolved, nothing pinned");
         assert_eq!(stdin, "pw\n");
-        let bad = VpnSecret { secret: Some("pw".into()), totp: Some("not base32!".into()) };
+        let bad = VpnSecret { secret: Some("pw".into()), totp: Some("not base32!".into()), config: None };
         assert!(openconnect_arguments(&profile(VpnAuth::Totp), &bad, &[], "/bin/agentboard", Path::new("/data/token")).is_err());
     }
 

@@ -272,7 +272,7 @@ mod tests {
     fn secrets_are_private_files() {
         let folder = scratch("secrets");
         let store = Store::new(&folder);
-        let secret = VpnSecret { secret: Some("hunter2".into()), totp: Some("JBSWY3DPEHPK3PXP".into()) };
+        let secret = VpnSecret { secret: Some("hunter2".into()), totp: Some("JBSWY3DPEHPK3PXP".into()), config: None };
         store.put_secret("office", &secret).unwrap();
         store.put_secret("office", &secret).unwrap();
         let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
