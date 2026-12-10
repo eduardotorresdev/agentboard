@@ -16,4 +16,13 @@ struct ChatTests {
         #expect(!ChatMessage.waiting(merged, chat: chat, agent: agent))
         #expect(ChatMessage.waiting([early], chat: chat, agent: agent))
     }
+
+    @Test func aReplyCarriesTheQuoteAndSplitsBackApart() {
+        let sent = ChatQuote.compose("yes, do it", quoting: "Shall I run\nthe tests?")
+        #expect(sent == "> Shall I run\n> the tests?\n\nyes, do it")
+        let parts = ChatQuote.split(sent)
+        #expect(parts.quote == "Shall I run\nthe tests?")
+        #expect(parts.body == "yes, do it")
+        #expect(ChatQuote.split("> just a quote").quote == nil)
+    }
 }

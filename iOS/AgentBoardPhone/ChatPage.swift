@@ -290,13 +290,28 @@ struct ChatPage: View {
 
     private func send() {
         guard let agent = current else { return }
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        let typed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !typed.isEmpty || !attachments.isEmpty, !sending else { return }
         link.composerNotices[element.id] = nil
-        // The core keeps it and sends it back to every board, this one too.
         let quoted = replying.map { ChatQuote.split($0.text).body }
-        link.send(BoardSay.sendChat(element.id, to: agent.id, quoted.map { ChatQuote.compose(text, quoting: $0) } ?? text))
-        draft = ""
-        replying = nil
+        let files = attachments
+        sending = true
+        Task {
+            defer { sending = false }
+            // The files go to the host first; their paths reach the agent in the message.
+            var paths: [String] = []
+            for file in files {
+                do { paths.append(try await link.uploadAttachment(file.data, named: file.name)) } catch {
+                    link.composerNotices[element.id] = "Couldn't attach \(file.name): \(error.localizedDescription)"
+                    return
+                }
+            }
+            let text = (typed + " " + paths.map(ComposerDraft.typed).joined()).trimmingCharacters(in: .whitespacesAndNewlines)
+            // The core keeps it and sends it back to every board, this one too.
+            link.send(BoardSay.sendChat(element.id, to: agent.id, quoted.map { ChatQuote.compose(text, quoting: $0) } ?? text))
+            draft = ""
+            attachments = []
+            replying = nil
+        }
     }
 }

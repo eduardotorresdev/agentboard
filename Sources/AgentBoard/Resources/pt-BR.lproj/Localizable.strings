@@ -831,6 +831,14 @@
 "Copies the message." = "Copia a mensagem.";
 "Clears this conversation from the card. The agent keeps its own." = "Limpa esta conversa do cartão. O agente mantém a dele.";
 "Clear conversation" = "Limpar conversa";
+"Reply" = "Responder";
+"Answers this message; it goes with yours as a quote." = "Responde esta mensagem; ela vai junto com a sua como citação.";
+"Cancel reply" = "Cancelar resposta";
+"Sends the next message without the quote." = "Envia a próxima mensagem sem a citação.";
+"Remove %@" = "Remover %@";
+"Sending" = "Enviando";
+"Force send" = "Forçar envio";
+"Messages wait while you have text typed in the agent's terminal. Sends them now; your typed text goes with the first one." = "As mensagens esperam enquanto há texto digitado no terminal do agente. Envia agora; o texto digitado vai junto com a primeira.";
 "Clear this conversation?" = "Limpar esta conversa?";
 "Clear" = "Limpar";
 "The messages with %@ leave this card. This can't be undone." = "As mensagens com %@ saem deste cartão. Isso não pode ser desfeito.";

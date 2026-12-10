@@ -44,3 +44,22 @@ public struct ChatMessage: Codable, Hashable, Identifiable, Sendable {
         messages.last { $0.chat == chat && $0.agent == agent }?.mine == true
     }
 }
+
+/// A reply carries the message it answers as a markdown quote ahead of the text, so the agent
+/// reads it too; the bubble shows it apart. The phone has the same (iOS/AgentBoardPhone/ChatPage.swift).
+public enum ChatQuote {
+    public static func compose(_ text: String, quoting quoted: String) -> String {
+        let short = quoted.count > 300 ? String(quoted.prefix(300)) + "…" : quoted
+        return short.split(separator: "\n", omittingEmptySubsequences: false).map { "> " + $0 }.joined(separator: "\n") + "\n\n" + text
+    }
+
+    /// The leading quote, if any, and the rest.
+    public static func split(_ text: String) -> (quote: String?, body: String) {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        let quoted = lines.prefix { $0.hasPrefix(">") }
+        guard !quoted.isEmpty, quoted.count < lines.count else { return (nil, text) }
+        let quote = quoted.map { line in line.dropFirst().drop(while: { $0 == " " }) }.joined(separator: "\n")
+        let body = lines.dropFirst(quoted.count).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return (quote, body)
+    }
+}

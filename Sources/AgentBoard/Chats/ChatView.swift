@@ -14,6 +14,10 @@ struct ChatView: View {
     @State private var notice: String?
     /// The agent whose conversation the user asked to clear, while the confirmation is open.
     @State private var clearing: AgentRecord?
+    /// The agent's message the next one answers: it goes ahead of the text as a quote.
+    @State private var replying: ChatMessage?
+    /// Files attached to the next message, as their paths on the agent's machine.
+    @State private var attached: [String] = []
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -31,6 +35,13 @@ struct ChatView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .animation(.snappy, value: replying)
+        .onChange(of: selected) { replying = nil }
+    }
+
+    /// The agent hasn't answered yet, and nothing of the user's waits behind its terminal.
+    private func typing(_ agent: UUID) -> Bool {
+        chats.waiting.contains([id, agent]) && chats.agentStore(of: id)?.heldMessages[agent] == nil
     }
 
     /// Who the conversation is with, and the other connected agents to switch to.
@@ -39,7 +50,7 @@ struct ChatView: View {
             Avatar(provider: current.providerID)
             VStack(alignment: .leading, spacing: 1) {
                 Text(current.name).font(Theme.Font.heading).foregroundStyle(Theme.ink).lineLimit(1)
-                if chats.waiting.contains([id, current.id]) {
+                if typing(current.id) {
                     Text(L("typing…")).font(Theme.Font.caption).foregroundStyle(Theme.accentText)
                 }
             }
@@ -86,18 +97,24 @@ struct ChatView: View {
 
     private func conversation(with agent: UUID) -> some View {
         let messages = (chats.messages[id] ?? []).filter { $0.agent == agent }
-        let typing = chats.waiting.contains([id, agent])
+        let typing = typing(agent)
+        // The core holds the newest ones while the user has text typed in the agent's terminal.
+        let held = messages.filter(\.mine).suffix(chats.agentStore(of: id)?.heldMessages[agent] ?? 0).map(\.id)
         return GeometryReader { outer in ScrollViewReader { reader in
             ScrollView {
-                LazyVStack(spacing: 0) {
+                // Not lazy: a LazyVStack measures rows as they scroll in and moves the content
+                // when they differ from its guess, so a scroll down jumped up now and then.
+                VStack(spacing: 0) {
                     ForEach(Array(messages.enumerated()), id: \.element.id) { index, message in
                         let previous = index > 0 ? messages[index - 1] : nil
                         let next = index + 1 < messages.count ? messages[index + 1] : nil
                         if previous.map({ Calendar.current.isDate($0.time, inSameDayAs: message.time) }) != true {
                             DayChip(date: message.time).padding(.vertical, 8)
                         }
-                        Bubble(message: message, tail: next?.mine != message.mine, viewport: outer.size.height)
+                        Bubble(message: message, tail: next?.mine != message.mine, viewport: outer.size.height,
+                               held: held.contains(message.id), reply: message.mine ? nil : { replying = message; focused = true })
                             .padding(.top, previous?.mine == message.mine ? 2 : 8)
+                        if message.id == held.last { forceSend(to: agent) }
                     }
                     if typing { TypingBubble().padding(.top, 8) }
                     Color.clear.frame(height: 1).id("end")
@@ -105,16 +122,32 @@ struct ChatView: View {
                 .padding(.horizontal, 12).padding(.vertical, 8)
             }
             .coordinateSpace(name: Bubble.viewport)
-            .onChange(of: messages.reduce(typing ? 1 : 0) { $0 + 1 + $1.text.count }, initial: true) { _, _ in
-                withAnimation(.smooth) { reader.scrollTo("end", anchor: .bottom) }
-            }
+            // Opens on the newest message and follows each new one, the user's own too.
+            .defaultScrollAnchor(.bottom)
+            .onChange(of: messages.last?.id) { withAnimation(.smooth) { reader.scrollTo("end", anchor: .bottom) } }
+            .onChange(of: typing) { if typing { withAnimation(.smooth) { reader.scrollTo("end", anchor: .bottom) } } }
         } }
         .frame(maxHeight: .infinity)
     }
 
+    /// Under the last held message: delivers what waits behind the agent's terminal now.
+    private func forceSend(to agent: UUID) -> some View {
+        Button { chats.agentStore(of: id)?.send(.deliverHeld(agent)) } label: {
+            Text(L("Force send")).font(Theme.Font.label).foregroundStyle(Theme.onAccent)
+                .padding(.horizontal, 12).frame(height: 26)
+                .background(Theme.accent, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .help(L("Messages wait while you have text typed in the agent's terminal. Sends them now; your typed text goes with the first one."))
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .padding(.top, 4)
+    }
+
     private func composer(to agent: UUID) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            if let notice {
+            if let quoted = replying { replyBar(quoted) }
+            if !attached.isEmpty { chips }
+            if let notice = notice ?? chats.agentStore(of: id)?.composerNotices[agent] {
                 Text(notice).font(Theme.Font.caption).foregroundStyle(Theme.danger).lineLimit(2)
             }
             HStack(alignment: .bottom, spacing: 6) {
@@ -151,7 +184,7 @@ struct ChatView: View {
                     .padding(.horizontal, 12).padding(.vertical, 8)
                     .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
                     .onChange(of: draft) { notice = nil }
-                let empty = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let empty = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attached.isEmpty
                 Button { send(to: agent) } label: { Round(symbol: "arrow.up", on: !empty) }
                     .buttonStyle(.plain).disabled(empty)
                     .help(L("Sends the message to the agent (↩). Shift-Return breaks the line."))
@@ -165,11 +198,60 @@ struct ChatView: View {
         }
     }
 
+    /// The message being answered, above the field, with a button to drop it.
+    private func replyBar(_ quoted: ChatMessage) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrowshape.turn.up.left").font(Theme.Font.caption).foregroundStyle(Theme.accentText)
+            Text(ChatQuote.split(quoted.text).body).font(Theme.Font.caption).foregroundStyle(Theme.inkMuted).lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button { replying = nil } label: {
+                Image(systemName: "xmark").font(Theme.Font.label).foregroundStyle(Theme.ink)
+                    .frame(width: 24, height: 24)
+                    .background(Theme.surface, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .help(L("Sends the next message without the quote."))
+            .accessibilityLabel(L("Cancel reply"))
+        }
+        .padding(.leading, 10).padding(.trailing, 6).padding(.vertical, 6)
+        .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
+    }
+
+    /// The files going with the next message, each with a button to leave it out.
+    private var chips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(attached, id: \.self) { path in
+                    let name = (path as NSString).lastPathComponent
+                    HStack(spacing: 6) {
+                        Image(systemName: "doc").font(Theme.Font.caption)
+                        Text(name).font(Theme.Font.caption).lineLimit(1)
+                        Button { withAnimation(.snappy) { attached.removeAll { $0 == path } } } label: {
+                            Image(systemName: "xmark").font(Theme.Font.caption)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(L("Remove \(name)"))
+                    }
+                    .foregroundStyle(Theme.ink)
+                    .padding(.horizontal, 10).frame(height: 26)
+                    .background(Theme.surfaceDeep, in: Capsule())
+                    .help(path)
+                }
+            }
+        }
+    }
+
     private func send(to agent: UUID) {
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        if let reason = chats.send(text, from: id, to: agent) { return notice = reason }
+        let typed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !typed.isEmpty || !attached.isEmpty else { return }
+        let text = [typed, AgentStore.typed(attached)].joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        let quoted = replying.map { ChatQuote.split($0.text).body }
+        if let reason = chats.send(quoted.map { ChatQuote.compose(text, quoting: $0) } ?? text, from: id, to: agent) {
+            return notice = reason
+        }
         draft = ""
+        attached = []
+        replying = nil
         focused = true
     }
 
@@ -189,13 +271,12 @@ struct ChatView: View {
         return ImageSource.read(from: pasteboard).map { [$0] }
     }
 
-    /// Files go in as their paths on the agent's machine, copied to its host first.
+    /// Files go in as their paths on the agent's machine, copied to its host first, shown as chips until sent.
     private func add(_ sources: [ImageSource], for agent: UUID) {
         guard let store = chats.agentStore(of: id), !sources.isEmpty else { return }
         Task {
             let paths = await store.attachmentPaths(sources, for: agent)
-            guard !paths.isEmpty else { return }
-            draft += (draft.isEmpty || draft.hasSuffix(" ") ? "" : " ") + AgentStore.typed(paths)
+            withAnimation(.snappy) { attached += paths.filter { !attached.contains($0) } }
         }
     }
 }
@@ -271,6 +352,10 @@ private struct Bubble: View {
     let tail: Bool
     /// The conversation's visible height: the copy button keeps near its bottom.
     let viewport: CGFloat
+    /// The core holds it behind text the user typed in the agent's terminal.
+    let held: Bool
+    /// Answers the message (the agent's only).
+    let reply: (() -> Void)?
     static let viewport = "chat-viewport"
     @State private var hover = false
     @State private var copied = false
@@ -284,9 +369,16 @@ private struct Bubble: View {
     var body: some View {
         let mine = message.mine
         let round = Theme.Radius.dialog, point = tail ? Theme.Radius.thumb / 2 : Theme.Radius.dialog
+        let parts = ChatQuote.split(message.text)
         VStack(alignment: .trailing, spacing: 3) {
             VStack(alignment: .leading, spacing: 6) {
-                MarkdownBlocks(text: message.text, mine: mine)
+                if let quote = parts.quote {
+                    Text(quote).font(Theme.Font.caption).foregroundStyle(mine ? Theme.onAccent : Theme.inkMuted).lineLimit(3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 8).padding(.vertical, 6)
+                        .background(Theme.surface.opacity(mine ? 0.35 : 1), in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                }
+                MarkdownBlocks(text: parts.body, mine: mine)
                 ForEach(Self.previewPaths(in: message.text), id: \.self) { path in
                     if let image = Self.preview(of: path) {
                         Image(nsImage: image).resizable().scaledToFit().frame(maxWidth: 240, maxHeight: 180)
@@ -296,14 +388,20 @@ private struct Bubble: View {
                     }
                 }
             }
-            Text(message.time, format: .dateTime.hour().minute()).font(Theme.Font.caption)
-                .foregroundStyle(mine ? Theme.onAccent : Theme.inkMuted)
+            HStack(spacing: 4) {
+                if held { Image(systemName: "clock").accessibilityLabel(L("Sending")) }
+                Text(message.time, format: .dateTime.hour().minute())
+            }
+            .font(Theme.Font.caption).foregroundStyle(mine ? Theme.onAccent : Theme.inkMuted)
         }
         .padding(.horizontal, 12).padding(.vertical, 7)
         .background(mine ? Theme.accent : Theme.surfaceDeep,
                     in: UnevenRoundedRectangle(topLeadingRadius: round, bottomLeadingRadius: mine ? round : point,
                                                bottomTrailingRadius: mine ? point : round, topTrailingRadius: round, style: .continuous))
-        .contextMenu { Button(L("Copy")) { copy() } }
+        .contextMenu {
+            Button(L("Copy")) { copy() }
+            if let reply { Button(L("Reply")) { reply() } }
+        }
         .frame(maxWidth: 460, alignment: mine ? .trailing : .leading)
         .padding(mine ? .leading : .trailing, mine ? 0 : 40)
         // The agent's message: a copy button beside it stays near the bottom of what is visible,
@@ -312,15 +410,27 @@ private struct Bubble: View {
             if !mine, hover {
                 GeometryReader { box in
                     let top = box.frame(in: .named(Self.viewport)).minY
-                    Button { copy() } label: {
-                        Image(systemName: copied ? "checkmark" : "doc.on.doc").font(Theme.Font.label).foregroundStyle(Theme.ink)
-                            .frame(width: 28, height: 28)
-                            .background(Theme.surfaceDeep, in: Circle())
+                    VStack(spacing: 4) {
+                        if let reply {
+                            Button { reply() } label: {
+                                Image(systemName: "arrowshape.turn.up.left").font(Theme.Font.label).foregroundStyle(Theme.ink)
+                                    .frame(width: 28, height: 28)
+                                    .background(Theme.surfaceDeep, in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .help(L("Answers this message; it goes with yours as a quote."))
+                            .accessibilityLabel(L("Reply"))
+                        }
+                        Button { copy() } label: {
+                            Image(systemName: copied ? "checkmark" : "doc.on.doc").font(Theme.Font.label).foregroundStyle(Theme.ink)
+                                .frame(width: 28, height: 28)
+                                .background(Theme.surfaceDeep, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(L("Copies the message."))
+                        .accessibilityLabel(L("Copy"))
                     }
-                    .buttonStyle(.plain)
-                    .help(L("Copies the message."))
-                    .accessibilityLabel(L("Copy"))
-                    .position(x: box.size.width - 18, y: max(min(viewport - 22 - top, box.size.height - 14), 14))
+                    .position(x: box.size.width - 18, y: max(min(viewport - 38 - top, box.size.height - 30), 30))
                 }
             }
         }
