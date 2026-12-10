@@ -84,8 +84,8 @@ same gate (`GOAL.md`); the Rust core ships on Linux first.
   host (MCP servers with their keys), the agents' logins and `~/.ssh` are readable by every
   agent on it. So that nothing inside can make them, the host creates, empty, `~/.gitconfig`,
   `~/.config/git`, `~/.config/autostart` and `~/.local/share/systemd` when it has none.
-  `AGENTBOARD_SANDBOX=0` turns the sandbox off. A worktree can also get a network of its own,
-  with a VPN only it uses (Linux hosts only; docs/worktree-network.md).
+  `AGENTBOARD_SANDBOX=0` turns the sandbox off. A project can also get a network of its own,
+  with a VPN only it uses (Linux hosts only; docs/project-network.md).
 - **Out of memory**: the host's service is delegated its cgroup (`Delegate=yes`); the core moves
   into a `core` child of it and starts each agent and runner in a child of its own
   (`program-<n>`). The system's OOM daemon ends a whole leaf cgroup, so a host short of memory
