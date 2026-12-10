@@ -34,14 +34,19 @@ pub(super) fn valid_profile_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && !id.starts_with('.') && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-pub(super) const PROTOCOLS: [&str; 7] = ["anyconnect", "gp", "pulse", "nc", "fortinet", "array", "f5"];
+pub(super) const PROTOCOLS: [&str; 8] = ["anyconnect", "gp", "pulse", "nc", "fortinet", "array", "f5", "openvpn"];
 
 pub(super) fn validate_profile(profile: &VpnProfile) -> Result<(), String> {
     if !valid_profile_id(&profile.id) {
         return Err(format!("\"{}\" can't be a VPN profile id: use letters, digits, dots, dashes and underscores.", profile.id));
     }
     let server = profile.server.trim();
-    if server.is_empty() || server.starts_with('-') || server.chars().any(char::is_whitespace) {
+    // For `openvpn` the server is only a label: the remotes are in the imported config.
+    if profile.protocol == "openvpn" {
+        if server.is_empty() || server.chars().count() > 255 || server.chars().any(char::is_control) {
+            return Err("The VPN server name is empty, too long or has control characters.".to_string());
+        }
+    } else if server.is_empty() || server.starts_with('-') || server.chars().any(char::is_whitespace) {
         return Err("The VPN server is not a valid address.".to_string());
     }
     if !PROTOCOLS.contains(&profile.protocol.as_str()) {
@@ -247,6 +252,23 @@ mod tests {
         hostile.protocol = "telnet".into();
         assert!(validate_profile(&hostile).is_err());
         assert!(validate_profile(&profile("ok")).is_ok());
+    }
+
+    #[test]
+    fn an_openvpn_server_is_just_a_label() {
+        let mut label = profile("ovpn");
+        label.protocol = "openvpn".into();
+        label.server = "Office VPN (work).ovpn".into();
+        assert!(validate_profile(&label).is_ok());
+        label.server = "bad\u{7}name".into();
+        assert!(validate_profile(&label).is_err());
+        label.server = "x".repeat(256);
+        assert!(validate_profile(&label).is_err());
+        label.server = "  ".into();
+        assert!(validate_profile(&label).is_err());
+        label.protocol = "anyconnect".into();
+        label.server = "Office VPN".into();
+        assert!(validate_profile(&label).is_err(), "openconnect keeps the strict rule");
     }
 
     #[test]

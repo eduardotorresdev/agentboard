@@ -206,15 +206,13 @@ pub fn available(mode: NetworkMode) -> Result<(), String> {
     if mode == NetworkMode::Host {
         return Ok(());
     }
-    let mut needed = vec![("nsenter", "util-linux"), ("pasta", "passt"), ("ip", "iproute2"), ("bwrap", "bubblewrap")];
-    if mode == NetworkMode::Vpn {
-        needed.push(("openconnect", "openconnect"));
-    }
+    // The tunnel's program depends on the profile's protocol: see `tunnel_available`.
+    let needed = [("nsenter", "util-linux"), ("pasta", "passt"), ("ip", "iproute2"), ("bwrap", "bubblewrap")];
     let missing: Vec<String> = needed.iter().filter(|(program, _)| find_tool(program).is_none()).map(|(program, package)| format!("{program} ({package})")).collect();
     if !missing.is_empty() {
         return Err(format!("Project networks need {}, which {} installed on this host. Run `agentboard setup`.", missing.join(", "), if missing.len() == 1 { "isn't" } else { "aren't" }));
     }
-    // pasta makes the namespace's `eth0` with it, and openconnect its `tun0`.
+    // pasta makes the namespace's `eth0` with it, and the VPN program its `tun0`.
     if let Err(error) = std::fs::OpenOptions::new().read(true).write(true).open("/dev/net/tun") {
         return Err(format!("Project networks need /dev/net/tun, which this user can't open ({error}). It must be readable and writable by everyone, or by this user."));
     }
@@ -223,11 +221,34 @@ pub fn available(mode: NetworkMode) -> Result<(), String> {
         let probe = std::process::Command::new(tool_or_name("bwrap")).args(HOLDER_ARGUMENTS).arg("true").output();
         match probe {
             Ok(output) if output.status.success() => NAMESPACES_WORK.store(1, Ordering::Relaxed),
-            Ok(output) => return Err(format!("This host doesn't allow unprivileged user namespaces, which project networks need ({}). On Ubuntu 24.04, run `agentboard setup`.", String::from_utf8_lossy(&output.stderr).trim())),
+            Ok(output) => return Err(format!("bwrap can't make the user namespaces project networks need ({}). On Ubuntu 24.04 this is AppArmor's restriction: run `sudo agentboard setup`, which installs the AppArmor profile that lets bwrap do it.", String::from_utf8_lossy(&output.stderr).trim())),
             Err(error) => return Err(format!("Couldn't run bwrap: {error}")),
         }
     }
     Ok(())
+}
+
+/// Whether the program that runs a profile with `protocol` is installed: `openvpn` for
+/// `openvpn`, `openconnect` for the rest.
+pub fn tunnel_available(protocol: &str) -> Result<(), String> {
+    let (program, package) = if protocol == "openvpn" { ("openvpn", "openvpn") } else { ("openconnect", "openconnect") };
+    if find_tool(program).is_some() {
+        return Ok(());
+    }
+    Err(format!("This VPN profile needs {program} ({package}), which isn't installed on this host. Run `agentboard setup`."))
+}
+
+/// What `ensure` can tell from the entry now: `Ok` when the tunnel is up, an error when it
+/// needs the user (`needs_auth`, `failed`) or when an attempt ended without reaching `up` and
+/// the next one waits for its backoff (that attempt's error is the answer, not 90 more seconds
+/// of waiting); `None` while an attempt is still being made.
+fn answer(entry: &Entry) -> Option<Result<(), String>> {
+    match entry.state {
+        NetworkState::Up => Some(Ok(())),
+        NetworkState::NeedsAuth | NetworkState::Failed => Some(Err(entry.error.clone().unwrap_or_else(|| "The project's VPN needs you to sign in.".to_string()))),
+        NetworkState::Connecting if !entry.in_attempt && entry.error.is_some() => Some(Err(entry.error.clone().unwrap_or_default())),
+        _ => None,
+    }
 }
 
 /// What the core keeps in memory about a project's network.
@@ -240,7 +261,19 @@ struct Entry {
     since: i64,
     error: Option<String>,
     supervising: bool,
+    /// The pid of the VPN program (`openconnect` or `openvpn`) of the attempt running.
     openconnect: Option<u32>,
+    /// Backoff and failure count: here and not in the supervisor's thread, so a supervisor
+    /// started again can't make more attempts than the schedule allows.
+    schedule: tunnel::Schedule,
+    /// No attempt before this, whichever supervisor wants to make it (`None`: when it likes).
+    next_attempt_at: Option<Instant>,
+    /// An attempt is running (the VPN program started and hasn't ended).
+    in_attempt: bool,
+    /// Attempts ended so far.
+    attempts: u64,
+    /// Which profile and secret the last attempt used; a change is what lets a `needs_auth` or `failed` network try again.
+    fingerprint: Option<String>,
     /// The network this entry was started for: a CLI in another process may change the row.
     network: Option<ProjectNetwork>,
 }
@@ -369,10 +402,13 @@ impl Shared {
         self.stop_folder(&self.folder(key));
     }
 
-    /// Makes the supervisor start the tunnel over (or start, when none runs).
+    /// The profile of project `key` or its secret changed: start the tunnel over, at once and
+    /// with a fresh schedule (the one case besides a new user action that lifts a backoff).
     fn restart(self: &Arc<Self>, key: &str) {
         let mut entries = locked(&self.entries);
         let Some(entry) = entries.get_mut(key) else { return };
+        entry.schedule = tunnel::Schedule::default();
+        entry.next_attempt_at = None;
         entry.kick += 1;
         if let Some(pid) = entry.openconnect {
             // Only asks: the supervisor sees the kick and waits for it to end.
@@ -395,8 +431,93 @@ impl Shared {
         std::thread::spawn(move || tunnel::supervise(shared, key, epoch));
     }
 
+    /// What the project's VPN signs in with: its profile and secret, as one string to compare.
+    fn fingerprint(&self, key: &str) -> Option<String> {
+        let id = self.store.row(key).ok()??.network.profile?;
+        let profile = self.store.profile(&id).ok()??;
+        let secret = self.store.secret(&id).ok()?;
+        Some(format!("{}\u{0}{}", serde_json::to_string(&profile).ok()?, serde_json::to_string(&secret).ok()?))
+    }
+
+    /// An attempt starts: `connecting`, no error, and the next one not before the backoff.
+    fn begin_attempt(&self, key: &str, epoch: u64) {
+        let fingerprint = self.fingerprint(key);
+        let mut current = false;
+        if let Some(entry) = locked(&self.entries).get_mut(key).filter(|entry| entry.epoch == epoch) {
+            if entry.state != NetworkState::Connecting {
+                entry.state = NetworkState::Connecting;
+                entry.since = now();
+            }
+            entry.error = None;
+            entry.in_attempt = true;
+            entry.fingerprint = fingerprint;
+            entry.next_attempt_at = Some(Instant::now() + entry.schedule.backoff);
+            current = true;
+        }
+        if current {
+            self.write_state(&self.folder(key), NetworkState::Connecting, None);
+        }
+        self.changed.notify_all();
+    }
+
+    /// An attempt that went nowhere ended with `reason`: what the schedule says to do next
+    /// (the error stays on the entry, `connecting`, for `ensure` to return).
+    fn failed_attempt(&self, key: &str, epoch: u64, was_up: bool, uptime: Duration, reason: String) -> Option<tunnel::Next> {
+        let mut entries = locked(&self.entries);
+        let entry = entries.get_mut(key).filter(|entry| entry.epoch == epoch)?;
+        entry.in_attempt = false;
+        entry.attempts += 1;
+        entry.error = Some(reason.clone());
+        let next = entry.schedule.after_drop(was_up, uptime);
+        match next {
+            tunnel::Next::Wait(wait) => entry.next_attempt_at = Some(Instant::now() + wait),
+            tunnel::Next::GiveUp => {
+                entry.next_attempt_at = Some(Instant::now() + tunnel::LAST_BACKOFF);
+                entry.state = NetworkState::Failed;
+                entry.since = now();
+                entry.supervising = false;
+            }
+        }
+        drop(entries);
+        if next == tunnel::Next::GiveUp {
+            self.write_state(&self.folder(key), NetworkState::Failed, Some(reason));
+        }
+        self.changed.notify_all();
+        Some(next)
+    }
+
+    /// Nothing the schedule can fix (no profile, no tool): `failed` with `reason`, until the
+    /// profile changes or a user action asks again (not before the quiet minute is over).
+    fn give_up(&self, key: &str, epoch: u64, reason: String) {
+        if let Some(entry) = locked(&self.entries).get_mut(key).filter(|entry| entry.epoch == epoch) {
+            entry.in_attempt = false;
+            entry.attempts += 1;
+            entry.error = Some(reason.clone());
+            entry.state = NetworkState::Failed;
+            entry.since = now();
+            entry.supervising = false;
+            entry.next_attempt_at = Some(Instant::now() + tunnel::LAST_BACKOFF);
+        }
+        self.write_state(&self.folder(key), NetworkState::Failed, Some(reason));
+        self.changed.notify_all();
+    }
+
+    /// An attempt ended without a verdict on the schedule (cancelled by a kick).
+    fn ended_attempt(&self, key: &str, epoch: u64) {
+        if let Some(entry) = locked(&self.entries).get_mut(key).filter(|entry| entry.epoch == epoch) {
+            entry.in_attempt = false;
+            entry.attempts += 1;
+        }
+        self.changed.notify_all();
+    }
+
+    /// The kick count and when the next attempt may be made, while `epoch` is the entry's life.
+    fn turn(&self, key: &str, epoch: u64) -> Option<(u64, Option<Instant>)> {
+        locked(&self.entries).get(key).filter(|entry| entry.epoch == epoch).map(|entry| (entry.kick, entry.next_attempt_at))
+    }
+
     fn new_entry(&self, state: NetworkState) -> Entry {
-        Entry { epoch: self.epochs.fetch_add(1, Ordering::Relaxed), kick: 0, state, since: now(), error: None, supervising: false, openconnect: None, network: None }
+        Entry { epoch: self.epochs.fetch_add(1, Ordering::Relaxed), kick: 0, state, since: now(), error: None, supervising: false, openconnect: None, schedule: tunnel::Schedule::default(), next_attempt_at: None, in_attempt: false, attempts: 0, fingerprint: None, network: None }
     }
 
     /// Records a failure the user should read, for `network.status`.
@@ -428,8 +549,10 @@ fn stop_leftovers(folder: &Path) {
     if let Some(holder) = read_pid(&folder.join("holder.pid")).filter(|&pid| is_holder(pid, folder)) {
         system::terminate_all(&system::namespace_members(holder));
     }
-    if let Some(pid) = read_pid(&folder.join("openconnect.pid")).filter(|&pid| is_named(pid, "openconnect") && system::has_environment(pid, FOLDER_VARIABLE, &folder.to_string_lossy())) {
-        terminate(pid);
+    for (file, name) in [("openconnect.pid", "openconnect"), ("openvpn.pid", "openvpn")] {
+        if let Some(pid) = read_pid(&folder.join(file)).filter(|&pid| is_named(pid, name) && system::has_environment(pid, FOLDER_VARIABLE, &folder.to_string_lossy())) {
+            terminate(pid);
+        }
     }
     if let Some(pid) = read_pid(&folder.join("pasta.pid")).filter(|&pid| is_named(pid, "pasta")) {
         terminate(pid);
@@ -437,7 +560,7 @@ fn stop_leftovers(folder: &Path) {
     if let Some(pid) = read_pid(&folder.join("holder.pid")).filter(|&pid| is_holder(pid, folder)) {
         terminate(pid);
     }
-    for name in ["openconnect.pid", "pasta.pid", "holder.pid"] {
+    for name in ["openconnect.pid", "openvpn.pid", "pasta.pid", "holder.pid"] {
         let _ = std::fs::remove_file(folder.join(name));
     }
 }
@@ -590,6 +713,16 @@ impl Networks {
     /// restarts the tunnels that use it.
     pub fn set_profile(&self, profile: VpnProfile, secret: Option<VpnSecret>) -> Result<(), String> {
         store::validate_profile(&profile)?;
+        // The Mac app sends the profile on every connect: the same profile and secret change
+        // nothing, so they don't restart the tunnel (which would sign in again).
+        let profile_changed = self.shared.store.profile(&profile.id)?.as_ref() != Some(&profile);
+        let secret_changed = match &secret {
+            Some(secret) => self.shared.store.secret(&profile.id)?.as_ref() != Some(secret),
+            None => false,
+        };
+        if !profile_changed && !secret_changed {
+            return Ok(());
+        }
         if let Some(secret) = &secret {
             self.shared.store.put_secret(&profile.id, secret)?;
         }
@@ -674,6 +807,12 @@ impl Networks {
             return Ok(None);
         }
         available(mode)?;
+        if mode == NetworkMode::Vpn {
+            let protocol = row.network.profile.as_deref().and_then(|id| shared.store.profile(id).ok().flatten()).map(|profile| profile.protocol);
+            if let Some(protocol) = protocol {
+                tunnel_available(&protocol)?;
+            }
+        }
         // The database is the truth (a CLI in another process writes it): a running network
         // started for another mode or profile is taken down first.
         let changed = locked(&shared.entries).get(key).is_some_and(|entry| entry.network.as_ref().is_some_and(|started| *started != row.network));
@@ -703,15 +842,38 @@ impl Networks {
         // The tunnel of a namespace this core didn't start (it restarted in place) is gone with
         // its supervisor: a fresh one signs in again.
         if !locked(&shared.entries).contains_key(key) {
-            if let Some(pid) = read_pid(&namespace.folder.join("openconnect.pid")).filter(|&pid| is_named(pid, "openconnect") && system::has_environment(pid, FOLDER_VARIABLE, &namespace.folder.to_string_lossy())) {
-                terminate(pid);
+            for (file, name) in [("openconnect.pid", "openconnect"), ("openvpn.pid", "openvpn")] {
+                if let Some(pid) = read_pid(&namespace.folder.join(file)).filter(|&pid| is_named(pid, name) && system::has_environment(pid, FOLDER_VARIABLE, &namespace.folder.to_string_lossy())) {
+                    terminate(pid);
+                }
             }
         }
+        let fingerprint = shared.fingerprint(key);
         let mut entries = locked(&shared.entries);
         let entry = entries.entry(key.to_string()).or_insert_with(|| shared.new_entry(NetworkState::Down));
         entry.network = Some(row.network.clone());
-        if !entry.supervising && entry.state != NetworkState::NeedsAuth {
-            shared.spawn_supervisor(key, entry);
+        if !entry.supervising {
+            // When a stopped network tries again (see `tunnel::Schedule`):
+            // - `down` (never started, or ended): at once.
+            // - `needs_auth`: only after its profile or secret changed (the sign-in would be refused again).
+            // - `failed`: after its profile or secret changed, or when a user action asks again
+            //   (this call) once its 60 s of quiet are over, for one attempt.
+            let changed = entry.fingerprint != fingerprint;
+            let quiet = entry.next_attempt_at.is_none_or(|at| at <= Instant::now());
+            let retry = match entry.state {
+                NetworkState::NeedsAuth => changed,
+                NetworkState::Failed => changed || quiet,
+                _ => true,
+            };
+            if retry {
+                if changed {
+                    entry.schedule = tunnel::Schedule::default();
+                    entry.next_attempt_at = None;
+                } else if entry.state == NetworkState::Failed {
+                    entry.schedule.one_more_attempt();
+                }
+                shared.spawn_supervisor(key, entry);
+            }
         }
         Ok(Some((namespace, mode)))
     }
@@ -728,10 +890,10 @@ impl Networks {
         let mut entries = locked(&shared.entries);
         loop {
             let Some(entry) = entries.get(key) else { return Err("The project's network was taken down.".to_string()) };
-            match entry.state {
-                NetworkState::Up => return Ok(Some(namespace)),
-                NetworkState::NeedsAuth | NetworkState::Failed => return Err(entry.error.clone().unwrap_or_else(|| "The project's VPN needs you to sign in.".to_string())),
-                _ => {}
+            match answer(entry) {
+                Some(Ok(())) => return Ok(Some(namespace)),
+                Some(Err(error)) => return Err(error),
+                None => {}
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -949,6 +1111,72 @@ mod tests {
         assert!(belongs_to(Path::new("/home/u/agentboard/projects/app-worktrees/fix"), clone));
         assert!(!belongs_to(Path::new("/home/u/agentboard/projects/app2"), clone));
         assert!(!belongs_to(Path::new("/home/u/agentboard/projects/other-worktrees/fix"), clone));
+    }
+
+    fn vpn_profile(id: &str, protocol: &str) -> VpnProfile {
+        VpnProfile { id: id.into(), name: "Office".into(), server: "vpn.example.com".into(), protocol: protocol.into(), username: Some("me".into()), auth: VpnAuth::Password }
+    }
+
+    #[test]
+    fn the_same_profile_and_secret_again_change_nothing() {
+        let folder = std::env::temp_dir().join(format!("pn-profile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let networks = Networks::new(&folder);
+        networks.set_project("proj", None, ProjectNetwork { mode: NetworkMode::Vpn, profile: Some("office".into()) }).unwrap();
+        {
+            // A supervisor "running", so restarts only count kicks.
+            let mut entries = locked(&networks.shared.entries);
+            let mut entry = networks.shared.new_entry(NetworkState::Connecting);
+            entry.supervising = true;
+            entry.schedule.failures = 3;
+            entries.insert("proj".to_string(), entry);
+        }
+        let kicks = || locked(&networks.shared.entries).get("proj").map(|entry| (entry.kick, entry.schedule.failures)).unwrap();
+        let secret = VpnSecret { secret: Some("pw".into()), totp: None, config: None };
+        networks.set_profile(vpn_profile("office", "anyconnect"), Some(secret.clone())).unwrap();
+        assert_eq!(kicks(), (1, 0), "a new profile restarts the tunnel with a fresh schedule");
+        locked(&networks.shared.entries).get_mut("proj").unwrap().schedule.failures = 3;
+        for _ in 0..3 {
+            networks.set_profile(vpn_profile("office", "anyconnect"), Some(secret.clone())).unwrap();
+            networks.set_profile(vpn_profile("office", "anyconnect"), None).unwrap();
+        }
+        assert_eq!(kicks(), (1, 3), "the Mac app sending it again on every connect is not a change");
+        networks.set_profile(vpn_profile("office", "anyconnect"), Some(VpnSecret { secret: Some("other".into()), ..secret.clone() })).unwrap();
+        assert_eq!(kicks().0, 2, "a new password is");
+        let mut renamed = vpn_profile("office", "anyconnect");
+        renamed.server = "other.example.com".into();
+        networks.set_profile(renamed, None).unwrap();
+        assert_eq!(kicks().0, 3, "so is a new server");
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn ensure_answers_with_the_error_of_an_attempt_that_ended() {
+        let networks = Networks::new(&std::env::temp_dir().join("pn-answer-unused"));
+        let mut entry = networks.shared.new_entry(NetworkState::Connecting);
+        assert_eq!(answer(&entry), None, "just started: wait");
+        entry.in_attempt = true;
+        assert_eq!(answer(&entry), None, "an attempt is running: wait");
+        entry.in_attempt = false;
+        entry.error = Some("Failed to open HTTPS connection to vpn.example.com".into());
+        assert_eq!(answer(&entry), Some(Err("Failed to open HTTPS connection to vpn.example.com".into())), "the attempt failed and the next waits its backoff: say why now");
+        entry.in_attempt = true;
+        assert_eq!(answer(&entry), None, "the next attempt began");
+        entry.state = NetworkState::NeedsAuth;
+        assert!(answer(&entry).unwrap().is_err());
+        entry.state = NetworkState::Failed;
+        assert!(answer(&entry).unwrap().is_err());
+        entry.state = NetworkState::Up;
+        assert_eq!(answer(&entry), Some(Ok(())));
+    }
+
+    #[test]
+    fn a_tunnel_program_is_found_per_protocol() {
+        assert_eq!(tunnel_available("anyconnect").is_ok(), find_tool("openconnect").is_some());
+        match tunnel_available("openvpn") {
+            Ok(()) => assert!(find_tool("openvpn").is_some()),
+            Err(error) => assert!(error.contains("needs openvpn (openvpn)") && error.contains("agentboard setup"), "{error}"),
+        }
     }
 
     #[test]

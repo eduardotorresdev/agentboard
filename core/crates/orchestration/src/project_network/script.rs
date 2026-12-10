@@ -14,6 +14,12 @@
 //!   skipped so it can't replace that one, any more specific one wins as routes do.
 //! - The tunnel's address is added as `/32` (`/128`), as `vpnc-script` does; the network of its
 //!   netmask is routed through the tunnel only when the server names it (`INTERNAL_IP4_NETADDR`).
+//!
+//! `openvpn` runs this too (`--up`/`--down`, with `--route-noexec --ifconfig-noexec`): its
+//! environment (`script_type`, `dev`, `ifconfig_*`, `route_network_<n>`, `foreign_option_<n>`)
+//! is planned by `openvpn_plan` under the same policy: only a pushed `redirect-gateway` (or a
+//! pushed default route) puts the default route on the tunnel; otherwise the pushed routes are
+//! all there is and the kill switch stays.
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -100,6 +106,9 @@ fn resolv_conf(env: &HashMap<String, String>) -> Option<String> {
 
 /// What to do for one openconnect event.
 pub(super) fn plan(env: &HashMap<String, String>) -> Plan {
+    if value(env, "script_type").is_some() {
+        return openvpn_plan(env);
+    }
     let device = value(env, "TUNDEV").unwrap_or("tun0");
     match value(env, "reason").unwrap_or("") {
         "connect" | "reconnect" => connect_plan(env, device),
@@ -158,8 +167,145 @@ fn connect_plan(env: &HashMap<String, String>, device: &str) -> Plan {
     Plan { commands, resolv_conf: resolv_conf(env) }
 }
 
+/// Whether openvpn's `script_type` is one that brings the tunnel up.
+fn openvpn_up(script_type: &str) -> bool {
+    matches!(script_type, "up" | "up-restart")
+}
+
+/// The DNS servers and search domains openvpn pushed, as `foreign_option_<n>`
+/// (`dhcp-option DNS 10.8.0.1`, `dhcp-option DOMAIN corp.example.com`).
+fn openvpn_dns(env: &HashMap<String, String>) -> (Vec<String>, Vec<String>) {
+    let (mut servers, mut domains) = (Vec::new(), Vec::new());
+    for index in 1..=256 {
+        let Some(option) = value(env, &format!("foreign_option_{index}")) else { break };
+        let words: Vec<&str> = option.split_whitespace().collect();
+        if let ["dhcp-option", kind, text, ..] = words.as_slice() {
+            match kind.to_ascii_uppercase().as_str() {
+                "DNS" | "DNS6" if !servers.iter().any(|known| known == text) => servers.push(text.to_string()),
+                "DOMAIN" | "DOMAIN-SEARCH" | "ADAPTER_DOMAIN_SUFFIX" if !domains.iter().any(|known| known == text) => domains.push(text.to_string()),
+                _ => {}
+            }
+        }
+    }
+    (servers, domains)
+}
+
+fn openvpn_resolv_conf(env: &HashMap<String, String>) -> Option<String> {
+    let (servers, domains) = openvpn_dns(env);
+    if servers.is_empty() {
+        return None;
+    }
+    let mut text = String::from("# Written by the project's VPN.\n");
+    for server in servers.iter().take(3) {
+        text.push_str(&format!("nameserver {server}\n"));
+    }
+    if !domains.is_empty() {
+        text.push_str(&format!("search {}\n", domains.join(" ")));
+    }
+    Some(text)
+}
+
+/// What to do for one openvpn event (`script_type` `up`, `up-restart` or `down`).
+fn openvpn_plan(env: &HashMap<String, String>) -> Plan {
+    let device = value(env, "dev").unwrap_or("tun0");
+    let script_type = value(env, "script_type").unwrap_or("");
+    if script_type == "down" {
+        return Plan { commands: vec![ip(&["addr", "flush", "dev", device])], resolv_conf: Some(WAITING_RESOLV.to_string()) };
+    }
+    if !openvpn_up(script_type) {
+        return Plan::default();
+    }
+    // A tap device has no point-to-point way: its routes name their gateway.
+    let tap = device.starts_with("tap");
+    let mut commands = Vec::new();
+    let mut link = vec!["link", "set", "dev", device];
+    let mtu = value(env, "tun_mtu").filter(|mtu| mtu.parse::<u32>().is_ok());
+    if let Some(mtu) = mtu {
+        link.extend(["mtu", mtu]);
+    }
+    link.push("up");
+    commands.push(ip(&link));
+
+    if let Some(local) = value(env, "ifconfig_local") {
+        if let Some(length) = value(env, "ifconfig_netmask").and_then(prefix_of_mask) {
+            // topology subnet: the address with its network, whose route comes with it.
+            commands.push(ip(&["addr", "replace", &format!("{local}/{length}"), "dev", device]));
+        } else if let Some(remote) = value(env, "ifconfig_remote") {
+            // topology net30 or p2p: a point-to-point pair.
+            commands.push(ip(&["addr", "replace", local, "peer", &format!("{remote}/32"), "dev", device]));
+        } else {
+            commands.push(ip(&["addr", "replace", &format!("{local}/32"), "dev", device]));
+        }
+    }
+    if let Some(local) = value(env, "ifconfig_ipv6_local") {
+        let bits = value(env, "ifconfig_ipv6_netbits").and_then(|text| text.parse::<u32>().ok()).filter(|bits| *bits <= 128).unwrap_or(128);
+        commands.push(ip(&["-6", "addr", "replace", &format!("{local}/{bits}"), "dev", device]));
+    }
+
+    // Routes the server pushed (openvpn numbers them from 1).
+    let mut redirect = value(env, "redirect_gateway").is_some_and(|text| text != "0" && !text.eq_ignore_ascii_case("false"));
+    let (mut half_low, mut half_high) = (false, false);
+    for index in 1..=1024 {
+        let Some(network) = value(env, &format!("route_network_{index}")) else { break };
+        let Some(length) = value(env, &format!("route_netmask_{index}")).map_or(Some(32), prefix_of_mask) else { continue };
+        if network.parse::<Ipv4Addr>().is_err() {
+            continue;
+        }
+        match (network, length) {
+            ("0.0.0.0", 0) => {
+                redirect = true;
+                continue;
+            }
+            ("0.0.0.0", 1) => half_low = true,
+            ("128.0.0.0", 1) => half_high = true,
+            _ => {}
+        }
+        let route = format!("{network}/{length}");
+        if TAILNET.contains(&route.as_str()) {
+            continue;
+        }
+        let gateway = value(env, &format!("route_gateway_{index}")).filter(|gateway| tap && gateway.parse::<Ipv4Addr>().is_ok());
+        let mut command = vec!["route", "replace", &route];
+        if let Some(gateway) = gateway {
+            command.extend(["via", gateway]);
+        }
+        command.extend(["dev", device]);
+        commands.push(ip(&command));
+    }
+    redirect |= half_low && half_high;
+    for index in 1..=1024 {
+        let Some(route) = value(env, &format!("route_ipv6_network_{index}")) else { break };
+        let Some((network, bits)) = route.split_once('/') else { continue };
+        if bits.parse::<u32>().is_err() || network.parse::<std::net::Ipv6Addr>().is_err() {
+            continue;
+        }
+        if bits == "0" {
+            redirect = true;
+            continue;
+        }
+        if TAILNET.contains(&route) {
+            continue;
+        }
+        commands.push(ip(&["-6", "route", "replace", route, "dev", device]));
+    }
+    if redirect {
+        commands.push(ip(&["route", "replace", "default", "dev", device]));
+        if value(env, "ifconfig_ipv6_local").is_some() {
+            commands.push(ip(&["-6", "route", "replace", "default", "dev", device]));
+        }
+    }
+    Plan { commands, resolv_conf: openvpn_resolv_conf(env) }
+}
+
 /// The `state.json` an event leaves: up on connect, down on disconnect, nothing otherwise.
 pub(super) fn state_for(env: &HashMap<String, String>, at: i64) -> Option<ScriptState> {
+    if let Some(script_type) = value(env, "script_type") {
+        return match script_type {
+            "down" => Some(ScriptState { state: "down".into(), error: None, since: at, address: None, dns: Vec::new() }),
+            kind if openvpn_up(kind) => Some(ScriptState { state: "up".into(), error: None, since: at, address: value(env, "ifconfig_local").or_else(|| value(env, "ifconfig_ipv6_local")).map(String::from), dns: openvpn_dns(env).0 }),
+            _ => None,
+        };
+    }
     match value(env, "reason")? {
         "connect" | "reconnect" => {
             let dns = ["INTERNAL_IP4_DNS", "INTERNAL_IP6_DNS"].iter().filter_map(|name| value(env, name)).flat_map(|list| list.split([' ', ',', '\t'])).filter(|server| !server.is_empty()).map(String::from).collect();
@@ -306,5 +452,72 @@ mod tests {
         assert!(is_essential(&ip(&["-6", "addr", "replace", "fd00::1/64", "dev", "tun0"])));
         assert!(!is_essential(&ip(&["route", "replace", "default", "dev", "tun0"])));
         assert!(!is_essential(&ip(&["addr", "flush", "dev", "tun0"])));
+    }
+
+    #[test]
+    fn an_openvpn_subnet_with_redirect_gateway_takes_the_default_route() {
+        let plan = plan(&environment(&[
+            ("script_type", "up"),
+            ("dev", "tun0"),
+            ("tun_mtu", "1500"),
+            ("ifconfig_local", "10.8.0.6"),
+            ("ifconfig_netmask", "255.255.255.0"),
+            ("ifconfig_ipv6_local", "fd00:8::6"),
+            ("ifconfig_ipv6_netbits", "64"),
+            ("redirect_gateway", "1"),
+            ("route_network_1", "192.168.0.0"),
+            ("route_netmask_1", "255.255.0.0"),
+            ("route_gateway_1", "10.8.0.1"),
+            ("route_network_2", "100.64.0.0"),
+            ("route_netmask_2", "255.192.0.0"),
+            ("foreign_option_1", "dhcp-option DNS 10.8.0.1"),
+            ("foreign_option_2", "dhcp-option DNS 10.8.0.2"),
+            ("foreign_option_3", "dhcp-option DOMAIN corp.example.com"),
+            ("foreign_option_4", "dhcp-option WINS 10.8.0.9"),
+        ]));
+        assert_eq!(
+            lines(&plan),
+            [
+                "ip link set dev tun0 mtu 1500 up",
+                "ip addr replace 10.8.0.6/24 dev tun0",
+                "ip -6 addr replace fd00:8::6/64 dev tun0",
+                "ip route replace 192.168.0.0/16 dev tun0",
+                "ip route replace default dev tun0",
+                "ip -6 route replace default dev tun0"
+            ]
+        );
+        assert_eq!(plan.resolv_conf.unwrap(), "# Written by the project's VPN.\nnameserver 10.8.0.1\nnameserver 10.8.0.2\nsearch corp.example.com\n");
+    }
+
+    #[test]
+    fn an_openvpn_def1_redirect_or_a_pushed_default_is_a_default_route_and_nothing_else_is() {
+        let def1 = plan(&environment(&[("script_type", "up"), ("ifconfig_local", "10.8.0.2"), ("ifconfig_remote", "10.8.0.1"), ("route_network_1", "0.0.0.0"), ("route_netmask_1", "128.0.0.0"), ("route_network_2", "128.0.0.0"), ("route_netmask_2", "128.0.0.0")]));
+        let text = lines(&def1);
+        assert_eq!(text[1], "ip addr replace 10.8.0.2 peer 10.8.0.1/32 dev tun0", "net30 is a point-to-point pair");
+        assert!(text.contains(&"ip route replace 0.0.0.0/1 dev tun0".to_string()) && text.contains(&"ip route replace 128.0.0.0/1 dev tun0".to_string()));
+        assert_eq!(text.last().unwrap(), "ip route replace default dev tun0");
+        let pushed_default = plan(&environment(&[("script_type", "up"), ("ifconfig_local", "10.8.0.2"), ("ifconfig_netmask", "255.255.255.0"), ("route_network_1", "0.0.0.0"), ("route_netmask_1", "0.0.0.0")]));
+        assert_eq!(lines(&pushed_default).last().unwrap(), "ip route replace default dev tun0");
+        // No redirect: the pushed routes only, and the kill switch keeps its place.
+        let split = plan(&environment(&[("script_type", "up"), ("ifconfig_local", "10.8.0.2"), ("ifconfig_netmask", "255.255.255.0"), ("route_network_1", "10.0.0.0"), ("route_netmask_1", "255.0.0.0"), ("route_network_2", "172.16.5.9"), ("route_ipv6_network_1", "fd00:1::/48")]));
+        let text = lines(&split);
+        assert_eq!(text[2..], ["ip route replace 10.0.0.0/8 dev tun0", "ip route replace 172.16.5.9/32 dev tun0", "ip -6 route replace fd00:1::/48 dev tun0"]);
+        assert!(!text.iter().any(|line| line.contains("default")));
+        assert!(split.resolv_conf.is_none());
+        // A redirect flag of "0" is not one.
+        assert!(!lines(&plan(&environment(&[("script_type", "up"), ("ifconfig_local", "10.8.0.2"), ("redirect_gateway", "0")]))).iter().any(|line| line.contains("default")));
+    }
+
+    #[test]
+    fn openvpn_down_clears_and_its_state_follows() {
+        let down = plan(&environment(&[("script_type", "down"), ("dev", "tun1")]));
+        assert_eq!(lines(&down), ["ip addr flush dev tun1"]);
+        assert_eq!(down.resolv_conf.as_deref(), Some(WAITING_RESOLV));
+        assert_eq!(plan(&environment(&[("script_type", "route-up")])), Plan::default());
+        let up = state_for(&environment(&[("script_type", "up"), ("ifconfig_local", "10.8.0.6"), ("foreign_option_1", "dhcp-option DNS 10.8.0.1")]), 7).unwrap();
+        assert_eq!(up, ScriptState { state: "up".into(), error: None, since: 7, address: Some("10.8.0.6".into()), dns: vec!["10.8.0.1".into()] });
+        assert_eq!(state_for(&environment(&[("script_type", "down")]), 8).unwrap().state, "down");
+        assert_eq!(state_for(&environment(&[("script_type", "up-restart"), ("ifconfig_local", "10.8.0.6")]), 9).unwrap().state, "up");
+        assert_eq!(state_for(&environment(&[("script_type", "route-up")]), 9), None);
     }
 }
