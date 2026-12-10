@@ -75,6 +75,11 @@ pub fn wrap(spec: LaunchSpec, worktree: &str, data_folder: &Path) -> LaunchSpec 
             return LaunchSpec { executable, arguments, ..spec };
         }
     };
+    // The board's tools listen on the host's loopback, which the namespace's own hides.
+    let spec = match namespace.as_ref().and_then(Namespace::host_address) {
+        Some(host) => to_host(spec, &host),
+        None => spec,
+    };
     let (Some(bwrap), Some(home)) = (bwrap(), std::env::var_os("HOME").map(PathBuf::from)) else {
         if namespace.is_some() {
             let (executable, arguments) = refusal(NEEDS_SANDBOX);
@@ -94,6 +99,19 @@ pub fn wrap(spec: LaunchSpec, worktree: &str, data_folder: &Path) -> LaunchSpec 
         None => (bwrap.to_string(), arguments),
     };
     LaunchSpec { executable, arguments, environment: spec.environment, directory: spec.directory }
+}
+
+/// `spec` with its links to the host's loopback (the board's tools, in arguments and environment)
+/// pointed at `host`, the address that reaches it from a project's namespace.
+/// shortcut: rewrites any `http://127.0.0.1:` the launch names, not only the tools'; fine while
+/// agents are launched with no other loopback link.
+fn to_host(spec: LaunchSpec, host: &str) -> LaunchSpec {
+    let point = |text: String| text.replace("http://127.0.0.1:", &format!("http://{host}:"));
+    LaunchSpec {
+        arguments: spec.arguments.into_iter().map(point).collect(),
+        environment: spec.environment.into_iter().map(|(key, value)| (key, point(value))).collect(),
+        ..spec
+    }
 }
 
 /// Where `bwrap` is, if it can make a sandbox here: Ubuntu forbids it until `agentboard setup`
@@ -251,6 +269,21 @@ fn arguments(home: &Path, visible: &[PathBuf], data_folder: &Path, directory: Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_namespaced_agent_reaches_the_board_tools_through_the_gateway() {
+        let spec = LaunchSpec {
+            executable: "claude".into(),
+            arguments: vec!["--mcp-config".into(), r#"{"url":"http://127.0.0.1:40605/mcp"}"#.into(), "--other".into()],
+            environment: [("BOARD_TOOLS_URL".to_string(), "http://127.0.0.1:40605/mcp".to_string()), ("HOME".to_string(), "/home/me".to_string())].into(),
+            directory: "/w".into(),
+        };
+        let moved = to_host(spec, "192.168.100.1");
+        assert_eq!(moved.arguments[1], r#"{"url":"http://192.168.100.1:40605/mcp"}"#);
+        assert_eq!(moved.environment["BOARD_TOOLS_URL"], "http://192.168.100.1:40605/mcp");
+        assert_eq!(moved.environment["HOME"], "/home/me");
+        assert_eq!((moved.executable.as_str(), moved.directory.as_str()), ("claude", "/w"));
+    }
 
     #[test]
     fn a_worktree_sees_itself_and_its_repository_only() {

@@ -164,6 +164,13 @@ impl Namespace {
         list
     }
 
+    /// The address that reaches the host's loopback from inside: pasta takes the namespace's
+    /// IPv4 gateway there (`gateways.json`). None before pasta is attached.
+    pub fn host_address(&self) -> Option<String> {
+        let bytes = std::fs::read(self.folder.join("gateways.json")).ok()?;
+        serde_json::from_slice::<tunnel::Gateways>(&bytes).ok()?.v4
+    }
+
     /// `nsenter` into the namespace as its root (what the engine runs `ip` and `openconnect`
     /// with), ending in `--`.
     pub fn enter(&self) -> Vec<String> {
