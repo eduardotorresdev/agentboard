@@ -29,8 +29,9 @@ final class ImageCardLayer: CALayer {
     private var handlesVisible = false
     private var hoveredHandle: Int?
     private var shownFile: String?
-    /// The annotations' footer hangs under the picture, which then ends square.
-    var footed = false
+    /// A picture has no frame: only the picture, its name and close showing while hovered or selected.
+    private var bare = false
+    private var chrome = true
     /// Turns over the picture while it is on its way to the host.
     private var spinner: CAShapeLayer?
     /// The player, for a video card.
@@ -110,7 +111,19 @@ final class ImageCardLayer: CALayer {
         self.frame = frame
         let layout = ImageCardLayout(size: frame.size)
         self.focused = focused
-        CardFrame.style(self, focused: focused)
+        bare = !record.isVideo
+        bar.bare = bare
+        frameStyle(lit: focused)
+        // A picture's name shows with its close, while hovered or selected.
+        let chrome = !bare || hovered || focused || renaming
+        if chrome != self.chrome {
+            self.chrome = chrome
+            bar.add(Self.spring("opacity", from: bar.presentation()?.opacity ?? (chrome ? 0 : 1), to: chrome ? 1 : 0, stiffness: 300, damping: 28), forKey: "chrome")
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            bar.opacity = chrome ? 1 : 0
+            CATransaction.commit()
+        }
         updatePile(record.stack ?? [], size: frame.size, dataFolder: dataFolder, fanned: hovered)
         let count = record.pictures.count
         let detail = note ?? (count > 1 ? L("\(count) pictures") : nil)
@@ -120,7 +133,9 @@ final class ImageCardLayer: CALayer {
                    detail: detail, focused: focused, reserve: bounds.width - layout.title.maxX, scale: scale)
         CardFrame.closeButton(closeHover, closeGlyph, in: layout.close, hovered: closeHovered, scale: scale)
         picture.frame = layout.picture
-        picture.maskedCorners = footed ? [] : [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+        picture.maskedCorners = bare ? [.layerMinXMinYCorner, .layerMaxXMinYCorner, .layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+            : [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+        picture.cornerCurve = .continuous
         showSending(sending, in: layout.picture)
 
         // A clip still on its way from a host (it has a note) shows its blur and first frame
@@ -276,8 +291,15 @@ final class ImageCardLayer: CALayer {
             hoveredHandle = hovered
         }
         // A line's target lights up with the highlighted ring, like focus.
-        CardFrame.style(self, focused: focused || linkTarget)
+        frameStyle(lit: focused || linkTarget)
         CardFrame.reveal([closeGlyph], visible: visible || focused)
+    }
+
+    /// The focus ring: around the card, or around the picture alone when it has no frame.
+    private func frameStyle(lit: Bool) {
+        CardFrame.style(self, focused: lit && !bare)
+        picture.borderWidth = bare ? 2 : 0
+        picture.borderColor = bare && lit ? BoardPalette.rgb(BoardPalette.accent) : CGColor(gray: 0, alpha: 0)
     }
 
     func animateAppearance() {
@@ -310,8 +332,7 @@ final class PiledCard: CALayer {
         picture.masksToBounds = true
         picture.cornerRadius = CardMetrics.radius
         picture.cornerCurve = .continuous
-        picture.maskedCorners = [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
-        picture.opacity = 0.55
+        picture.opacity = 0.85
         addSublayer(picture)
     }
 
@@ -321,9 +342,10 @@ final class PiledCard: CALayer {
     @MainActor func show(_ picture: ImageRecord.Picture, size: CGSize, dataFolder: URL) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        bounds = CGRect(origin: .zero, size: size)
-        position = CGPoint(x: size.width / 2, y: size.height / 2)
-        self.picture.frame = ImageCardLayout(size: size).picture
+        let area = ImageCardLayout(size: size).picture
+        bounds = CGRect(origin: .zero, size: area.size)
+        position = CGPoint(x: area.midX, y: area.midY)
+        self.picture.frame = bounds
         CATransaction.commit()
         guard file != picture.file else { return }
         file = picture.file

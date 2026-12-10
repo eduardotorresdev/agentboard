@@ -94,6 +94,12 @@ final class ImageMarks {
     /// Marks with a remark: the ones that count and get sent.
     var kept: [ImageMark] { marks.filter { !$0.text.isEmpty } }
     var footerOpen: Bool { !kept.isEmpty || sent != nil }
+    /// The pointer is over the picture, or it is selected: the pen shows under it.
+    var hovered = false
+    /// The pen under the picture: on hover, and while marking or with marks to send.
+    var footerShown: Bool { hovered || marking || footerOpen }
+    /// Only the pen, before marking: a small button rather than the whole bar.
+    var footerIdle: Bool { !marking && !footerOpen }
 
     /// Opens `id`'s balloon; a mark left without a remark goes.
     func select(_ id: UUID?) {
@@ -229,6 +235,8 @@ struct ImageMarksLayout {
     static let footerHeight: CGFloat = 66
     /// The footer with only the marker, before there is anything to send.
     static let barHeight: CGFloat = 38
+    /// Between the picture and the pen under it.
+    static let footerGap: CGFloat = 8
     static let balloon = CGSize(width: 310, height: 146)
     static let gap: CGFloat = 10
     static let tab = CGSize(width: 24, height: 18)
@@ -245,7 +253,7 @@ struct ImageMarksLayout {
     /// The overlay in the card's coordinates.
     var frame: CGRect {
         CGRect(x: 0, y: ImageRecord.titleHeight, width: picture.width + Self.gap + Self.balloon.width + 4,
-               height: picture.height + Self.footerHeight + Self.balloon.height)
+               height: picture.height + Self.footerGap + Self.footerHeight + Self.balloon.height)
     }
 
     var scale: CGFloat { picture.width / max(pixelSize.width, 1) }
@@ -263,8 +271,10 @@ struct ImageMarksLayout {
     /// The nib a mark was painted with, in overlay points.
     func nib(of mark: ImageMark) -> CGFloat { mark.nib.map { $0 * scale } ?? nib }
     /// Under the picture, in the card's frame: the marker alone, or with the marks and Send when `open`.
-    func footer(open: Bool) -> CGRect {
-        CGRect(x: 0, y: picture.height, width: picture.width, height: open ? Self.footerHeight : Self.barHeight)
+    @MainActor func footer(_ state: ImageMarks) -> CGRect {
+        guard state.footerShown else { return .null }
+        return CGRect(x: 0, y: picture.height + Self.footerGap, width: state.footerIdle ? Self.barHeight : picture.width,
+                      height: state.footerOpen ? Self.footerHeight : Self.barHeight)
     }
 
     func rect(of mark: ImageMark) -> CGRect {
@@ -298,7 +308,7 @@ struct ImageMarksLayout {
 
     /// Whether the annotation chrome takes a click at `point`; elsewhere it goes to the board.
     @MainActor func catches(_ point: CGPoint, _ state: ImageMarks) -> Bool {
-        if footer(open: state.footerOpen).contains(point) { return true }
+        if footer(state).contains(point) { return true }
         if state.marking, CGRect(origin: .zero, size: picture).contains(point) { return true }
         for mark in state.marks {
             if rect(of: mark).contains(point) || tab(of: mark).contains(point) { return true }
@@ -395,6 +405,7 @@ struct ImageMarksView: View {
             .frame(width: layout.frame.width, height: layout.frame.height, alignment: .topLeading)
             .coordinateSpace(name: "marks")
             .animation(.snappy, value: state.footerOpen)
+            .animation(.snappy, value: state.footerShown)
             .animation(.snappy, value: state.selected)
         }
     }
@@ -513,7 +524,28 @@ struct ImageMarksView: View {
 
     // MARK: Footer
 
-    private func footer(_ record: ImageRecord, _ layout: ImageMarksLayout) -> some View {
+    /// Under the picture, apart from it: the pen alone on hover, the whole bar while marking or with marks to send.
+    @ViewBuilder private func footer(_ record: ImageRecord, _ layout: ImageMarksLayout) -> some View {
+        if state.footerShown && state.footerIdle {
+            Button { toggleMarker() } label: {
+                Image(systemName: "highlighter").font(.system(size: 13, weight: .semibold))
+                    .frame(width: ImageMarksLayout.barHeight, height: ImageMarksLayout.barHeight)
+                    .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                    .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Theme.ink)
+            .help(L("Drag over the picture to mark an area and say what should change there."))
+            .accessibilityLabel(L("Mark"))
+            .offset(y: layout.picture.height + ImageMarksLayout.footerGap)
+            .transition(.scale(scale: 0.85, anchor: .topLeading).combined(with: .opacity))
+        } else if state.footerShown {
+            bar(record, layout)
+                .transition(.opacity)
+        }
+    }
+
+    private func bar(_ record: ImageRecord, _ layout: ImageMarksLayout) -> some View {
         let (agents, connected, recommended, target) = store.markTarget(of: record, state)
         let count = state.kept.count
         return VStack(alignment: .leading, spacing: 5) {
@@ -590,10 +622,10 @@ struct ImageMarksView: View {
         }
         .lineLimit(1)
         .padding(.horizontal, 10)
-        .frame(width: layout.picture.width, height: layout.footer(open: state.footerOpen).height, alignment: .leading)
-        .background(Theme.surfaceDeep, in: UnevenRoundedRectangle(bottomLeadingRadius: Theme.Radius.card, bottomTrailingRadius: Theme.Radius.card))
-        .clipped()
-        .offset(y: layout.picture.height)
+        .frame(width: layout.picture.width, height: layout.footer(state).height, alignment: .leading)
+        .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+        .offset(y: layout.picture.height + ImageMarksLayout.footerGap)
     }
 
     @ViewBuilder private var addAgentButton: some View {

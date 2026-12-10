@@ -143,6 +143,8 @@ final class CardTitleBar: CALayer {
     private let pillText = CATextLayer()
     private let detail = CATextLayer()
     private var status: CardStatus?
+    /// No header or body fill: the name floats over the board (an image card, which has no frame).
+    var bare = false
 
     override init() {
         super.init()
@@ -178,10 +180,10 @@ final class CardTitleBar: CALayer {
         backgroundColor = nil
         tint.frame = bounds
         tint.cornerRadius = CardMetrics.radius
-        tint.backgroundColor = BoardPalette.rgb(CardFrame.header)
+        tint.backgroundColor = bare ? nil : BoardPalette.rgb(CardFrame.header)
         body.frame = CGRect(x: 0, y: height, width: width, height: max(0, size.height - height))
         body.cornerRadius = CardMetrics.radius
-        body.backgroundColor = fill
+        body.backgroundColor = bare ? nil : fill
         // Increase Contrast brings the quieter detail up to full ink.
         let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
 

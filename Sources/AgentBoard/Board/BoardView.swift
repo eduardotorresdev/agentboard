@@ -1916,7 +1916,12 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
         if let relay, CardMetrics.close(of: relay.frame).target(zoom: zoom).contains(point) {
             hovered = relay.id
         }
-        let image = image(at: point)
+        // The pen under a hovered picture keeps it hovered on the way down to it.
+        let image = image(at: point) ?? store.images(in: worktree).first { record in
+            record.id == hoveredCard && !record.isVideo
+                && CGRect(x: record.frame.minX, y: record.frame.maxY, width: record.frame.width,
+                          height: ImageMarksLayout.footerGap + ImageMarksLayout.footerHeight).contains(point)
+        }
         if let image, ImageCardLayout(size: image.frame.size).close.target(zoom: zoom).contains(local(point, in: image.frame)) {
             hovered = image.id
         }
@@ -3862,8 +3867,8 @@ extension BoardView {
                     let rect = layout.frame.offsetBy(dx: record.frame.minX, dy: record.frame.minY)
                     host.place(screen(rect), size: rect.size, zoom: zoom)
                 }
-                // The marker's footer is always under the picture.
-                card.footed = true
+                let pointed = record.id == hoveredCard || highlighted(record.id)
+                if state.hovered != pointed { state.hovered = pointed }
             }
             card.update(frame: record.frame, record: record, dataFolder: store.dataFolder, focused: highlighted(record.id),
                         closeHovered: hoveredClose == record.id, renaming: renamingCard == record.id, scale: scale,

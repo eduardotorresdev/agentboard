@@ -53,9 +53,13 @@ struct ImageMarksTests {
         #expect(layout.area(of: CGRect(x: 700, y: 440, width: 100, height: 100)) == CGRect(x: 1400, y: 880, width: 40, height: 20))
 
         let state = ImageMarks(file: "a.png")
-        #expect(layout.catches(CGPoint(x: 680, y: 460), state))  // the Mark button, in the footer
+        #expect(!layout.catches(CGPoint(x: 20, y: 470), state))  // no pen until the pointer is over the picture
+        state.hovered = true
+        #expect(layout.catches(CGPoint(x: 20, y: 470), state))  // the pen, under the picture and apart from it
+        #expect(!layout.catches(CGPoint(x: 20, y: 454), state))  // the gap between them
         #expect(!layout.catches(CGPoint(x: 20, y: 430), state))  // the picture
-        #expect(!layout.catches(CGPoint(x: 300, y: 500), state))  // the footer is short until there is something to send
+        #expect(!layout.catches(CGPoint(x: 300, y: 470), state))  // only the pen until there is something to send
+        state.hovered = false
         state.marks = [mark]
         state.select(mark.id)
         #expect(layout.catches(CGPoint(x: 150, y: 60), state) && layout.catches(CGPoint(x: 320, y: 60), state))  // the mark, its balloon
@@ -64,7 +68,7 @@ struct ImageMarksTests {
         state.marks = [mark]
         state.marks[0].text = "kept"
         state.select(nil)
-        #expect(state.footerOpen && layout.catches(CGPoint(x: 300, y: 500), state) && !layout.catches(CGPoint(x: 320, y: 60), state))
+        #expect(state.footerOpen && layout.catches(CGPoint(x: 300, y: 500), state) && !layout.catches(CGPoint(x: 320, y: 60), state))  // marks to send keep the bar
         state.marking = true
         #expect(layout.catches(CGPoint(x: 600, y: 300), state))
         #expect(state.escape() && !state.marking && !state.escape())
