@@ -66,7 +66,7 @@ struct ProjectNetworkDialog: View {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         NetworkChip(chip: chip)
                         Text(chip.hostName).font(Theme.Font.body).foregroundStyle(Theme.ink)
-                        Text(chip.state == .failed ? chip.error ?? chip.state.label : chip.state.label)
+                        Text(chip.state.detail(chip.error))
                             .font(Theme.Font.caption)
                             .foregroundStyle(chip.state == .failed ? Theme.danger : Theme.inkMuted)
                             .fixedSize(horizontal: false, vertical: true)

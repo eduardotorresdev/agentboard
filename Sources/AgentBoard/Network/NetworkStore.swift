@@ -31,6 +31,9 @@ final class NetworkStore {
     @ObservationIgnored private var asking: Set<UUID> = []
     /// Hosts that said they don't know network intents: too old, so not asked again until they reconnect.
     @ObservationIgnored private var outdated: Set<UUID> = []
+    /// What each host was last told about each profile: `network.profile.set` restarts the host's
+    /// tunnel, so it only goes again when the profile or its secret changed.
+    @ObservationIgnored private var sent = ProfileSendLedger()
 
     init(projects: ProjectStore, secrets: VpnSecrets = .standard) {
         self.projects = projects
@@ -76,7 +79,7 @@ final class NetworkStore {
         let vault = secrets
         Task {
             let kept = await Task.detached { () -> Bool in
-                let merged = NetworkPlan.merged(vault.read(profile.id), with: typed, auth: profile.auth)
+                let merged = NetworkPlan.merged(vault.read(profile.id), with: typed, auth: profile.auth, protocolName: profile.protocolName)
                 return vault.write(profile.id, merged)
             }.value
             if !kept { projects?.errorMessage = L("Couldn't keep the sign-in in the Keychain.") }
@@ -97,6 +100,12 @@ final class NetworkStore {
     func hasSecret(_ id: String) async -> Bool {
         let vault = secrets
         return await Task.detached { vault.read(id) != nil }.value
+    }
+
+    /// Whether an imported `.ovpn` is kept for the profile, asked off the main thread.
+    func hasConfig(_ id: String) async -> Bool {
+        let vault = secrets
+        return await Task.detached { !(vault.read(id)?.config ?? "").isEmpty }.value
     }
 
     /// What to tell the hosts (see `NetworkPlan.steps`), read from the app's data off the main thread.
@@ -121,9 +130,10 @@ final class NetworkStore {
     /// host's problem. A host that doesn't know the intents says it needs an update.
     private func run(_ steps: [NetworkPlan.Step], on host: UUID) async {
         guard let store = projects?.hosts?.remote[host] else { return }
-        for step in steps {
+        for step in steps where sent.shouldSend(step, to: host) {
             do {
                 _ = try await store.ask(step.intent, step.args, patience: 30)
+                sent.didSend(step, to: host)
             } catch let error as IntentError where error.code == "unknown" {
                 outdated.insert(host)
                 problems[host] = L("This host runs an older version. Update it to give projects a network of their own.")

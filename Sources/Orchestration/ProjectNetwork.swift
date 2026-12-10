@@ -33,8 +33,8 @@ public struct ProjectNetwork: Codable, Sendable, Equatable, Hashable {
 
 /// A VPN profile without its secret: what the app keeps and hosts are told.
 public struct VpnProfile: Codable, Sendable, Equatable, Hashable, Identifiable {
-    /// `openconnect --protocol` names.
-    public static let protocols: [String] = ["anyconnect", "gp", "pulse", "nc", "fortinet", "f5", "array"]
+    /// `openvpn` (the host runs `openvpn` with the profile's `.ovpn`), then the `openconnect --protocol` names.
+    public static let protocols: [String] = ["openvpn", "anyconnect", "gp", "pulse", "nc", "fortinet", "f5", "array"]
 
     public enum Auth: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
         /// A password, on stdin.
@@ -76,13 +76,16 @@ public struct VpnSecret: Codable, Sendable, Equatable, Hashable, CustomStringCon
     public var secret: String?
     /// For `totp`: the base32 seed.
     public var totp: String?
+    /// For `openvpn`: the imported `.ovpn` file's text.
+    public var config: String?
 
-    public init(secret: String? = nil, totp: String? = nil) {
+    public init(secret: String? = nil, totp: String? = nil, config: String? = nil) {
         self.secret = secret
         self.totp = totp
+        self.config = config
     }
 
-    public var isEmpty: Bool { (secret ?? "").isEmpty && (totp ?? "").isEmpty }
+    public var isEmpty: Bool { (secret ?? "").isEmpty && (totp ?? "").isEmpty && (config ?? "").isEmpty }
     public var description: String { "VpnSecret(redacted)" }
     public var debugDescription: String { description }
 }

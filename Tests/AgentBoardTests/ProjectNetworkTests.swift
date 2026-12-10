@@ -118,6 +118,88 @@ private let office = VpnProfile(id: "office", name: "Office", server: "vpn.examp
     #expect(steps.map(\.intent) == ["network.set"])
 }
 
+@Test func anOpenVpnConfigTravelsInTheSecretAndStaysOutOfDescriptions() throws {
+    let secret = VpnSecret(secret: "pw", config: "client\nremote vpn.example.com 1194 udp\n")
+    let json = try object(secret)
+    #expect(Set(json.keys) == ["secret", "config"])
+    #expect(json["config"] as? String == "client\nremote vpn.example.com 1194 udp\n")
+    #expect(try JSONDecoder().decode(VpnSecret.self, from: JSONEncoder().encode(secret)) == secret)
+    // A secret from before configs decodes without one.
+    #expect(try JSONDecoder().decode(VpnSecret.self, from: Data(#"{"secret":"pw"}"#.utf8)) == VpnSecret(secret: "pw"))
+    #expect(!"\(secret)".contains("vpn.example.com"))
+    #expect(!String(reflecting: secret).contains("client"))
+    #expect(!VpnSecret(config: "client").isEmpty)
+    #expect(VpnSecret(config: "").isEmpty)
+}
+
+@Test func anImportedConfigIsKeptOnlyForOpenVpnAndReplacedByANewOne() {
+    let kept = VpnSecret(secret: "old", config: "a")
+    #expect(NetworkPlan.merged(kept, with: nil, auth: .password, protocolName: "openvpn") == kept)
+    #expect(NetworkPlan.merged(kept, with: VpnSecret(config: "b"), auth: .password, protocolName: "openvpn") == VpnSecret(secret: "old", config: "b"))
+    #expect(NetworkPlan.merged(kept, with: nil, auth: .password, protocolName: "gp") == VpnSecret(secret: "old"))
+    #expect(VpnProfile.protocols.first == "openvpn")
+}
+
+@Test func theRemoteHostIsReadFromAnOvpnFile() {
+    #expect(OpenVpnConfig.remoteHost(in: "client\ndev tun\nremote vpn.example.com 1194 udp\n") == "vpn.example.com")
+    #expect(OpenVpnConfig.remoteHost(in: "remote\tvpn.example.com\n") == "vpn.example.com")
+    // Comments don't count, and the first real line wins.
+    #expect(OpenVpnConfig.remoteHost(in: "# remote old.example.com 1194\n; remote older.example.com\n  remote new.example.com 443 tcp # main\nremote other.example.com\n") == "new.example.com")
+    // Inside a <connection> block.
+    #expect(OpenVpnConfig.remoteHost(in: "client\n<connection>\nremote conn.example.com 1194 udp\n</connection>\n") == "conn.example.com")
+    // Other directives that start with "remote" aren't it.
+    #expect(OpenVpnConfig.remoteHost(in: "remote-cert-tls server\nremote-random\n") == nil)
+    #expect(OpenVpnConfig.remoteHost(in: "remote\n") == nil)
+    #expect(OpenVpnConfig.remoteHost(in: "") == nil)
+    #expect(OpenVpnConfig.remoteHost(in: "client\r\nremote 203.0.113.7 1194\r\n") == "203.0.113.7")
+}
+
+@Test func anOvpnFileIsReadAsTextUpToOneMebibyte() throws {
+    #expect(try OpenVpnConfig.text(from: Data("client\n".utf8)) == "client\n")
+    #expect(throws: OpenVpnConfig.Problem.tooLarge) { try OpenVpnConfig.text(from: Data(count: OpenVpnConfig.maxBytes + 1)) }
+    #expect(throws: OpenVpnConfig.Problem.notText) { try OpenVpnConfig.text(from: Data([0xFF, 0xFE, 0xFD])) }
+    #expect(throws: OpenVpnConfig.Problem.empty) { try OpenVpnConfig.text(from: Data(" \n".utf8)) }
+}
+
+@Test func aHostIsSentAProfileOnlyWhenItOrItsSecretChanged() {
+    let host = UUID(), other = UUID()
+    let ovpn = VpnProfile(id: "work", name: "Work", server: "vpn.example.com", protocolName: "openvpn", username: "me")
+    func set(_ secret: VpnSecret?, _ profile: VpnProfile = ovpn) -> NetworkPlan.Step {
+        NetworkPlan.Step(intent: "network.profile.set", args: IntentArgs(vpnProfile: profile, vpnSecret: secret))
+    }
+    var ledger = ProfileSendLedger()
+    let first = set(VpnSecret(secret: "pw", config: "a"))
+    #expect(ledger.shouldSend(first, to: host))
+    ledger.didSend(first, to: host)
+    #expect(!ledger.shouldSend(first, to: host))
+    #expect(!ledger.shouldSend(set(VpnSecret(secret: "pw", config: "a")), to: host))
+    // Another host hasn't been told.
+    #expect(ledger.shouldSend(first, to: other))
+    // A changed password, config or profile goes again.
+    #expect(ledger.shouldSend(set(VpnSecret(secret: "new", config: "a")), to: host))
+    #expect(ledger.shouldSend(set(VpnSecret(secret: "pw", config: "b")), to: host))
+    var renamed = ovpn
+    renamed.name = "Office"
+    #expect(ledger.shouldSend(set(VpnSecret(secret: "pw", config: "a"), renamed), to: host))
+    // Other intents always go.
+    let network = NetworkPlan.Step(intent: "network.set", args: IntentArgs(project: "/p", network: .vpn("work")))
+    ledger.didSend(network, to: host)
+    #expect(ledger.shouldSend(network, to: host))
+    // Removing a profile, or forgetting the host, makes it go again.
+    ledger.didSend(NetworkPlan.Step(intent: "network.profile.remove", args: IntentArgs(profileId: "work")), to: host)
+    #expect(ledger.shouldSend(first, to: host))
+    ledger.didSend(first, to: host)
+    ledger.forget(host: host)
+    #expect(ledger.shouldSend(first, to: host))
+}
+
+@Test func aSignInThatIsNeededShowsTheHostsWords() {
+    #expect(NetworkState.needsAuth.detail("Looks like OpenVPN") == "Looks like OpenVPN")
+    #expect(NetworkState.failed.detail("No route") == "No route")
+    #expect(NetworkState.needsAuth.detail(nil) == NetworkState.needsAuth.label)
+    #expect(NetworkState.up.detail("old") == NetworkState.up.label)
+}
+
 @Test func nothingChangedSendsNothing() {
     #expect(NetworkPlan.steps(projects: [], profiles: ["office": office], secrets: [:]).isEmpty)
 }

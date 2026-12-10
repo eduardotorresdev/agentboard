@@ -116,6 +116,7 @@ struct NewWorktreeDialog: View {
         switch draft.step {
         case "cloning": return L("Cloning…")
         case "fetching": return L("Fetching…")
+        case "network": return L("Connecting the project's VPN…")
         default: return nil
         }
     }
@@ -240,7 +241,7 @@ final class WorktreeDraft {
     }
 
     let repository: String
-    /// What a core creating the worktree said it is doing (`cloning`, `fetching`), while it does.
+    /// What a core creating the worktree said it is doing (`network`, `cloning`, `fetching`), while it does.
     var step: String?
     /// The core that checks names and makes the worktree, this Mac's or a host's, when it takes
     /// intents (docs/bus.md); `args` find the project there.
@@ -320,7 +321,7 @@ final class WorktreeDraft {
         step = nil
         let work = Task.detached { [weak self] in
             if let core {
-                let made = try await core.ask("worktree.create", args, patience: 600) { self?.step = $0.step }
+                let made = try await core.ask("worktree.create", args, patience: 180) { self?.step = $0.step }
                 return Git.CreatedWorktree(path: made.path ?? "", warning: made.warning)
             }
             return try await Git.blocking { try Git.createWorktree(branch: branch, in: repository) }

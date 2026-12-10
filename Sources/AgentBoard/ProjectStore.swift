@@ -522,7 +522,7 @@ final class ProjectStore {
         }
         args.branch = branch
         if case .newBranch(let base) = await Task.detached(operation: { Git.worktreeStart(for: branch, in: repository) }).value { args.base = base }
-        let made = try await core.ask("worktree.create", args, patience: 600)
+        let made = try await core.ask("worktree.create", args, patience: 180)
         return Git.CreatedWorktree(path: made.path ?? "", warning: made.warning)
     }
 

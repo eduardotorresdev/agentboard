@@ -959,3 +959,15 @@
 "Kept in the Keychain. Leave it empty to keep it." = "Guardado no Keychain. Deixe vazio para mantê-lo.";
 "Seed" = "Semente";
 "The authenticator's secret key, as text." = "A chave secreta do autenticador, em texto.";
+"Uses the .ovpn file your VPN provider gave you." = "Usa o arquivo .ovpn que o provedor da VPN forneceu.";
+"Config" = "Configuração";
+"Import .ovpn…" = "Importar .ovpn…";
+"A file is kept" = "Há um arquivo guardado";
+"Server: %@" = "Servidor: %@";
+"Kept in the Keychain." = "Guardado no Keychain.";
+"Kept in the Keychain. Import another file to replace it." = "Guardado no Keychain. Importe outro arquivo para substituí-lo.";
+"That file is larger than 1 MiB, too big for a VPN configuration." = "Esse arquivo tem mais de 1 MiB, grande demais para uma configuração de VPN.";
+"That file is empty." = "Esse arquivo está vazio.";
+"That file isn't a text configuration." = "Esse arquivo não é uma configuração em texto.";
+"Couldn't read that file." = "Não foi possível ler esse arquivo.";
+"Connecting the project's VPN…" = "Conectando a VPN do projeto…";

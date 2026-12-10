@@ -60,6 +60,7 @@ struct NetworkCompactButtonStyle: ButtonStyle {
 enum VpnProtocols {
     static func title(_ id: String) -> String {
         switch id {
+        case "openvpn": "OpenVPN"
         case "anyconnect": "AnyConnect"
         case "gp": "GlobalProtect"
         case "pulse": "Pulse"

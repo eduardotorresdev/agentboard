@@ -32,9 +32,9 @@ struct NetworkChip: View {
         }
     }
 
-    /// The host and the state; for a failure, what went wrong.
+    /// The host and the state; for a failure or a sign-in that is needed, what the host said.
     var help: String {
-        let said = chip.state == .failed ? chip.error ?? chip.state.label : chip.state.label
+        let said = chip.state.detail(chip.error)
         return L("\(chip.hostName): \(said)")
     }
 
