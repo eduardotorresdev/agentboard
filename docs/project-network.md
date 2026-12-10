@@ -199,7 +199,8 @@ What ships first; where it differs from the design above, this wins.
 Checked rootless on Ubuntu 24.04 (util-linux 2.39, passt, bubblewrap):
 
 ```
-unshare --user --map-root-user --net sleep infinity          # the holder, pid H
+bwrap --unshare-user --uid 0 --gid 0 --unshare-net \
+      --dev-bind / / -- sleep infinity                       # the holder (its sleep), pid H
 pasta --config-net -t none -u none -T none -U none \
       --dns-forward 169.254.0.53 H                           # eth0 + NAT to the host
 nsenter -t H -U -n --preserve-credentials ip ...              # routes (as the namespace's root)

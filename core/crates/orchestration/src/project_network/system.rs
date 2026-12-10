@@ -58,7 +58,7 @@ fn program_name(arguments: &[String]) -> &str {
     arguments.first().map(|first| first.rsplit('/').next().unwrap_or(first)).unwrap_or("")
 }
 
-/// Whether `pid` is the holder `unshare ... sleep infinity` of the namespace in `folder`.
+/// Whether `pid` is the holder `sleep infinity` (under `bwrap`) of the namespace in `folder`.
 pub(super) fn is_holder(pid: u32, folder: &Path) -> bool {
     let line = command_line(pid);
     is_running(pid) && program_name(&line) == "sleep" && line.get(1).map(String::as_str) == Some("infinity") && has_environment(pid, super::FOLDER_VARIABLE, &folder.to_string_lossy())
@@ -131,7 +131,13 @@ pub(super) fn namespace_members(holder: u32) -> Vec<u32> {
     members
 }
 
-fn parent_of(pid: u32) -> Option<u32> {
+/// The processes whose parent is `pid`.
+pub(super) fn children_of(pid: u32) -> Vec<u32> {
+    let Ok(entries) = std::fs::read_dir("/proc") else { return Vec::new() };
+    entries.flatten().filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok()).filter(|&child| parent_of(child) == Some(pid)).collect()
+}
+
+pub(super) fn parent_of(pid: u32) -> Option<u32> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
 }

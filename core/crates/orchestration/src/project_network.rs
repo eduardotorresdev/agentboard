@@ -193,7 +193,7 @@ impl Namespace {
     }
 }
 
-/// Whether this machine can give projects networks of their own (Linux, `unshare`, `nsenter`,
+/// Whether this machine can give projects networks of their own (Linux, `bwrap`, `nsenter`,
 /// `pasta`, `ip`, a usable `/dev/net/tun`; `openconnect` for `vpn`), and if not, why.
 pub fn available(mode: NetworkMode) -> Result<(), String> {
     if !cfg!(target_os = "linux") {
@@ -202,7 +202,7 @@ pub fn available(mode: NetworkMode) -> Result<(), String> {
     if mode == NetworkMode::Host {
         return Ok(());
     }
-    let mut needed = vec![("unshare", "util-linux"), ("nsenter", "util-linux"), ("pasta", "passt"), ("ip", "iproute2"), ("bwrap", "bubblewrap")];
+    let mut needed = vec![("nsenter", "util-linux"), ("pasta", "passt"), ("ip", "iproute2"), ("bwrap", "bubblewrap")];
     if mode == NetworkMode::Vpn {
         needed.push(("openconnect", "openconnect"));
     }
@@ -210,17 +210,17 @@ pub fn available(mode: NetworkMode) -> Result<(), String> {
     if !missing.is_empty() {
         return Err(format!("Project networks need {}, which {} installed on this host. Run `agentboard setup`.", missing.join(", "), if missing.len() == 1 { "isn't" } else { "aren't" }));
     }
+    // pasta makes the namespace's `eth0` with it, and openconnect its `tun0`.
     if let Err(error) = std::fs::OpenOptions::new().read(true).write(true).open("/dev/net/tun") {
         return Err(format!("Project networks need /dev/net/tun, which this user can't open ({error}). It must be readable and writable by everyone, or by this user."));
     }
     static NAMESPACES_WORK: AtomicU64 = AtomicU64::new(0);
     if NAMESPACES_WORK.load(Ordering::Relaxed) == 0 {
-        let unshare = tool_or_name("unshare");
-        let probe = std::process::Command::new(unshare).args(["--user", "--map-root-user", "--net", "true"]).output();
+        let probe = std::process::Command::new(tool_or_name("bwrap")).args(HOLDER_ARGUMENTS).arg("true").output();
         match probe {
             Ok(output) if output.status.success() => NAMESPACES_WORK.store(1, Ordering::Relaxed),
             Ok(output) => return Err(format!("This host doesn't allow unprivileged user namespaces, which project networks need ({}). On Ubuntu 24.04, run `agentboard setup`.", String::from_utf8_lossy(&output.stderr).trim())),
-            Err(error) => return Err(format!("Couldn't run unshare: {error}")),
+            Err(error) => return Err(format!("Couldn't run bwrap: {error}")),
         }
     }
     Ok(())
@@ -438,12 +438,17 @@ fn stop_leftovers(folder: &Path) {
     }
 }
 
-/// `unshare --user --map-root-user --net sleep infinity`, in a session of its own so it outlives
-/// the thread, and the core, that started it.
+/// How the holder is made: a user namespace where the user is root, and a network namespace.
+/// Through `bwrap`, not `unshare`: Ubuntu 24.04 lets only programs AppArmor allows make user
+/// namespaces, and `agentboard setup` already allows `bwrap` for the worktree sandbox.
+const HOLDER_ARGUMENTS: [&str; 10] = ["--unshare-user", "--uid", "0", "--gid", "0", "--unshare-net", "--dev-bind", "/", "/", "--"];
+
+/// `bwrap ... sleep infinity`, in a session of its own so it outlives the thread, and the core,
+/// that started it. The holder is bwrap's child `sleep`, the process in the namespaces.
 fn spawn_holder(folder: &Path) -> Result<u32, String> {
     use std::os::unix::process::CommandExt;
-    let mut command = std::process::Command::new(tool_or_name("unshare"));
-    command.args(["--user", "--map-root-user", "--net", "sleep", "infinity"]).env(FOLDER_VARIABLE, folder).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+    let mut command = std::process::Command::new(tool_or_name("bwrap"));
+    command.args(HOLDER_ARGUMENTS).args(["sleep", "infinity"]).env(FOLDER_VARIABLE, folder).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
     // SAFETY: setsid is async-signal-safe and touches nothing of ours.
     unsafe {
         command.pre_exec(|| {
@@ -451,13 +456,16 @@ fn spawn_holder(folder: &Path) -> Result<u32, String> {
             Ok(())
         })
     };
-    let mut child = command.spawn().map_err(|error| format!("Couldn't start unshare: {error}"))?;
-    let pid = child.id();
+    let mut child = command.spawn().map_err(|error| format!("Couldn't start bwrap: {error}"))?;
+    let launcher = child.id();
     let ours = system::namespace_id("self", "net");
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if is_holder(pid, folder) && system::namespace_id(&pid.to_string(), "net") != ours {
+        let holder = system::children_of(launcher).into_iter().chain([launcher]).find(|&pid| is_holder(pid, folder) && system::namespace_id(&pid.to_string(), "net") != ours);
+        if let Some(pid) = holder {
             std::fs::write(folder.join("holder.pid"), pid.to_string()).map_err(|error| format!("Couldn't record the namespace's holder: {error}"))?;
+            // bwrap is this core's child and ends with the holder: reaped here, never a zombie.
+            let _ = std::thread::Builder::new().name("agentboard.network-holder".into()).spawn(move || drop(child.wait()));
             return Ok(pid);
         }
         if let Ok(Some(status)) = child.try_wait() {
@@ -468,8 +476,8 @@ fn spawn_holder(folder: &Path) -> Result<u32, String> {
             return Err(format!("Couldn't make the project's network namespace ({status}): {}", message.trim()));
         }
         if Instant::now() > deadline {
-            terminate(pid);
-            return Err("Couldn't make the project's network namespace: unshare took too long.".to_string());
+            terminate(launcher);
+            return Err("Couldn't make the project's network namespace: bwrap took too long.".to_string());
         }
         std::thread::sleep(Duration::from_millis(10));
     }
