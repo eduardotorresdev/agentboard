@@ -704,6 +704,10 @@ fn collect(stream: impl std::io::Read + Send + 'static, output: Arc<Mutex<Output
 /// told apart (`looks_like_auth_failure`) whatever the host's language.
 pub(super) fn english(command: &mut Command) {
     command.env("LC_ALL", "C").env("LANG", "C").env("LANGUAGE", "");
+    // A proxy of the host (often on its loopback) is out of reach inside the namespace.
+    for name in ["http_proxy", "https_proxy", "all_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] {
+        command.env_remove(name);
+    }
 }
 
 fn attempt(shared: &Shared, key: &str, epoch: u64, kick: u64, ready: Ready) -> Outcome {
