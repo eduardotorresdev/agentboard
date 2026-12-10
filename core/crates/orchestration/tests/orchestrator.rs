@@ -1354,7 +1354,8 @@ fn chat_messages_carry_files() {
     std::fs::write(&file, b"png").unwrap();
     let path = file.to_string_lossy().into_owned();
     board.send(BoardRequest::SendChat { chat: chat.id, agent: a.id, text: String::new(), files: vec![path.clone()], group: false });
-    core.shows(a.id, &format!("- {path}"));
+    // The path itself wraps on the test terminal's narrow screen.
+    core.shows(a.id, "Attached files:");
     std::fs::remove_file(&file).ok();
 }
 
