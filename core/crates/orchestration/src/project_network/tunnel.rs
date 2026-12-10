@@ -410,7 +410,7 @@ mod tests {
         let mut cookie = profile(VpnAuth::Cookie);
         cookie.server = "198.51.100.4".into();
         cookie.username = None;
-        let (arguments, stdin) = openconnect_arguments(&cookie, &VpnSecret { secret: Some("COOKIE=1".into()), totp: None }, &["198.51.100.4".parse().unwrap()], "/bin/agentboard", Path::new("/t")).unwrap();
+        let (arguments, stdin) = openconnect_arguments(&cookie, &VpnSecret { secret: Some("COOKIE=1".into()), totp: None, config: None }, &["198.51.100.4".parse().unwrap()], "/bin/agentboard", Path::new("/t")).unwrap();
         assert!(arguments.contains(&"--cookie-on-stdin".to_string()));
         assert!(!arguments.contains(&"--user".to_string()) && !arguments.iter().any(|argument| argument.starts_with("--resolve")));
         assert_eq!(arguments.last().unwrap(), "198.51.100.4");
