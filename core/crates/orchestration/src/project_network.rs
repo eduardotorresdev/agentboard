@@ -119,6 +119,11 @@ pub struct Networks {
     data_folder: PathBuf,
 }
 
+/// The core's one `Networks`, over `runtime::data_folder::url()`.
+pub fn shared() -> &'static Networks {
+    todo!()
+}
+
 impl Networks {
     pub fn new(data_folder: &Path) -> Networks {
         Networks { data_folder: data_folder.to_path_buf() }
