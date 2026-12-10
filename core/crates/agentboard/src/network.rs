@@ -96,15 +96,15 @@ fn parse_profile(id: &str, flags: &[&str]) -> Result<Command, String> {
 pub fn read_secret(auth: VpnAuth, lines: &mut impl Iterator<Item = String>) -> Result<VpnSecret, String> {
     let mut next = |what: &str| lines.next().map(|line| line.trim_end_matches(['\r', '\n']).to_string()).filter(|line| !line.is_empty()).ok_or_else(|| format!("Expected the {what} on stdin."));
     match auth {
-        VpnAuth::Password => Ok(VpnSecret { secret: Some(next("password")?), totp: None, config: None , config: None }),
-        VpnAuth::Cookie => Ok(VpnSecret { secret: Some(next("cookie")?), totp: None, config: None , config: None }),
+        VpnAuth::Password => Ok(VpnSecret { secret: Some(next("password")?), totp: None, config: None }),
+        VpnAuth::Cookie => Ok(VpnSecret { secret: Some(next("cookie")?), totp: None, config: None }),
         VpnAuth::Totp => {
             let password = next("password")?;
             let seed: String = next("base32 seed")?.chars().filter(|c| !c.is_whitespace() && *c != '-').collect::<String>().to_uppercase();
             if !seed.chars().all(|c| matches!(c, 'A'..='Z' | '2'..='7' | '=')) {
                 return Err("The TOTP seed is base32: letters A to Z and digits 2 to 7.".into());
             }
-            Ok(VpnSecret { secret: Some(password), totp: Some(seed), config: None , config: None })
+            Ok(VpnSecret { secret: Some(password), totp: Some(seed), config: None })
         }
     }
 }
@@ -315,8 +315,8 @@ mod tests {
     #[test]
     fn the_secret_comes_from_stdin_by_the_profiles_auth() {
         let lines = |text: &str| text.lines().map(String::from).collect::<Vec<_>>().into_iter();
-        assert_eq!(read_secret(VpnAuth::Password, &mut lines("hunter2\r")), Ok(VpnSecret { secret: Some("hunter2".into()), totp: None, config: None , config: None }));
-        assert_eq!(read_secret(VpnAuth::Cookie, &mut lines("webvpn=abc\nignored")), Ok(VpnSecret { secret: Some("webvpn=abc".into()), totp: None, config: None , config: None }));
+        assert_eq!(read_secret(VpnAuth::Password, &mut lines("hunter2\r")), Ok(VpnSecret { secret: Some("hunter2".into()), totp: None, config: None }));
+        assert_eq!(read_secret(VpnAuth::Cookie, &mut lines("webvpn=abc\nignored")), Ok(VpnSecret { secret: Some("webvpn=abc".into()), totp: None, config: None }));
         assert_eq!(read_secret(VpnAuth::Totp, &mut lines("pw with spaces\njbsw y3dp-ehpk")), Ok(VpnSecret { secret: Some("pw with spaces".into()), totp: Some("JBSWY3DPEHPK".into()) , config: None }));
         assert!(read_secret(VpnAuth::Totp, &mut lines("pw")).unwrap_err().contains("seed"));
         assert!(read_secret(VpnAuth::Totp, &mut lines("pw\nnot base32!")).unwrap_err().contains("base32"));
