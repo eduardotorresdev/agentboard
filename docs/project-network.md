@@ -10,7 +10,7 @@ local host) does not offer this mode.
 
 ## Decisions
 
-- **The VPN runs inside the worktree's sandbox, never on the host.** OpenConnect changes routes
+- **The VPN runs inside the project's sandbox, never on the host.** OpenConnect changes routes
   and DNS for whatever network it runs in; in the host's it would capture every worktree and
   could take Tailscale's routes, cutting the boards off.
 - **The network belongs to the project, not the worktree.** A private repository behind a VPN
@@ -88,7 +88,7 @@ host network ── pasta ── ns: eth0 ──► VPN server
 4. Without a VPN profile, a clone that fails to resolve or connect says so and offers to pick
    one, instead of the bare git error.
 
-## Reaching a worktree's localhost
+## Reaching a project's localhost
 
 Browser cards and runner links reach the host's loopback today (`HostProxy`). A project with
 its own namespace has its own loopback, so the core starts, with the sandbox, a small helper
