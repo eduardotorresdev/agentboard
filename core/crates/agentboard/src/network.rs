@@ -3,26 +3,30 @@
 //! `network-script` and `network-connect <port>` are what the namespace runs inside itself.
 
 use std::io::BufRead;
+use std::path::PathBuf;
 
-use orchestration::network_intents::{check_profile_id, key_for_target};
+use orchestration::network_intents::{check_profile_id, key_for_target, CONFIG_LIMIT};
 use orchestration::project_network::{self, NetworkMode, NetworkStatus, ProjectNetwork, VpnAuth, VpnProfile, VpnSecret};
 
 pub const USAGE: &str = "usage: agentboard network <command>
   status       every project's network on this host, and where it is
   profile add <id> --name <name> --server <server> --protocol <protocol> [--user <user>] [--auth password|totp|cookie]
                save a VPN profile; the secret is read from stdin (totp: the password, then the base32 seed, one per line)
+  profile add <id> --name <name> --protocol openvpn --config <file.ovpn> [--server <label>] [--user <user>]
+               save an OpenVPN profile from the server's .ovpn file; with --user, the password is read from stdin
   profile remove <id>
                forget a profile and its secret; the projects on it go down
   project <origin or folder> host|isolated|vpn:<profile id>
                the network a project's git, agents and terminals run in";
 
 /// What `openconnect --protocol` takes.
-const PROTOCOLS: [&str; 7] = ["anyconnect", "gp", "pulse", "nc", "fortinet", "array", "f5"];
+const PROTOCOLS: [&str; 8] = ["anyconnect", "gp", "pulse", "nc", "fortinet", "array", "f5", "openvpn"];
 
 #[derive(Debug, PartialEq)]
 pub enum Command {
     Status,
-    ProfileAdd { profile: VpnProfile },
+    /// `config`: the `.ovpn` file of an `openvpn` profile.
+    ProfileAdd { profile: VpnProfile, config: Option<PathBuf> },
     ProfileRemove { id: String },
     Project { target: String, network: ProjectNetwork },
 }
@@ -58,7 +62,7 @@ fn parse_mode(mode: &str) -> Result<ProjectNetwork, String> {
 
 fn parse_profile(id: &str, flags: &[&str]) -> Result<Command, String> {
     check_profile_id(id).map_err(|error| error.message)?;
-    let (mut name, mut server, mut protocol, mut user, mut auth) = (None, None, None, None, None);
+    let (mut name, mut server, mut protocol, mut user, mut auth, mut config) = (None, None, None, None, None, None);
     let mut flags = flags.iter();
     while let Some(flag) = flags.next() {
         // `--flag value` and `--flag=value`.
@@ -72,23 +76,55 @@ fn parse_profile(id: &str, flags: &[&str]) -> Result<Command, String> {
             "--protocol" => &mut protocol,
             "--user" => &mut user,
             "--auth" => &mut auth,
+            "--config" => &mut config,
             _ => return Err(format!("Unknown option “{flag}”.\n{USAGE}")),
         };
         let value = inline.or_else(|| flags.next().copied()).ok_or_else(|| format!("{flag} needs a value."))?;
         *slot = Some(value.to_string());
     }
-    let server = server.filter(|server| !server.trim().is_empty() && !server.starts_with('-')).ok_or("A profile needs --server.")?;
     let protocol = protocol.ok_or("A profile needs --protocol.")?;
     if !PROTOCOLS.contains(&protocol.as_str()) {
         return Err(format!("“{protocol}” isn't a VPN protocol: use {}.", PROTOCOLS.join(", ")));
     }
+    let openvpn = protocol == "openvpn";
+    if openvpn && config.is_none() {
+        return Err("An openvpn profile needs --config <file.ovpn>.".into());
+    }
+    if !openvpn && config.is_some() {
+        return Err("--config is only for the openvpn protocol.".into());
+    }
+    // An OpenVPN server is only a label: the file says where to connect (`run` takes it from there).
+    let server = match server {
+        Some(server) if !server.trim().is_empty() && (openvpn || !server.starts_with('-')) => server,
+        None if openvpn => "openvpn".to_string(),
+        _ => return Err("A profile needs --server.".into()),
+    };
     let auth = match auth.as_deref() {
         None | Some("password") => VpnAuth::Password,
         Some("totp") => VpnAuth::Totp,
         Some("cookie") => VpnAuth::Cookie,
         Some(other) => return Err(format!("“{other}” isn't an auth: use password, totp or cookie.")),
     };
-    Ok(Command::ProfileAdd { profile: VpnProfile { id: id.to_string(), name: name.unwrap_or_else(|| id.to_string()), server, protocol, username: user.filter(|user| !user.is_empty()), auth } })
+    let profile = VpnProfile { id: id.to_string(), name: name.unwrap_or_else(|| id.to_string()), server, protocol, username: user.filter(|user| !user.is_empty()), auth };
+    Ok(Command::ProfileAdd { profile, config: config.map(PathBuf::from) })
+}
+
+/// The `.ovpn` file's text, for the profile's secret.
+pub fn read_config(file: &std::path::Path) -> Result<String, String> {
+    let length = std::fs::metadata(file).map_err(|error| format!("Couldn't read {}: {error}", file.display()))?.len();
+    if length > CONFIG_LIMIT as u64 {
+        return Err(format!("{} is too large (1 MiB at most).", file.display()));
+    }
+    let text = std::fs::read_to_string(file).map_err(|error| format!("Couldn't read {}: {error}", file.display()))?;
+    if text.trim().is_empty() {
+        return Err(format!("{} is empty.", file.display()));
+    }
+    Ok(text)
+}
+
+/// The host a `.ovpn` file connects to (its first `remote` line), as the profile's label.
+pub fn remote_host(config: &str) -> Option<String> {
+    config.lines().filter_map(|line| line.trim().strip_prefix("remote ")).find_map(|rest| rest.split_whitespace().next()).filter(|host| !host.starts_with('-')).map(str::to_string)
 }
 
 /// The secret a profile's `auth` reads from stdin: one line (the password, or the cookie), and for
@@ -181,8 +217,19 @@ fn run(arguments: &[String]) -> Result<(), String> {
             println!("{}", table(&engine::statuses(), now));
             Ok(())
         }
-        Command::ProfileAdd { profile } => {
-            let secret = read_secret_from_stdin(profile.auth)?;
+        Command::ProfileAdd { mut profile, config } => {
+            let secret = match config {
+                Some(file) => {
+                    let config = read_config(&file)?;
+                    if profile.server == "openvpn" {
+                        profile.server = remote_host(&config).unwrap_or(profile.server);
+                    }
+                    // The password is asked for only when there is a user to give it to.
+                    let password = if profile.username.is_some() { read_secret_from_stdin(profile.auth)? } else { VpnSecret::default() };
+                    VpnSecret { config: Some(config), ..password }
+                }
+                None => read_secret_from_stdin(profile.auth)?,
+            };
             let id = profile.id.clone();
             engine::set_profile(profile, secret)?;
             println!("profile {id} saved");
@@ -291,10 +338,40 @@ mod tests {
         let command = parse(&words("profile add work --server vpn.example.com --protocol=anyconnect --user me --auth totp --name=Work")).unwrap();
         assert_eq!(
             command,
-            Command::ProfileAdd { profile: VpnProfile { id: "work".into(), name: "Work".into(), server: "vpn.example.com".into(), protocol: "anyconnect".into(), username: Some("me".into()), auth: VpnAuth::Totp } }
+            Command::ProfileAdd { profile: VpnProfile { id: "work".into(), name: "Work".into(), server: "vpn.example.com".into(), protocol: "anyconnect".into(), username: Some("me".into()), auth: VpnAuth::Totp }, config: None }
         );
-        let Command::ProfileAdd { profile } = parse(&words("profile add w --protocol gp --server https://vpn.example.com/group")).unwrap() else { panic!("not an add") };
+        let Command::ProfileAdd { profile, .. } = parse(&words("profile add w --protocol gp --server https://vpn.example.com/group")).unwrap() else { panic!("not an add") };
         assert_eq!((profile.name.as_str(), profile.auth, profile.username, profile.server.as_str()), ("w", VpnAuth::Password, None, "https://vpn.example.com/group"));
+    }
+
+    #[test]
+    fn an_openvpn_profile_takes_its_file_and_needs_no_server() {
+        let Command::ProfileAdd { profile, config } = parse(&words("profile add office --protocol openvpn --config /tmp/office.ovpn --user me")).unwrap() else { panic!("not an add") };
+        assert_eq!((profile.protocol.as_str(), profile.server.as_str(), profile.username.as_deref()), ("openvpn", "openvpn", Some("me")));
+        assert_eq!(config, Some(PathBuf::from("/tmp/office.ovpn")));
+        let Command::ProfileAdd { profile, .. } = parse(&words("profile add office --protocol=openvpn --config=a.ovpn --server=anything")).unwrap() else { panic!("not an add") };
+        assert_eq!(profile.server, "anything");
+        let error = |line: &str| parse(&words(line)).unwrap_err();
+        assert!(error("profile add office --protocol openvpn").contains("--config"));
+        assert!(error("profile add office --protocol gp --server s --config a.ovpn").contains("only for the openvpn"));
+    }
+
+    #[test]
+    fn the_ovpn_file_is_read_whole_with_its_limits_and_names_its_server() {
+        let folder = std::env::temp_dir().join(format!("ovpn-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("office.ovpn");
+        std::fs::write(&file, "client\ndev tun\n  remote vpn.example.com 1194 udp\n").unwrap();
+        let text = read_config(&file).unwrap();
+        assert!(text.starts_with("client") && text.contains("<") == false);
+        assert_eq!(remote_host(&text).as_deref(), Some("vpn.example.com"));
+        assert_eq!(remote_host("client\nremote-random\n"), None);
+        std::fs::write(&file, "  \n").unwrap();
+        assert!(read_config(&file).unwrap_err().contains("empty"));
+        std::fs::write(&file, vec![b'x'; CONFIG_LIMIT + 1]).unwrap();
+        assert!(read_config(&file).unwrap_err().contains("too large"));
+        assert!(read_config(&folder.join("missing.ovpn")).unwrap_err().contains("Couldn't read"));
+        let _ = std::fs::remove_dir_all(folder);
     }
 
     #[test]

@@ -191,7 +191,6 @@ pub fn make_worktree(repository: &Path, branch: &str, base: Option<&str>, from_o
         return Err(format!("{} already exists.", location.display()));
     }
     let parent = location.parent().map(Path::to_path_buf).unwrap_or_default();
-    let made_parent = !parent.exists();
     std::fs::create_dir_all(&parent).map_err(|error| error.to_string())?;
     let mut made_branch: Option<String> = None;
     let result = (|| {
@@ -237,9 +236,8 @@ pub fn make_worktree(repository: &Path, branch: &str, base: Option<&str>, from_o
     if location.exists() && std::fs::remove_dir(&location).is_err() {
         left.push(location.display().to_string());
     }
-    if made_parent {
-        let _ = std::fs::remove_dir(&parent);
-    }
+    // Empty, whether this call made it or a failed one before did: nothing is lost with it.
+    let _ = std::fs::remove_dir(&parent);
     if let Some(commit) = made_branch {
         if git(Some(&repository), &["update-ref", "-d", &format!("refs/heads/{branch}"), &commit]).is_err() && !refs(&repository, &format!("refs/heads/{branch}")).is_empty() {
             left.push(crate::l10n::l("the branch %@", &[&branch]));
@@ -423,13 +421,38 @@ fn take_open(take: &mut impl FnMut((bool, Vec<u8>)) -> usize, receiver: &Receive
 }
 
 /// Clones `url` into `destination`, telling `progress` each of git's progress lines, as `Git.clone` does.
+/// The clone is made in a sibling `<destination>.partial-<random>` folder and renamed into place
+/// only when git succeeds, so a failed or interrupted clone never leaves a folder behind that the
+/// next attempt trips over.
 pub(crate) fn clone_repository(url: &str, destination: &Path, progress: &dyn Fn(&str)) -> Result<(), String> {
+    let name = destination.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let partial = destination.with_file_name(format!("{name}.partial-{}", &runtime::Uuid::new().to_string()[..8]));
     let mut lines = Vec::new();
-    let (ok, _, _) = run_git(&["clone", "--progress", "--", url, &destination.to_string_lossy()], GIT_TIMEOUT, |line| {
+    let cloned = run_git(&["clone", "--progress", "--", url, &partial.to_string_lossy()], GIT_TIMEOUT, |line| {
         lines.push(line.to_string());
         progress(line);
-    })?;
-    if ok { Ok(()) } else { Err(clone_failure(&lines)) }
+    });
+    let result = match cloned {
+        Ok((true, _, _)) => std::fs::rename(&partial, destination).map_err(|error| format!("Couldn't move the clone to {}: {error}", destination.display())),
+        Ok(_) => Err(clone_failure(&lines)),
+        Err(error) => Err(error),
+    };
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&partial);
+    }
+    result
+}
+
+/// Whether `folder` is what a failed clone leaves, and so can be cloned into again: empty, or
+/// holding only a `.git` that has no commit to stand on.
+pub(crate) fn is_failed_clone(folder: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(folder) else { return false };
+    let names: Vec<_> = entries.flatten().map(|entry| entry.file_name()).collect();
+    match names.as_slice() {
+        [] => true,
+        [only] if only == ".git" => git(Some(folder), &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).is_err(),
+        _ => false,
+    }
 }
 
 #[cfg(test)]

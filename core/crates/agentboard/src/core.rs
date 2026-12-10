@@ -36,7 +36,7 @@ pub const USAGE: &str = "usage: agentboard <command>
   network project <origin or folder> host|isolated|vpn:<profile id>  the network a project's git and agents run in
   update       install the latest release and restart the host in place (its programs keep running)
   data-folder  print where the host keeps its data
-  version      the release installed here";
+  version      the release installed here (also --version, -V)";
 
 /// The time as ISO 8601 with milliseconds, in UTC.
 fn timestamp() -> String {

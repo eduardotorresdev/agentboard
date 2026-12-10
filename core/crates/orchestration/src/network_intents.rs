@@ -7,12 +7,15 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::board_protocol::{IntentArgs, IntentError, IntentResult};
+use crate::board_protocol::{IntentArgs, IntentError, IntentProgress, IntentResult};
 use crate::project_network::{self, NetworkMode, NetworkStatus, ProjectNetwork, VpnProfile, VpnSecret};
 use crate::projects::{in_namespace, NamespaceScope};
 
 /// How long an intent waits for a project's network to come up before it says why it isn't.
-pub(crate) const PATIENCE: Duration = Duration::from_secs(90);
+pub(crate) const PATIENCE: Duration = Duration::from_secs(60);
+
+/// The largest `.ovpn` file a profile keeps.
+pub const CONFIG_LIMIT: usize = 1024 * 1024;
 
 /// The intents whose git reaches a remote, and so run in the project's namespace (clone and
 /// fetch of `worktree.create`, `git.pull`, `git.commitAndPush`). The others (`worktree.list`,
@@ -33,6 +36,10 @@ pub(crate) trait Engine {
     fn statuses(&self) -> Vec<NetworkStatus>;
     /// `Namespace::prefix()` of the project's running namespace, started if needed; `None` for `host`.
     fn prefix(&self, key: &str, patience: Duration) -> Result<Option<Vec<String>>, String>;
+    /// Whether the profile already has a secret saved (a 0600 file in the data folder).
+    fn has_secret(&self, data_folder: &Path, id: &str) -> bool {
+        data_folder.join("networks/secrets").join(format!("{id}.json")).is_file()
+    }
 }
 
 /// The core's own: `project_network::shared()`.
@@ -63,11 +70,11 @@ impl Engine for Live {
 }
 
 /// `network.profile.set`, `.remove`, `network.set` and `network.status`.
-pub(crate) fn perform(engine: &dyn Engine, intent: &str, args: &IntentArgs, home: &Path) -> Result<IntentResult, IntentError> {
+pub(crate) fn perform(engine: &dyn Engine, intent: &str, args: &IntentArgs, home: &Path, data_folder: &Path) -> Result<IntentResult, IntentError> {
     match intent {
         "network.profile.set" => {
             let profile = args.vpn_profile.clone().ok_or_else(|| invalid("Missing “vpn_profile”."))?;
-            check_profile(&profile)?;
+            check_profile(&profile, args.vpn_secret.as_ref(), engine.has_secret(data_folder, &profile.id))?;
             engine.set_profile(profile, args.vpn_secret.clone()).map_err(failed)?;
             Ok(IntentResult::default())
         }
@@ -96,7 +103,7 @@ pub(crate) fn perform(engine: &dyn Engine, intent: &str, args: &IntentArgs, home
 ///
 /// A core where no project ever had a network (no `networks.db`) and an intent that carries none
 /// never reaches the engine.
-pub(crate) fn prepare(engine: &dyn Engine, intent: &str, args: &IntentArgs, home: &Path, data_folder: &Path) -> Result<Option<NamespaceScope>, IntentError> {
+pub(crate) fn prepare(engine: &dyn Engine, intent: &str, args: &IntentArgs, home: &Path, data_folder: &Path, progress: &dyn Fn(IntentProgress)) -> Result<Option<NamespaceScope>, IntentError> {
     if !args.network.is_some() && !data_folder.join("networks.db").exists() {
         return Ok(None);
     }
@@ -112,7 +119,8 @@ pub(crate) fn prepare(engine: &dyn Engine, intent: &str, args: &IntentArgs, home
         Some(network) => Some(network.mode),
         None => recorded_mode(engine, &key, args),
     };
-    enter(engine, &key, mode).map_err(invalid)
+    // Whatever goes wrong while the network comes up ends the intent with its message: never a wait with no end.
+    enter(engine, &key, mode, &|line| progress(IntentProgress { step: "network".into(), share: None, line: Some(line.into()) })).map_err(invalid)
 }
 
 /// `worktree.create` made or found the project's clone: remembers it as the project's folder.
@@ -124,18 +132,20 @@ pub(crate) fn note_clone(engine: &dyn Engine, args: &IntentArgs, clone: &Path) {
 
 /// The scope for cloning `url` (a project made from the phone: `BoardRequest::CreateProject`
 /// carries no network), when a board already told this host that project's network.
-pub(crate) fn scope_for_clone(engine: &dyn Engine, url: &str, data_folder: &Path) -> Result<Option<NamespaceScope>, String> {
+pub(crate) fn scope_for_clone(engine: &dyn Engine, url: &str, data_folder: &Path, say: &dyn Fn(&str)) -> Result<Option<NamespaceScope>, String> {
     if !data_folder.join("networks.db").exists() {
         return Ok(None);
     }
     let key = crate::intents::normalized(url);
     let mode = engine.statuses().into_iter().find(|status| status.project == key).map(|status| status.mode);
-    enter(engine, &key, mode)
+    enter(engine, &key, mode, say)
 }
 
-fn enter(engine: &dyn Engine, key: &str, mode: Option<NetworkMode>) -> Result<Option<NamespaceScope>, String> {
+/// `say` is told what is being waited for, once the network is known to be possible.
+fn enter(engine: &dyn Engine, key: &str, mode: Option<NetworkMode>, say: &dyn Fn(&str)) -> Result<Option<NamespaceScope>, String> {
     let Some(mode) = mode.filter(|mode| *mode != NetworkMode::Host) else { return Ok(None) };
     engine.available(mode)?;
+    say(if mode == NetworkMode::Vpn { "Connecting the project's VPN…" } else { "Starting the project's network…" });
     Ok(engine.prefix(key, PATIENCE)?.map(in_namespace))
 }
 
@@ -191,13 +201,22 @@ pub fn check_profile_id(id: &str) -> Result<(), IntentError> {
     if plain { Ok(()) } else { Err(invalid("A profile id is letters, digits, “-”, “_” and “.”, not starting with “.”.")) }
 }
 
-fn check_profile(profile: &VpnProfile) -> Result<(), IntentError> {
+fn check_profile(profile: &VpnProfile, secret: Option<&VpnSecret>, stored: bool) -> Result<(), IntentError> {
     check_profile_id(&profile.id)?;
-    if profile.server.trim().is_empty() || profile.server.starts_with('-') {
+    let openvpn = profile.protocol == "openvpn";
+    // An OpenVPN server is only informational: the imported file says where to connect.
+    if profile.server.trim().is_empty() || (!openvpn && profile.server.starts_with('-')) {
         return Err(invalid("The VPN needs a server."));
     }
     if profile.protocol.trim().is_empty() || profile.protocol.starts_with('-') || profile.protocol.chars().any(|c| !(c.is_ascii_alphanumeric() || c == '-')) {
-        return Err(invalid("The VPN needs a protocol (anyconnect, gp, pulse, nc, fortinet, array, f5)."));
+        return Err(invalid("The VPN needs a protocol (anyconnect, gp, pulse, nc, fortinet, array, f5, openvpn)."));
+    }
+    let config = secret.and_then(|secret| secret.config.as_deref());
+    if config.is_some_and(|config| config.len() > CONFIG_LIMIT) {
+        return Err(invalid("The .ovpn file is too large (1 MiB at most)."));
+    }
+    if openvpn && config.is_none_or(|config| config.trim().is_empty()) && !stored {
+        return Err(invalid("Import the server's .ovpn file."));
     }
     Ok(())
 }
@@ -300,7 +319,7 @@ mod tests {
     fn a_core_that_never_had_a_network_does_not_reach_the_engine() {
         let fake = Fake::default();
         let none = data_folder(false);
-        assert!(prepare(&fake, "worktree.create", &args(), &none, &none).unwrap().is_none());
+        assert!(prepare(&fake, "worktree.create", &args(), &none, &none, &|_| {}).unwrap().is_none());
         assert!(fake.calls().is_empty());
         let _ = std::fs::remove_dir_all(none);
     }
@@ -310,7 +329,7 @@ mod tests {
         let fake = Fake::default();
         let folder = data_folder(false);
         let with = IntentArgs { network: Some(vpn()), ..args() };
-        assert!(prepare(&fake, "worktree.check", &with, &folder, &folder).unwrap().is_none());
+        assert!(prepare(&fake, "worktree.check", &with, &folder, &folder, &|_| {}).unwrap().is_none());
         assert_eq!(fake.calls(), ["set_project github.com/me/shop None Vpn"]);
         let _ = std::fs::remove_dir_all(folder);
     }
@@ -321,10 +340,10 @@ mod tests {
         let folder = data_folder(false);
         for intent in ["worktree.create", "git.pull", "git.commitAndPush"] {
             let with = IntentArgs { network: Some(vpn()), ..args() };
-            let scope = prepare(&fake, intent, &with, &folder, &folder).unwrap();
+            let scope = prepare(&fake, intent, &with, &folder, &folder, &|_| {}).unwrap();
             assert!(scope.is_some(), "{intent}");
         }
-        assert_eq!(&fake.calls()[..4], ["set_project github.com/me/shop None Vpn", "available Vpn", "ensure github.com/me/shop 90s", "set_project github.com/me/shop None Vpn"]);
+        assert_eq!(&fake.calls()[..4], ["set_project github.com/me/shop None Vpn", "available Vpn", "ensure github.com/me/shop 60s", "set_project github.com/me/shop None Vpn"]);
         let _ = std::fs::remove_dir_all(folder);
     }
 
@@ -334,7 +353,7 @@ mod tests {
         let folder = data_folder(false);
         let with = IntentArgs { network: Some(vpn()), ..args() };
         for intent in ["worktree.list", "worktree.remove", "worktree.pendingWork", "git.status", "fs.index"] {
-            assert!(prepare(&fake, intent, &with, &folder, &folder).unwrap().is_none(), "{intent}");
+            assert!(prepare(&fake, intent, &with, &folder, &folder, &|_| {}).unwrap().is_none(), "{intent}");
         }
         assert!(fake.calls().iter().all(|call| call.starts_with("set_project")));
         let _ = std::fs::remove_dir_all(folder);
@@ -345,9 +364,9 @@ mod tests {
         let fake = Fake::default();
         let folder = data_folder(true);
         let host = IntentArgs { network: Some(ProjectNetwork { mode: NetworkMode::Host, profile: None }), ..args() };
-        assert!(prepare(&fake, "git.pull", &host, &folder, &folder).unwrap().is_none());
+        assert!(prepare(&fake, "git.pull", &host, &folder, &folder, &|_| {}).unwrap().is_none());
         // No network on the intent and none recorded.
-        assert!(prepare(&fake, "git.pull", &args(), &folder, &folder).unwrap().is_none());
+        assert!(prepare(&fake, "git.pull", &args(), &folder, &folder, &|_| {}).unwrap().is_none());
         assert!(!fake.calls().iter().any(|call| call.starts_with("ensure") || call.starts_with("available")));
         let _ = std::fs::remove_dir_all(folder);
     }
@@ -356,14 +375,14 @@ mod tests {
     fn a_recorded_network_applies_to_an_intent_that_carries_none() {
         let fake = Fake { statuses: vec![status("github.com/me/shop", NetworkMode::Isolated)], ..Default::default() };
         let folder = data_folder(true);
-        assert!(prepare(&fake, "git.pull", &args(), &folder, &folder).unwrap().is_some());
-        assert_eq!(fake.calls(), ["available Isolated", "ensure github.com/me/shop 90s"]);
+        assert!(prepare(&fake, "git.pull", &args(), &folder, &folder, &|_| {}).unwrap().is_some());
+        assert_eq!(fake.calls(), ["available Isolated", "ensure github.com/me/shop 60s"]);
         // A git intent about a worktree alone finds its project through its folder.
         let fake = Fake { folders: vec![("/srv/shop".into(), "github.com/me/shop".into(), vpn())], ..Default::default() };
         let worktree = IntentArgs { worktree: Some("/srv/shop-worktrees/fix".into()), ..Default::default() };
-        assert!(prepare(&fake, "git.pull", &worktree, &folder, &folder).unwrap().is_none(), "outside the clone's folder");
+        assert!(prepare(&fake, "git.pull", &worktree, &folder, &folder, &|_| {}).unwrap().is_none(), "outside the clone's folder");
         let inside = IntentArgs { worktree: Some("/srv/shop/sub".into()), ..Default::default() };
-        assert!(prepare(&fake, "git.pull", &inside, &folder, &folder).unwrap().is_some());
+        assert!(prepare(&fake, "git.pull", &inside, &folder, &folder, &|_| {}).unwrap().is_some());
         let _ = std::fs::remove_dir_all(folder);
     }
 
@@ -372,14 +391,14 @@ mod tests {
         let folder = data_folder(false);
         let with = IntentArgs { network: Some(vpn()), ..args() };
         let mac = Fake { available: Some("Needs a Linux host.".into()), ..Default::default() };
-        let error = prepare(&mac, "worktree.create", &with, &folder, &folder).err().unwrap();
+        let error = prepare(&mac, "worktree.create", &with, &folder, &folder, &|_| {}).err().unwrap();
         assert_eq!((error.code.as_str(), error.message.as_str()), ("invalid", "Needs a Linux host."));
         let waiting = Fake { ensure_error: Some("Sign in to the VPN “work”.".into()), ..Default::default() };
-        let error = prepare(&waiting, "git.pull", &with, &folder, &folder).err().unwrap();
+        let error = prepare(&waiting, "git.pull", &with, &folder, &folder, &|_| {}).err().unwrap();
         assert_eq!((error.code.as_str(), error.message.as_str()), ("invalid", "Sign in to the VPN “work”."));
         // A VPN with no profile is refused before anything is recorded.
         let bare = IntentArgs { network: Some(ProjectNetwork { mode: NetworkMode::Vpn, profile: None }), ..args() };
-        assert_eq!(prepare(&Fake::default(), "git.pull", &bare, &folder, &folder).err().unwrap().code, "invalid");
+        assert_eq!(prepare(&Fake::default(), "git.pull", &bare, &folder, &folder, &|_| {}).err().unwrap().code, "invalid");
         let _ = std::fs::remove_dir_all(folder);
     }
 
@@ -387,12 +406,12 @@ mod tests {
     fn a_clone_from_the_phone_uses_the_network_a_board_recorded() {
         let folder = data_folder(true);
         let fake = Fake { statuses: vec![status("github.com/me/shop", NetworkMode::Vpn)], ..Default::default() };
-        assert!(scope_for_clone(&fake, "https://github.com/me/shop.git", &folder).unwrap().is_some());
-        assert!(scope_for_clone(&fake, "https://github.com/me/other.git", &folder).unwrap().is_none());
+        assert!(scope_for_clone(&fake, "https://github.com/me/shop.git", &folder, &|_| {}).unwrap().is_some());
+        assert!(scope_for_clone(&fake, "https://github.com/me/other.git", &folder, &|_| {}).unwrap().is_none());
         let refused = Fake { available: Some("no pasta".into()), statuses: fake.statuses.clone(), ..Default::default() };
-        assert_eq!(scope_for_clone(&refused, "https://github.com/me/shop.git", &folder).err().as_deref(), Some("no pasta"));
+        assert_eq!(scope_for_clone(&refused, "https://github.com/me/shop.git", &folder, &|_| {}).err().as_deref(), Some("no pasta"));
         let none = data_folder(false);
-        assert!(scope_for_clone(&fake, "https://github.com/me/shop.git", &none).unwrap().is_none());
+        assert!(scope_for_clone(&fake, "https://github.com/me/shop.git", &none, &|_| {}).unwrap().is_none());
         let _ = std::fs::remove_dir_all(folder);
         let _ = std::fs::remove_dir_all(none);
     }
@@ -419,20 +438,75 @@ mod tests {
     fn profile_intents_check_what_becomes_a_file_name() {
         let fake = Fake::default();
         let home = Path::new("/");
-        let set = |id: &str| perform(&fake, "network.profile.set", &IntentArgs { vpn_profile: Some(profile(id)), vpn_secret: Some(VpnSecret { secret: Some("pw".into()), totp: None , config: None }), ..Default::default() }, home);
+        let set = |id: &str| perform(&fake, "network.profile.set", &IntentArgs { vpn_profile: Some(profile(id)), vpn_secret: Some(VpnSecret { secret: Some("pw".into()), totp: None , config: None }), ..Default::default() }, home, home);
         assert!(set("work-1").is_ok());
         for bad in ["", "../x", "a/b", ".hidden", "sp ace"] {
             assert_eq!(set(bad).err().unwrap().code, "invalid", "{bad:?}");
         }
         assert_eq!(fake.calls(), ["set_profile work-1 true"]);
-        let remove = |id: Option<&str>| perform(&fake, "network.profile.remove", &IntentArgs { profile_id: id.map(String::from), ..Default::default() }, home);
+        let remove = |id: Option<&str>| perform(&fake, "network.profile.remove", &IntentArgs { profile_id: id.map(String::from), ..Default::default() }, home, home);
         assert!(remove(Some("work-1")).is_ok());
         assert_eq!(remove(Some("../x")).err().unwrap().code, "invalid");
         assert_eq!(remove(None).err().unwrap().code, "invalid");
         let odd = IntentArgs { vpn_profile: Some(VpnProfile { server: "--script=x".into(), ..profile("p") }), ..Default::default() };
-        assert_eq!(perform(&fake, "network.profile.set", &odd, home).err().unwrap().code, "invalid");
+        assert_eq!(perform(&fake, "network.profile.set", &odd, home, home).err().unwrap().code, "invalid");
         let odd = IntentArgs { vpn_profile: Some(VpnProfile { protocol: "gp --x".into(), ..profile("p") }), ..Default::default() };
-        assert_eq!(perform(&fake, "network.profile.set", &odd, home).err().unwrap().code, "invalid");
+        assert_eq!(perform(&fake, "network.profile.set", &odd, home, home).err().unwrap().code, "invalid");
+    }
+
+    #[test]
+    fn an_openvpn_profile_needs_its_file_once_and_any_server_text() {
+        let home = Path::new("/nonexistent-home");
+        let fake = Fake::default();
+        let openvpn = |server: &str| VpnProfile { protocol: "openvpn".into(), server: server.into(), ..profile("ovpn") };
+        let set = |profile: VpnProfile, config: Option<&str>| {
+            let secret = config.map(|config| VpnSecret { config: Some(config.into()), ..Default::default() });
+            perform(&fake, "network.profile.set", &IntentArgs { vpn_profile: Some(profile), vpn_secret: secret, ..Default::default() }, home, home)
+        };
+        assert!(set(openvpn("From the .ovpn file"), Some("client\nremote vpn.example.com 1194\n")).is_ok());
+        let missing = set(openvpn("vpn"), None).err().unwrap();
+        assert_eq!((missing.code.as_str(), missing.message.as_str()), ("invalid", "Import the server's .ovpn file."));
+        assert_eq!(set(openvpn("vpn"), Some("  \n")).err().unwrap().message, "Import the server's .ovpn file.");
+        assert_eq!(set(openvpn(" "), Some("client")).err().unwrap().code, "invalid");
+        let huge = "x".repeat(CONFIG_LIMIT + 1);
+        assert!(set(openvpn("vpn"), Some(&huge)).err().unwrap().message.contains("too large"));
+        assert!(set(openvpn("vpn"), Some(&"x".repeat(CONFIG_LIMIT))).is_ok());
+        // Other protocols need no file.
+        assert!(set(profile("plain"), None).is_ok());
+
+        // A secret already saved keeps the file: the profile can change without importing it again.
+        let data = data_folder(false);
+        std::fs::create_dir_all(data.join("networks/secrets")).unwrap();
+        std::fs::write(data.join("networks/secrets/ovpn.json"), "{}").unwrap();
+        let args = IntentArgs { vpn_profile: Some(openvpn("vpn")), ..Default::default() };
+        assert!(perform(&fake, "network.profile.set", &args, home, &data).is_ok());
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn the_board_hears_the_network_is_connecting_before_the_wait_and_an_error_ends_the_intent() {
+        let folder = data_folder(false);
+        let with = IntentArgs { network: Some(vpn()), ..args() };
+        let heard = Mutex::new(Vec::new());
+        let say = |progress: IntentProgress| heard.lock().unwrap().push((progress.step, progress.line.unwrap_or_default()));
+        let fake = Fake::default();
+        assert!(prepare(&fake, "worktree.create", &with, &folder, &folder, &say).unwrap().is_some());
+        assert_eq!(*heard.lock().unwrap(), [("network".to_string(), "Connecting the project's VPN…".to_string())]);
+        // Said after the checks and before the wait.
+        assert_eq!(fake.calls(), ["set_project github.com/me/shop None Vpn", "available Vpn", "ensure github.com/me/shop 60s", "set_project github.com/me/shop None Vpn"][..3]);
+        // The wait's error is the intent's: `invalid`, with the message.
+        heard.lock().unwrap().clear();
+        let failing = Fake { ensure_error: Some("The VPN refused the sign-in.".into()), ..Default::default() };
+        let error = prepare(&failing, "worktree.create", &with, &folder, &folder, &say).err().unwrap();
+        assert_eq!((error.code.as_str(), error.message.as_str()), ("invalid", "The VPN refused the sign-in."));
+        assert_eq!(heard.lock().unwrap().len(), 1);
+        // The host's own network says nothing.
+        heard.lock().unwrap().clear();
+        let host = IntentArgs { network: Some(ProjectNetwork { mode: NetworkMode::Host, profile: None }), ..args() };
+        assert!(prepare(&fake, "worktree.create", &host, &folder, &folder, &say).unwrap().is_none());
+        assert!(heard.lock().unwrap().is_empty());
+        assert_eq!(PATIENCE, Duration::from_secs(60));
+        let _ = std::fs::remove_dir_all(folder);
     }
 
     #[test]
@@ -440,11 +514,11 @@ mod tests {
         let fake = Fake { statuses: vec![status("github.com/me/shop", NetworkMode::Vpn), status("/other", NetworkMode::Isolated)], ..Default::default() };
         let home = Path::new("/nonexistent-home");
         let set = IntentArgs { network: Some(vpn()), ..args() };
-        let answer = perform(&fake, "network.set", &set, home).unwrap();
+        let answer = perform(&fake, "network.set", &set, home, home).unwrap();
         assert_eq!(answer.networks.unwrap().len(), 1);
         assert!(fake.calls()[0].starts_with("set_project github.com/me/shop"));
-        assert_eq!(perform(&fake, "network.set", &IntentArgs { network: None, ..args() }, home).err().unwrap().code, "invalid");
-        assert_eq!(perform(&fake, "network.set", &IntentArgs { project: None, origin: None, network: Some(vpn()), ..Default::default() }, home).err().unwrap().code, "invalid");
-        assert_eq!(perform(&fake, "network.status", &IntentArgs::default(), home).unwrap().networks.unwrap().len(), 2);
+        assert_eq!(perform(&fake, "network.set", &IntentArgs { network: None, ..args() }, home, home).err().unwrap().code, "invalid");
+        assert_eq!(perform(&fake, "network.set", &IntentArgs { project: None, origin: None, network: Some(vpn()), ..Default::default() }, home, home).err().unwrap().code, "invalid");
+        assert_eq!(perform(&fake, "network.status", &IntentArgs::default(), home, home).unwrap().networks.unwrap().len(), 2);
     }
 }

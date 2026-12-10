@@ -23,11 +23,11 @@ pub fn perform(intent: &str, args: &IntentArgs, home: &Path, data_folder: &Path)
 /// `perform`, telling `progress` the long steps (`worktree.create`'s clone and fetch) as they start.
 pub fn perform_with(intent: &str, args: &IntentArgs, home: &Path, data_folder: &Path, progress: &dyn Fn(IntentProgress)) -> Result<IntentResult, IntentError> {
     if intent.starts_with("network.") {
-        return crate::network_intents::perform(&crate::network_intents::Live, intent, args, home);
+        return crate::network_intents::perform(&crate::network_intents::Live, intent, args, home, data_folder);
     }
     // The project's network the intent carries is recorded first; git that reaches a remote runs
     // in the project's namespace until `_namespace` drops (a core that can't says why: `invalid`).
-    let _namespace = crate::network_intents::prepare(&crate::network_intents::Live, intent, args, home, data_folder)?;
+    let _namespace = crate::network_intents::prepare(&crate::network_intents::Live, intent, args, home, data_folder, progress)?;
     match intent {
         "worktree.list" => {
             let Some(repository) = repository(args, home, false)? else {
@@ -207,6 +207,12 @@ fn find(args: &IntentArgs, home: &Path, making: bool, progress: &dyn Fn(IntentPr
     }
     if !making {
         return Ok(None);
+    }
+    // A folder a failed clone left (empty, or only a `.git` with no commit) is cleared; anything else is left alone.
+    for folder in [&usual, &other] {
+        if folder.exists() && crate::projects::is_failed_clone(folder) {
+            let _ = std::fs::remove_dir_all(folder);
+        }
     }
     let clone = if usual.exists() { other } else { usual };
     if let Some(parent) = clone.parent() {
@@ -586,6 +592,43 @@ mod tests {
         steps.borrow_mut().clear();
         perform_with("worktree.create", &IntentArgs { branch: Some("two".into()), ..other }, &home, &root, &heard).unwrap();
         assert_eq!(*steps.borrow(), ["fetching"], "the clone is there already");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_folder_a_failed_clone_left_is_cleared_and_other_folders_are_kept() {
+        let (root, repository) = repository();
+        let home = root.join("home");
+        let usual = home.join("agentboard/projects/shop");
+        let args = |branch: &str| IntentArgs { project: Some("/elsewhere/shop".into()), origin: Some(text(&repository)), branch: Some(branch.into()), ..Default::default() };
+        // Empty, and only a `.git` with no commit: both are what a failed clone leaves.
+        std::fs::create_dir_all(&usual).unwrap();
+        perform("worktree.create", &args("one"), &home, &root).unwrap();
+        assert!(usual.join(".git").exists());
+        std::fs::remove_dir_all(&usual).unwrap();
+        std::fs::create_dir_all(&usual).unwrap();
+        git(Some(&usual), &["init", "-q"]).unwrap();
+        perform("worktree.create", &args("two"), &home, &root).unwrap();
+        assert!(origin_url(&usual).is_some(), "cloned into the usual folder");
+        // Somebody's files in the way: left alone, and the clone goes to the hashed folder.
+        let mine = home.join("agentboard/projects/other");
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::write(mine.join("notes"), "mine").unwrap();
+        let elsewhere = IntentArgs { project: Some("/elsewhere/other".into()), ..args("three") };
+        perform("worktree.create", &elsewhere, &home, &root).unwrap();
+        assert_eq!(std::fs::read_to_string(mine.join("notes")).unwrap(), "mine");
+        assert!(home.join(format!("agentboard/projects/other-{}", short_hash(&normalized(&text(&repository))))).join(".git").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_failed_clone_leaves_no_folder_behind() {
+        let (root, _) = repository();
+        let home = root.join("home");
+        let args = IntentArgs { project: Some("/elsewhere/shop".into()), origin: Some(text(&root.join("no-such-origin"))), branch: Some("one".into()), ..Default::default() };
+        assert!(perform("worktree.create", &args, &home, &root).is_err());
+        let left: Vec<_> = std::fs::read_dir(home.join("agentboard/projects")).unwrap().flatten().map(|entry| entry.file_name()).collect();
+        assert!(left.is_empty(), "{left:?}");
         let _ = std::fs::remove_dir_all(root);
     }
 
