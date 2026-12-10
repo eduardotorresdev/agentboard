@@ -438,6 +438,11 @@ pub(super) fn legacy_cipher_lines(config: &str) -> String {
 /// forever (signing in each time), so the network stops and shows it instead.
 pub(super) fn openvpn_configuration_error(line: &str) -> bool {
     let lower = line.to_lowercase();
+    // An option the server pushed that this openvpn doesn't know (`register-dns`, Windows only)
+    // is ignored with that warning, and the connection goes on.
+    if lower.contains("[push-options]") {
+        return false;
+    }
     ["options error", "process-push-msg-failed", "negotiated cipher not allowed", "failed to import crypto options", "cannot load certificate", "cannot load ca certificate"].iter().any(|marker| lower.contains(marker))
 }
 
@@ -1176,6 +1181,7 @@ mod tests {
         ].map(String::from).to_vec();
         assert!(lines.iter().any(|line| openvpn_configuration_error(line)));
         assert!(!openvpn_configuration_error("TLS Error: TLS key negotiation failed to occur within 60 seconds"));
+        assert!(!openvpn_configuration_error("Options error: Unrecognized option or missing or extra parameter(s) in [PUSH-OPTIONS]:5: register-dns (2.6.19)"), "a pushed option openvpn ignores");
         assert_eq!(openvpn_last_error(&lines).as_deref(), Some("SIGUSR1[soft,process-push-msg-failed] received, process restarting"));
     }
 }
