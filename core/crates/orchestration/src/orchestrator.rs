@@ -1503,8 +1503,8 @@ impl Turn<'_> {
                 chat.frame = record.frame;
             }),
             BoardRequest::RemoveChat(Unlabelled { value: id }) => self.remove_chat(id, sender),
-            BoardRequest::SendChat { chat, agent, text } => {
-                if let Err(reason) = self.board.send_chat(chat, agent, &text) {
+            BoardRequest::SendChat { chat, agent, text, files } => {
+                if let Err(reason) = self.board.send_chat(chat, agent, &text, files) {
                     board.send(&BoardEvent::PromptReturned { id: chat, text, reason }.encoded());
                 }
             }

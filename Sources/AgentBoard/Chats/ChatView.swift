@@ -111,7 +111,7 @@ struct ChatView: View {
                         if previous.map({ Calendar.current.isDate($0.time, inSameDayAs: message.time) }) != true {
                             DayChip(date: message.time).padding(.vertical, 8)
                         }
-                        Bubble(message: message, tail: next?.mine != message.mine, viewport: outer.size.height,
+                        Bubble(chats: chats, message: message, tail: next?.mine != message.mine, viewport: outer.size.height,
                                held: held.contains(message.id), reply: message.mine ? nil : { replying = message; focused = true })
                             .padding(.top, previous?.mine == message.mine ? 2 : 8)
                         if message.id == held.last { forceSend(to: agent) }
@@ -244,9 +244,8 @@ struct ChatView: View {
     private func send(to agent: UUID) {
         let typed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !typed.isEmpty || !attached.isEmpty else { return }
-        let text = [typed, AgentStore.typed(attached)].joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         let quoted = replying.map { ChatQuote.split($0.text).body }
-        if let reason = chats.send(quoted.map { ChatQuote.compose(text, quoting: $0) } ?? text, from: id, to: agent) {
+        if let reason = chats.send(quoted.map { ChatQuote.compose(typed, quoting: $0) } ?? typed, files: attached, from: id, to: agent) {
             return notice = reason
         }
         draft = ""
@@ -348,6 +347,7 @@ private struct TypingBubble: View {
 /// One message: the user's on the right in accent, the agent's on the left on the well; the
 /// last of a run points at its side, and the time sits in its corner.
 private struct Bubble: View {
+    let chats: ChatStore
     let message: ChatMessage
     let tail: Bool
     /// The conversation's visible height: the copy button keeps near its bottom.
@@ -378,7 +378,10 @@ private struct Bubble: View {
                         .padding(.horizontal, 8).padding(.vertical, 6)
                         .background(Theme.surface.opacity(mine ? 0.35 : 1), in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                 }
-                MarkdownBlocks(text: parts.body, mine: mine)
+                if !parts.body.isEmpty { MarkdownBlocks(text: parts.body, mine: mine) }
+                ForEach(Array((message.files ?? []).enumerated()), id: \.offset) { index, path in
+                    ChatFile(path: path) { await chats.localFile(path, index: index, of: message) }
+                }
                 ForEach(Self.previewPaths(in: message.text), id: \.self) { path in
                     if let image = Self.preview(of: path) {
                         Image(nsImage: image).resizable().scaledToFit().frame(maxWidth: 240, maxHeight: 180)

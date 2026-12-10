@@ -979,3 +979,6 @@
 "That file isn't a text configuration." = "Esse arquivo não é uma configuração em texto.";
 "Couldn't read that file." = "Não foi possível ler esse arquivo.";
 "Connecting the project's VPN…" = "Conectando a VPN do projeto…";
+"Couldn't bring the file to this Mac." = "Não foi possível trazer o arquivo para este Mac.";
+"Opens %@ in its default app." = "Abre %@ no app padrão.";
+"Unavailable" = "Indisponível";

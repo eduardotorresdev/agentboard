@@ -71,16 +71,42 @@ final class ChatStore {
     /// Most an agent's message holds: the user reads it at a glance.
     static let limit = ChatMessage.limit
 
-    /// Sends the user's text to `agent` as a message from the card; why not, when it can't go.
-    func send(_ text: String, from chat: UUID, to agent: UUID) -> String? {
+    /// Sends the user's text and files (paths on the card's host) to `agent` as a message from
+    /// the card; why not, when it can't go.
+    func send(_ text: String, files: [String] = [], from chat: UUID, to agent: UUID) -> String? {
         guard let store = agentStore(of: chat), record(chat) != nil else { return L("The chat isn't on the board.") }
         guard store.chats?.contains(where: { $0.id == chat }) == true else {
             return L("The running core is older than this board; reopen the app to send from here.")
         }
         if let blocker = store.promptBlocker(agent) { return blocker }
-        store.send(.sendChat(chat: chat, agent: agent, text: text))
+        store.send(.sendChat(chat: chat, agent: agent, text: text, files: files.isEmpty ? nil : files))
         return nil
     }
+
+    /// The largest file of a message brought from another host.
+    static let fileLimit = 512 * 1024 * 1024
+
+    /// `message`'s file at `index` (`path` on the card's host) on this Mac: the file itself when
+    /// the host is this Mac, else a copy fetched once into the data folder. Nil when it can't come.
+    func localFile(_ path: String, index: Int, of message: ChatMessage) async -> URL? {
+        guard let store = agentStore(of: message.chat) else { return nil }
+        guard store.host != nil else { return FileManager.default.fileExists(atPath: path) ? URL(fileURLWithPath: path) : nil }
+        let url = DataFolder.url.appendingPathComponent("chats/files/\(message.id.uuidString)/\(index)/\((path as NSString).lastPathComponent)")
+        if FileManager.default.fileExists(atPath: url.path) { return url }
+        var data = Data()
+        while data.count <= Self.fileLimit {
+            guard let read = try? await store.ask("fs.read", IntentArgs(path: path, range: IntentRange(offset: data.count, length: Self.readPiece))) else { return nil }
+            let piece = read.data ?? Data()
+            data += piece
+            if piece.count < Self.readPiece { break }
+        }
+        guard data.count <= Self.fileLimit else { return nil }
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        return (try? data.write(to: url, options: .atomic)) != nil ? url : nil
+    }
+
+    /// The most one `fs.read` answers with (the core's `READ_LIMIT`).
+    private static let readPiece = 16 * 1024 * 1024
 
     /// Removes the messages with `agent` from `chat`.
     func clear(_ chat: UUID, with agent: UUID) {

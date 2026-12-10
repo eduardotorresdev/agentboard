@@ -398,8 +398,11 @@ enum BoardSay {
     static func prompt(_ id: UUID, _ text: String) -> Data { json(["prompt": ["id": id.uuidString, "text": text]]) }
 
     /// The user's message to `agent` in a chat card: the core keeps it and types it into the agent's terminal.
-    static func sendChat(_ chat: UUID, to agent: UUID, _ text: String) -> Data {
-        json(["sendChat": ["chat": chat.uuidString, "agent": agent.uuidString, "text": text]])
+    /// `files` are paths on the host the attachments were copied to.
+    static func sendChat(_ chat: UUID, to agent: UUID, _ text: String, files: [String] = []) -> Data {
+        var said: [String: Any] = ["chat": chat.uuidString, "agent": agent.uuidString, "text": text]
+        if !files.isEmpty { said["files"] = files }
+        return json(["sendChat": said])
     }
 
     /// `text` from the board element `from` to the one agent `to` (an image's marks), or to every agent connected to it.

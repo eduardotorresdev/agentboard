@@ -1330,6 +1330,34 @@ fn agents_add_and_close_cards() {
 
 // MARK: Chats
 
+/// A chat message carries files as paths on the core's machine, and the user's go into the agent's prompt.
+#[test]
+fn chat_messages_carry_files() {
+    let core = Core::new();
+    let board = Board::open(&core);
+    let (a, _) = pair(&core, &board);
+    let chat = ChatRecord { id: Uuid::new(), worktree: a.worktree.clone(), name: "Chat".into(), frame: Rect::new(0.0, 900.0, 560.0, 680.0), organization: None };
+    board.send(BoardRequest::AddChat(only(chat.clone())));
+    board.connect(chat.id, a.id);
+    wait_until("the chat", || core.ask(|orchestrator, _| orchestrator.chats().len()) == 1);
+    let messages = || core.ask(|orchestrator, _| orchestrator.chat_messages().to_vec());
+    let file = std::env::temp_dir().join(format!("chat-{}.pdf", Uuid::new()));
+    std::fs::write(&file, b"%PDF").unwrap();
+    let path = file.to_string_lossy().into_owned();
+    assert!(!core.call("chat_send", json!({"files": [path]}), a.id).1);
+    assert!(core.call("chat_send", json!({"text": "see", "files": ["/nowhere/at/all.pdf"]}), a.id).1);
+    assert!(core.call("chat_send", json!({"text": "  "}), a.id).1);
+    assert_eq!(messages().last().map(|message| message.files.clone()), Some(vec![path.clone()]));
+    std::fs::remove_file(&file).ok();
+
+    let file = std::env::temp_dir().join(format!("chat-{}.png", Uuid::new()));
+    std::fs::write(&file, b"png").unwrap();
+    let path = file.to_string_lossy().into_owned();
+    board.send(BoardRequest::SendChat { chat: chat.id, agent: a.id, text: String::new(), files: vec![path.clone()] });
+    core.shows(a.id, &format!("- {path}"));
+    std::fs::remove_file(&file).ok();
+}
+
 /// The core keeps chat cards and their messages: the user's reach the agent as a prompt,
 /// `chat_send` works with no board open, a board's old copy comes in once, and `agent_clear`
 /// empties the tabs.
@@ -1343,11 +1371,11 @@ fn chats_live_in_the_core() {
     board.connect(chat.id, a.id);
     wait_until("the chat", || core.ask(|orchestrator, _| orchestrator.chats().len()) == 1);
 
-    board.send(BoardRequest::SendChat { chat: chat.id, agent: a.id, text: "hi there".into() });
+    board.send(BoardRequest::SendChat { chat: chat.id, agent: a.id, text: "hi there".into(), files: vec![] });
     core.shows(a.id, "got Message from chat “Chat” (answer with chat_send):");
     board.wait("the user's message", |events| events.iter().any(|event| matches!(event, BoardEvent::ChatMessages(list) if list.value.iter().any(|message| message.mine && message.text == "hi there"))));
     // An agent that can't take it: back to the board, nothing kept.
-    board.send(BoardRequest::SendChat { chat: chat.id, agent: Uuid::new(), text: "lost".into() });
+    board.send(BoardRequest::SendChat { chat: chat.id, agent: Uuid::new(), text: "lost".into(), files: vec![] });
     board.wait("given back", |events| events.iter().any(|event| matches!(event, BoardEvent::PromptReturned { id, .. } if *id == chat.id)));
 
     board.disconnect();
@@ -1362,9 +1390,9 @@ fn chats_live_in_the_core() {
     let mut board = Board::open(&core);
     assert_eq!(board.state.chat_messages.as_ref().map(Vec::len), Some(2));
     let kept = messages()[0].clone();
-    let old = ChatMessage { id: Uuid::new(), chat: chat.id, agent: a.id, mine: true, text: "from the file".into(), time: kept.time - 60.0 };
+    let old = ChatMessage { id: Uuid::new(), chat: chat.id, agent: a.id, mine: true, text: "from the file".into(), time: kept.time - 60.0, files: vec![] };
     let other = ChatRecord { id: Uuid::new(), name: "Old chat".into(), ..chat.clone() };
-    let elsewhere = ChatMessage { id: Uuid::new(), chat: other.id, agent: b.id, mine: false, text: "elsewhere".into(), time: 1.0 };
+    let elsewhere = ChatMessage { id: Uuid::new(), chat: other.id, agent: b.id, mine: false, text: "elsewhere".into(), time: 1.0, files: vec![] };
     let import = BoardRequest::ImportChats { chats: vec![chat.clone(), other.clone()], messages: vec![kept.clone(), old.clone(), old.clone(), elsewhere.clone()] };
     board.send(import.clone());
     board.wait("the imported", |events| events.iter().any(|event| matches!(event, BoardEvent::ChatMessages(list) if list.value.len() == 2)));

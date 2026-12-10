@@ -1,4 +1,5 @@
 import PhotosUI
+import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -10,6 +11,8 @@ struct ChatMessage: Codable, Hashable, Identifiable {
     let mine: Bool
     let text: String
     let time: Date
+    /// Files sent with it, as paths on the host.
+    var files: [String]? = nil
 }
 
 /// A reply carries the message it answers as a markdown quote ahead of the text, so the agent
@@ -44,6 +47,8 @@ struct ChatPage: View {
     @State private var choosing: Choice?
     @State private var sending = false
     @State private var swipe: (id: UUID, x: CGFloat)?
+    /// A message's file the system shows full screen (Quick Look), to read, share or open elsewhere.
+    @State private var opened: URL?
 
     private var agents: [Card] {
         let peers = Set(link.lines.compactMap { $0.a == element.id ? $0.b : $0.b == element.id ? $0.a : nil })
@@ -71,6 +76,7 @@ struct ChatPage: View {
         .animation(.smooth, value: link.chatMessages)
         .animation(.snappy, value: replying)
         .onChange(of: selected) { replying = nil }
+        .quickLookPreview($opened)
     }
 
     private var tabs: some View {
@@ -133,10 +139,15 @@ struct ChatPage: View {
                         .padding(.horizontal, 8).padding(.vertical, 6)
                         .background(Theme.surface.opacity(message.mine ? 0.35 : 1), in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                 }
-                Text(LocalizedStringKey(parts.body)).font(Theme.Font.body)
-                    .foregroundStyle(ink)
-                    .tint(message.mine ? Theme.onAccent : Theme.accentText)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                ForEach(Array((message.files ?? []).enumerated()), id: \.offset) { index, path in
+                    ChatFile(link: link, path: path, copy: ChatFile.copy(of: message, index: index, path: path)) { opened = $0 }
+                }
+                if !parts.body.isEmpty {
+                    Text(LocalizedStringKey(parts.body)).font(Theme.Font.body)
+                        .foregroundStyle(ink)
+                        .tint(message.mine ? Theme.onAccent : Theme.accentText)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
                 HStack(spacing: 4) {
                     if held { Image(systemName: "clock").accessibilityLabel("Sending") }
                     Text(message.time, format: .dateTime.hour().minute())
@@ -306,12 +317,127 @@ struct ChatPage: View {
                     return
                 }
             }
-            let text = (typed + " " + paths.map(ComposerDraft.typed).joined()).trimmingCharacters(in: .whitespacesAndNewlines)
             // The core keeps it and sends it back to every board, this one too.
-            link.send(BoardSay.sendChat(element.id, to: agent.id, quoted.map { ChatQuote.compose(text, quoting: $0) } ?? text))
+            link.send(BoardSay.sendChat(element.id, to: agent.id, quoted.map { ChatQuote.compose(typed, quoting: $0) } ?? typed, files: paths))
             draft = ""
             attachments = []
             replying = nil
         }
+    }
+}
+
+/// A file in a chat message, as messaging apps show one: a picture as a preview, any other file
+/// as a row with its icon, name, kind and size. A tap brings it from the host (once) and shows it
+/// in Quick Look, where the share button opens it in another app.
+struct ChatFile: View {
+    let link: HostLink
+    let path: String
+    /// Where the phone keeps its copy.
+    let copy: URL
+    let open: (URL) -> Void
+    @State private var picture: UIImage?
+    @State private var loading = false
+    @State private var missing = false
+    @State private var size: Int?
+
+    /// The largest file brought from the host.
+    static let limit = 256 * 1024 * 1024
+    /// The most one `fs.read` answers with (the core's `READ_LIMIT`).
+    private static let piece = 16 * 1024 * 1024
+
+    static func copy(of message: ChatMessage, index: Int, path: String) -> URL {
+        URL.cachesDirectory.appending(path: "chat-files/\(message.id.uuidString)/\(index)/\((path as NSString).lastPathComponent)")
+    }
+
+    private var name: String { (path as NSString).lastPathComponent }
+    private var type: UTType? { UTType(filenameExtension: (path as NSString).pathExtension) }
+    private var isPicture: Bool { type?.conforms(to: .image) == true }
+
+    var body: some View {
+        Button { Task { if let url = await fetch() { open(url) } } } label: {
+            if let picture {
+                Image(uiImage: picture).resizable().scaledToFill()
+                    .frame(width: 220, height: min(220, 220 * picture.size.height / max(picture.size.width, 1)))
+                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+            } else {
+                row
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(name)
+        .task(id: path) {
+            if FileManager.default.fileExists(atPath: copy.path) { size = Self.size(of: copy) }
+            // A picture shows what it holds, so it comes at once; other files on a tap.
+            guard isPicture, let url = await fetch() else { return }
+            picture = UIImage(contentsOfFile: url.path)
+        }
+    }
+
+    private var row: some View {
+        HStack(spacing: 10) {
+            Image(systemName: Self.symbol(for: type)).font(Theme.Font.heading).foregroundStyle(Theme.accentText)
+                .frame(width: 36, height: 36)
+                .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name).font(Theme.Font.label).foregroundStyle(Theme.ink).lineLimit(1).truncationMode(.middle)
+                Text(detail).font(Theme.Font.caption).foregroundStyle(missing ? Theme.danger : Theme.inkMuted).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            if loading { ProgressView().tint(Theme.inkMuted) }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 8)
+        .frame(width: 240, alignment: .leading)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+    }
+
+    /// Kind and size, as "PDF · 1.2 MB".
+    private var detail: String {
+        if missing { return String(localized: "Unavailable") }
+        let kind = (path as NSString).pathExtension.uppercased()
+        let shown = size.map { ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) }
+        return [kind.isEmpty ? nil : kind, shown].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private static func symbol(for type: UTType?) -> String {
+        guard let type else { return "doc" }
+        if type.conforms(to: .pdf) { return "doc.richtext" }
+        if type.conforms(to: .image) { return "photo" }
+        if type.conforms(to: .movie) { return "film" }
+        if type.conforms(to: .audio) { return "waveform" }
+        if type.conforms(to: .archive) { return "doc.zipper" }
+        if type.conforms(to: .sourceCode) || type.conforms(to: .text) { return "doc.text" }
+        return "doc"
+    }
+
+    private static func size(of url: URL) -> Int? { try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize }
+
+    /// The phone's copy, read from the host in pieces the first time.
+    private func fetch() async -> URL? {
+        if FileManager.default.fileExists(atPath: copy.path) { return copy }
+        guard !loading else { return nil }
+        loading = true
+        defer { loading = false }
+        var data = Data()
+        while data.count <= Self.limit {
+            guard let read = try? await link.ask("fs.read", ["path": path, "range": ["offset": data.count, "length": Self.piece]]) else {
+                missing = true
+                return nil
+            }
+            let piece = (read["data"] as? String).flatMap { Data(base64Encoded: $0) } ?? Data()
+            data += piece
+            if piece.count < Self.piece { break }
+        }
+        guard data.count <= Self.limit else {
+            missing = true
+            return nil
+        }
+        try? FileManager.default.createDirectory(at: copy.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard (try? data.write(to: copy, options: .atomic)) != nil else {
+            missing = true
+            return nil
+        }
+        missing = false
+        size = data.count
+        return copy
     }
 }

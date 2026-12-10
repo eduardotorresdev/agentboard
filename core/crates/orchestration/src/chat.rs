@@ -23,6 +23,9 @@ pub struct ChatMessage {
     pub mine: bool,
     pub text: String,
     pub time: f64,
+    /// Files sent with it, as paths on the core's machine; boards fetch them to open.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
 }
 
 /// Most an agent's message holds: the user reads it at a glance.
@@ -32,9 +35,22 @@ pub fn chat_kind() -> ElementKind {
     ElementKind("chat".into())
 }
 
-/// The prompt an agent gets for the user's message, word for word as the boards wrote it.
-pub fn prompt(chat: &str, text: &str) -> String {
-    format!("Message from chat “{chat}” (answer with chat_send):\n\n{text}")
+/// The prompt an agent gets for the user's message, with the paths of the files the user attached.
+pub fn prompt(chat: &str, text: &str, files: &[String]) -> String {
+    let mut prompt = format!("Message from chat “{chat}” (answer with chat_send):\n\n{text}");
+    if !files.is_empty() {
+        prompt.push_str("\n\nAttached files:");
+        files.iter().for_each(|file| prompt.push_str(&format!("\n- {file}")));
+    }
+    prompt
+}
+
+/// Why `files` can't go with a message: each must be an absolute path to a file on this machine.
+fn check_files(files: &[String]) -> Result<(), String> {
+    match files.iter().find(|file| !std::path::Path::new(file).is_absolute() || !std::path::Path::new(file).is_file()) {
+        Some(file) => Err(format!("No file at {file}; `files` takes absolute paths of files.")),
+        None => Ok(()),
+    }
 }
 
 impl BoardView<'_> {
@@ -86,17 +102,18 @@ impl BoardView<'_> {
 
     /// The user's message from a chat card: typed into the agent's terminal as a prompt and kept
     /// in the card. Why not, when the agent can't take it.
-    pub(crate) fn send_chat(&mut self, chat: Uuid, agent: Uuid, text: &str) -> Result<(), String> {
+    pub(crate) fn send_chat(&mut self, chat: Uuid, agent: Uuid, text: &str, files: Vec<String>) -> Result<(), String> {
         let text = text.trim();
         let name = self.chat(chat).map(|record| record.name.clone()).ok_or("the chat isn't on the board")?;
-        if text.is_empty() {
+        if text.is_empty() && files.is_empty() {
             return Err("it is empty".to_string());
         }
+        check_files(&files)?;
         if let Some(reason) = self.prompt_blocker(agent) {
             return Err(reason);
         }
-        self.prompt(agent, &prompt(&name, text));
-        self.add_chat_messages(vec![ChatMessage { id: Uuid::new(), chat, agent, mine: true, text: text.to_string(), time: now() }]);
+        self.prompt(agent, &prompt(&name, text, &files));
+        self.add_chat_messages(vec![ChatMessage { id: Uuid::new(), chat, agent, mine: true, text: text.to_string(), time: now(), files }]);
         Ok(())
     }
 }
@@ -109,11 +126,12 @@ impl<'a> ToolProvider<Turn<'a>> for ChatTools {
     fn tools(&self, _turn: &mut Turn<'a>, _caller: Uuid) -> Vec<ToolDefinition> {
         vec![ToolDefinition::with_schema(
             "chat_send",
-            "Writes to a chat card connected to you, where the user reads it formatted as markdown (headings, lists, code, links). When a message comes from a chat, answer it with this, not in your terminal. Be brief: at most 2000 characters; the user reads it at a glance. `chat` names the card, needed only when more than one is connected to you.",
+            "Writes to a chat card connected to you, where the user reads it formatted as markdown (headings, lists, code, links). When a message comes from a chat, answer it with this, not in your terminal. Send pictures, PDFs or any other file with `files`: the user sees them in the message and opens them with a tap. Be brief: at most 2000 characters; the user reads it at a glance. `chat` names the card, needed only when more than one is connected to you.",
             json!({"type": "object", "properties": {
-                "text": {"type": "string", "description": "The message, in markdown."},
+                "text": {"type": "string", "description": "The message, in markdown; may be empty when sending files."},
                 "chat": {"type": "string", "description": "Name or id of the chat card."},
-            }, "required": ["text"]}),
+                "files": {"type": "array", "items": {"type": "string"}, "description": "Absolute paths of files to send with the message."},
+            }, "required": []}),
         )]
     }
 
@@ -124,9 +142,11 @@ impl<'a> ToolProvider<Turn<'a>> for ChatTools {
 
 fn send(turn: &mut Turn, arguments: &Map<String, Value>, caller: Uuid) -> Result<String, String> {
     let text = arguments.get("text").and_then(Value::as_str).unwrap_or("").trim();
-    if text.is_empty() {
-        return Err("`text` is empty.".to_string());
+    let files: Vec<String> = arguments.get("files").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+    if text.is_empty() && files.is_empty() {
+        return Err("`text` and `files` are empty.".to_string());
     }
+    check_files(&files)?;
     let chats = turn.bus.peers_of_kind(caller, &chat_kind(), &turn.board);
     let wanted = arguments.get("chat").and_then(Value::as_str).map(|chat| chat.trim_matches(is_inline_space)).filter(|chat| !chat.is_empty());
     let chat = match (wanted, chats.as_slice()) {
@@ -142,6 +162,6 @@ fn send(turn: &mut Turn, arguments: &Map<String, Value>, caller: Uuid) -> Result
     if count > LIMIT {
         return Err(format!("Too long: {count} characters, at most {LIMIT}. Say less: the user reads it at a glance."));
     }
-    turn.board.add_chat_messages(vec![ChatMessage { id: Uuid::new(), chat: chat.id, agent: caller, mine: false, text: text.to_string(), time: now() }]);
+    turn.board.add_chat_messages(vec![ChatMessage { id: Uuid::new(), chat: chat.id, agent: caller, mine: false, text: text.to_string(), time: now(), files }]);
     Ok(format!("Sent to chat “{}”.", chat.name))
 }

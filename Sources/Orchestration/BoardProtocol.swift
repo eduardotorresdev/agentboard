@@ -59,7 +59,8 @@ public enum BoardRequest: Codable, Sendable {
     case removeChat(UUID)
     /// The user wrote `text` to `agent` in chat card `chat`: the core keeps it and types it into
     /// the agent's terminal. One the agent can't take comes back as `promptReturned` with the chat's id.
-    case sendChat(chat: UUID, agent: UUID, text: String)
+    /// `files` are paths on the core's machine the board copied the user's attachments to.
+    case sendChat(chat: UUID, agent: UUID, text: String, files: [String]? = nil)
     /// Forgets the chat's messages with `agent`.
     case clearChat(chat: UUID, agent: UUID)
     /// Chats and messages a board kept before the core did: the core keeps those it lacks (by id)

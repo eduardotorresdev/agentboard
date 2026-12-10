@@ -12,23 +12,21 @@ public struct ChatMessage: Codable, Hashable, Identifiable, Sendable {
     public let mine: Bool
     public let text: String
     public var time: Date
+    /// Files sent with it, as paths on the core's machine.
+    public var files: [String]?
 
-    public init(id: UUID = UUID(), chat: UUID, agent: UUID, mine: Bool, text: String, time: Date = Date()) {
+    public init(id: UUID = UUID(), chat: UUID, agent: UUID, mine: Bool, text: String, time: Date = Date(), files: [String]? = nil) {
         self.id = id
         self.chat = chat
         self.agent = agent
         self.mine = mine
         self.text = text
         self.time = time
+        self.files = files
     }
 
     /// Most an agent's message holds: the user reads it at a glance.
     public static let limit = 2000
-
-    /// The prompt an agent gets for the user's message.
-    public static func prompt(_ text: String, chat name: String) -> String {
-        "Message from chat “\(name)” (answer with chat_send):\n\n\(text)"
-    }
 
     /// `messages` with `new` ones it lacks (by id), oldest first: how a board mirrors the core's.
     public static func merged(_ messages: [ChatMessage], _ new: [ChatMessage]) -> [ChatMessage] {

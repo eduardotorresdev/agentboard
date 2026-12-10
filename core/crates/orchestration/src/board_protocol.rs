@@ -83,7 +83,14 @@ pub enum BoardRequest {
     RemoveChat(Unlabelled<Uuid>),
     /// The user wrote `text` to `agent` in chat card `chat`: the core keeps it and types it into
     /// the agent's terminal. One the agent can't take comes back as `promptReturned` with the chat's id.
-    SendChat { chat: Uuid, agent: Uuid, text: String },
+    /// `files` are paths on the core's machine the board copied the user's attachments to.
+    SendChat {
+        chat: Uuid,
+        agent: Uuid,
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<String>,
+    },
     /// Forgets the chat's messages with `agent`.
     ClearChat { chat: Uuid, agent: Uuid },
     /// Chats and messages a board kept before the core did: the core keeps those it lacks (by id)
