@@ -4,6 +4,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// One message of a chat card, as the core keeps it (`ChatMessage`, Sources/Orchestration/Chat.swift).
+/// `agent` wrote it; for the user's, the first agent it reached.
 struct ChatMessage: Codable, Hashable, Identifiable {
     let id: UUID
     let chat: UUID
@@ -13,6 +14,39 @@ struct ChatMessage: Codable, Hashable, Identifiable {
     let time: Date
     /// Files sent with it, as paths on the host.
     var files: [String]? = nil
+    /// The agents it reached; nil in messages from before groups.
+    var to: [UUID]? = nil
+
+    /// Whether it went to `agent`: the user's to it, or another agent's naming it.
+    func reached(_ agent: UUID) -> Bool { to?.contains(agent) ?? (mine && self.agent == agent) }
+
+    /// Whether the agent hasn't answered the last message that reached it in this chat yet.
+    static func waiting(_ messages: [ChatMessage], chat: UUID, agent: UUID) -> Bool {
+        messages.last { $0.chat == chat && ($0.reached(agent) || (!$0.mine && $0.agent == agent)) }?.reached(agent) == true
+    }
+}
+
+/// Naming an agent in a group chat, as the Mac does (`ChatMention`, Sources/Orchestration/Chat.swift).
+enum ChatMention {
+    /// What follows the `@` the user is typing at the end of `draft`, if any.
+    static func query(in draft: String) -> String? {
+        guard let at = draft.lastIndex(of: "@") else { return nil }
+        let typed = draft[draft.index(after: at)...]
+        guard at == draft.startIndex || draft[draft.index(before: at)].isWhitespace,
+              !typed.contains("\n"), typed.count <= 40 else { return nil }
+        return String(typed)
+    }
+
+    /// The names that fit what is typed after the `@`.
+    static func matches(_ query: String, in names: [String]) -> [String] {
+        names.filter { $0.lowercased().hasPrefix(query.lowercased()) && $0.count > query.count }
+    }
+
+    /// `draft` with the `@` being typed completed to `name`.
+    static func complete(_ draft: String, with name: String) -> String {
+        guard let at = draft.lastIndex(of: "@") else { return draft }
+        return String(draft[..<at]) + "@" + name + " "
+    }
 }
 
 /// A reply carries the message it answers as a markdown quote ahead of the text, so the agent
@@ -34,12 +68,12 @@ enum ChatQuote {
     }
 }
 
-/// A chat card, full screen: one tab per agent a line joins to the card, the conversation with
-/// the selected one, and a field to write to it. The agent answers with `chat_send`.
+/// A chat card, full screen: the agents a line joins to the card, the conversation, and a field
+/// to write. Agents answer with `chat_send`. With more than one agent it is a group: a message goes
+/// to all of them, or to those it names with `@`, and they name each other the same way.
 struct ChatPage: View {
     let link: HostLink
     let element: Element
-    @State private var selected: UUID?
     @State private var draft = ""
     @State private var replying: ChatMessage?
     @State private var attachments: [PendingAttachment] = []
@@ -55,7 +89,7 @@ struct ChatPage: View {
         return link.cards.filter { peers.contains($0.id) && $0.runner == nil }
     }
 
-    private var current: Card? { agents.first { $0.id == selected } ?? agents.first }
+    private var group: Bool { agents.count > 1 }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -71,49 +105,47 @@ struct ChatPage: View {
         }
         .background(Theme.canvas)
         .navigationBarTitleDisplayMode(.inline)
-        // The agents sit in the back button's row, in place of a title.
-        .toolbar { if !agents.isEmpty { ToolbarItem(placement: .principal) { tabs } } }
+        // Who the conversation is with sits in the back button's row, in place of a title.
+        .toolbar { if !agents.isEmpty { ToolbarItem(placement: .principal) { title } } }
         .animation(.smooth, value: link.chatMessages)
         .animation(.snappy, value: replying)
-        .onChange(of: selected) { replying = nil }
         .quickLookPreview($opened)
     }
 
-    private var tabs: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+    private var title: some View {
+        let typing = agents.filter { ChatMessage.waiting(link.chatMessages, chat: element.id, agent: $0.id) && (link.heldMessages[$0.id] ?? 0) == 0 }
+        return VStack(spacing: 1) {
             HStack(spacing: 6) {
-                ForEach(agents) { agent in
-                    let on = agent.id == current?.id
-                    Button { withAnimation(.snappy) { selected = agent.id } } label: {
-                        HStack(spacing: 6) {
-                            AgentIcon(providerID: agent.providerID).frame(width: 14, height: 14)
-                            Text(agent.name).font(Theme.Font.label).lineLimit(1)
-                                .foregroundStyle(on ? Theme.onAccent : Theme.ink)
-                        }
-                        .padding(.horizontal, 12).frame(minHeight: 36)
-                        .background(on ? Theme.accent : Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(on ? .isSelected : [])
-                }
+                ForEach(agents.prefix(4)) { AgentIcon(providerID: $0.providerID).frame(width: 14, height: 14) }
+                Text(group ? element.name : agents[0].name).font(Theme.Font.label).foregroundStyle(Theme.ink).lineLimit(1)
+            }
+            if !typing.isEmpty {
+                Text(group ? "\(typing.map(\.name).joined(separator: ", ")) typing…" : "typing…")
+                    .font(Theme.Font.caption).foregroundStyle(Theme.accentText).lineLimit(1)
+            } else if group {
+                Text(agents.map(\.name).joined(separator: ", ")).font(Theme.Font.caption).foregroundStyle(Theme.inkMuted).lineLimit(1)
             }
         }
     }
 
     private var conversation: some View {
-        let shown = link.chatMessages.filter { $0.chat == element.id && $0.agent == current?.id }
-        let waiting = shown.last?.mine == true
-        // The core holds the newest ones while the user types in the agent's terminal.
-        let held = Set(shown.filter(\.mine).suffix(current.flatMap { link.heldMessages[$0.id] } ?? 0).map(\.id))
+        let shown = link.chatMessages.filter { $0.chat == element.id }
+        // The core holds the newest ones while the user types in an agent's terminal.
+        let holding = agents.filter { (link.heldMessages[$0.id] ?? 0) > 0 }.map(\.id)
+        let held = Set(holding.flatMap { agent in shown.filter { $0.mine && $0.reached(agent) }.suffix(link.heldMessages[agent] ?? 0).map(\.id) })
+        let lastHeld = shown.last { held.contains($0.id) }?.id
         return ScrollViewReader { proxy in
             ScrollView {
                 // Not lazy: a LazyVStack under a bottom anchor drew nothing on every other resize
                 // of the scroll view (the composer growing a line), its visible range computed
                 // against the old height.
                 VStack(alignment: .leading, spacing: 8) {
-                    ForEach(shown) { message in bubble(message, held: held.contains(message.id)) }
-                    if waiting && held.isEmpty {
-                        Text("typing…").font(Theme.Font.caption).foregroundStyle(Theme.accentText).padding(.leading, 4)
+                    ForEach(Array(shown.enumerated()), id: \.element.id) { index, message in
+                        let previous = index > 0 ? shown[index - 1] : nil
+                        // In a group, the first of an agent's run says who wrote it.
+                        let sender = group && !message.mine && (previous?.mine != false || previous?.agent != message.agent)
+                            ? agents.first { $0.id == message.agent }?.name ?? "Agent" : nil
+                        bubble(message, sender: sender, held: held.contains(message.id), forcing: message.id == lastHeld ? holding : [])
                     }
                     Color.clear.frame(height: 1).id(Self.bottom)
                 }
@@ -127,12 +159,17 @@ struct ChatPage: View {
 
     private static let bottom = "bottom"
 
-    private func bubble(_ message: ChatMessage, held: Bool) -> some View {
+    /// `forcing`: under the last held message, the agents whose held messages Force send delivers.
+    private func bubble(_ message: ChatMessage, sender: String?, held: Bool, forcing: [UUID]) -> some View {
         let parts = ChatQuote.split(message.text)
         let ink = message.mine ? Theme.onAccent : Theme.ink
         return VStack(alignment: .trailing, spacing: 6) { HStack {
             if message.mine { Spacer(minLength: 48) }
             VStack(alignment: .trailing, spacing: 4) {
+                if let sender {
+                    Text(sender).font(Theme.Font.label).foregroundStyle(Theme.accentText).lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
                 if let quote = parts.quote {
                     Text(quote).font(Theme.Font.caption).foregroundStyle(ink).lineLimit(3)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -165,8 +202,8 @@ struct ChatPage: View {
             }
             if !message.mine { Spacer(minLength: 48) }
         }
-        if held, let agent = current {
-            Button { link.send(BoardSay.deliverHeld(agent.id)) } label: {
+        if !forcing.isEmpty {
+            Button { for agent in forcing { link.send(BoardSay.deliverHeld(agent)) } } label: {
                 Text("Force send").font(Theme.Font.label).foregroundStyle(Theme.onAccent)
                     .padding(.horizontal, 12).frame(minHeight: 32)
                     .background(Theme.accent, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
@@ -207,10 +244,14 @@ struct ChatPage: View {
                 .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
             }
             if !attachments.isEmpty { chips }
+            if group, let query = ChatMention.query(in: draft) {
+                let names = ChatMention.matches(query, in: agents.map(\.name))
+                if !names.isEmpty { mentions(names) }
+            }
             if let notice = link.composerNotices[element.id] { Text(notice).font(Theme.Font.caption).foregroundStyle(Theme.danger) }
             HStack(alignment: .bottom, spacing: 8) {
                 attachMenu
-                TextField(current.map { "Message \($0.name)" } ?? "Message", text: $draft, axis: .vertical)
+                TextField(group ? "Message everyone, or @ to name one" : "Message \(agents.first?.name ?? "")", text: $draft, axis: .vertical)
                     .lineLimit(1...6)
                     .textFieldStyle(.plain).font(Theme.Font.body).foregroundStyle(Theme.ink)
                     .padding(.horizontal, 12).padding(.vertical, 10)
@@ -272,6 +313,22 @@ struct ChatPage: View {
         }
     }
 
+    /// The group's agents that fit the `@` being typed: one tapped completes its name.
+    private func mentions(_ names: [String]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(names, id: \.self) { name in
+                    Button { draft = ChatMention.complete(draft, with: name) } label: {
+                        Text("@" + name).font(Theme.Font.label).foregroundStyle(Theme.ink).lineLimit(1)
+                            .padding(.horizontal, 12).frame(minHeight: 36)
+                            .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
     private var chips: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
@@ -300,7 +357,7 @@ struct ChatPage: View {
     }
 
     private func send() {
-        guard let agent = current else { return }
+        guard let agent = agents.first else { return }
         let typed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !typed.isEmpty || !attachments.isEmpty, !sending else { return }
         link.composerNotices[element.id] = nil

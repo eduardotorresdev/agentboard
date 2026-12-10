@@ -45,7 +45,7 @@ struct VpnSecrets: Sendable {
 
     /// A file per profile that only its owner reads, in `folder`.
     static func file(_ folder: URL) -> VpnSecrets {
-        func location(_ id: String) -> URL? { id.isEmpty || id.contains("/") ? nil : folder.appendingPathComponent(id + ".json") }
+        @Sendable func location(_ id: String) -> URL? { id.isEmpty || id.contains("/") ? nil : folder.appendingPathComponent(id + ".json") }
         return VpnSecrets(read: { id in
             guard let url = location(id), let data = try? Data(contentsOf: url) else { return nil }
             return try? JSONDecoder().decode(VpnSecret.self, from: data)

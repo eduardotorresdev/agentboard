@@ -3,7 +3,7 @@ use serde_json::{json, Map, Value};
 
 use runtime::CoreBoard;
 
-use connections::{find_element, ElementKind, Reply, ToolDefinition, ToolProvider, ToolResult, Uuid};
+use connections::{find_element, Element, ElementKind, Reply, ToolDefinition, ToolProvider, ToolResult, Uuid};
 
 use crate::board_protocol::{now, only, BoardEvent};
 use crate::file_tree::FileTreeRecord;
@@ -13,8 +13,10 @@ use crate::orchestrator::{is_inline_space, BoardView, Turn};
 /// and its messages, so `chat_send` works with no board open and every board shows the same.
 pub type ChatRecord = FileTreeRecord;
 
-/// One message in a chat card: the user's to an agent (`mine`), or the agent's answer.
-/// `time` is seconds since 2001, as Swift's `Date`.
+/// One message in a chat card: the user's (`mine`), or an agent's. A card joined to more than
+/// one agent is a group: the user's message goes to every agent, or only to those it names with
+/// `@Name`, and an agent's reaches the user and the agents it names. `agent` is who wrote it,
+/// for the user's the first agent it reached. `time` is seconds since 2001, as Swift's `Date`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: Uuid,
@@ -26,6 +28,10 @@ pub struct ChatMessage {
     /// Files sent with it, as paths on the core's machine; boards fetch them to open.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// The agents it reached. Empty in messages from before groups: the user's went to `agent`,
+    /// an agent's to the user alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub to: Vec<Uuid>,
 }
 
 /// Most an agent's message holds: the user reads it at a glance.
@@ -35,9 +41,20 @@ pub fn chat_kind() -> ElementKind {
     ElementKind("chat".into())
 }
 
-/// The prompt an agent gets for the user's message, with the paths of the files the user attached.
-pub fn prompt(chat: &str, text: &str, files: &[String]) -> String {
-    let mut prompt = format!("Message from chat “{chat}” (answer with chat_send):\n\n{text}");
+/// The prompt an agent gets for a message in a chat: from the user, or from agent `from`, with
+/// the paths of the files attached. In a group, `others` names the other agents in it.
+pub fn prompt(chat: &str, from: Option<&str>, text: &str, files: &[String], others: &[String]) -> String {
+    let mut prompt = match from {
+        Some(from) => format!("Message from {from} in chat “{chat}” (answer with chat_send):"),
+        None => format!("Message from chat “{chat}” (answer with chat_send):"),
+    };
+    if !others.is_empty() {
+        prompt.push_str(&format!(
+            "\n(A group with the user and {}: what you send reaches the user; write @Name in it to reach one of them too, only when they must act.)",
+            others.join(", ")
+        ));
+    }
+    prompt.push_str(&format!("\n\n{text}"));
     if !files.is_empty() {
         prompt.push_str("\n\nAttached files:");
         files.iter().for_each(|file| prompt.push_str(&format!("\n- {file}")));
@@ -51,6 +68,82 @@ fn check_files(files: &[String]) -> Result<(), String> {
         Some(file) => Err(format!("No file at {file}; `files` takes absolute paths of files.")),
         None => Ok(()),
     }
+}
+
+/// The agents `text` names with `@Name` (case ignored), a longer name before one it starts with.
+pub fn mentions(text: &str, agents: &[Element]) -> Vec<Uuid> {
+    let mut rest = text.to_lowercase();
+    let mut sorted: Vec<&Element> = agents.iter().collect();
+    sorted.sort_by_key(|agent| std::cmp::Reverse(agent.name.chars().count()));
+    let mut found = Vec::new();
+    for agent in sorted {
+        let needle = format!("@{}", agent.name.to_lowercase());
+        let hit = rest.match_indices(&needle).map(|(at, _)| at).find(|at| {
+            let before = rest[..*at].chars().next_back();
+            let after = rest[at + needle.len()..].chars().next();
+            before.is_none_or(|c| !c.is_alphanumeric()) && after.is_none_or(|c| !c.is_alphanumeric())
+        });
+        if let Some(at) = hit {
+            rest.replace_range(at..at + needle.len(), &" ".repeat(needle.len()));
+            found.push(agent.id);
+        }
+    }
+    found
+}
+
+/// The agents a line joins to chat card `chat`.
+fn members(turn: &mut Turn, chat: Uuid) -> Vec<Element> {
+    turn.bus.peers_of_kind(chat, &ElementKind::agent(), &turn.board)
+}
+
+/// The names of the group's agents but `id`: none when the chat has one agent.
+fn others(members: &[Element], id: Uuid) -> Vec<String> {
+    if members.len() < 2 {
+        return Vec::new();
+    }
+    members.iter().filter(|member| member.id != id).map(|member| member.name.clone()).collect()
+}
+
+/// Types `text` into each of `to` as a prompt from the chat; the ones it reached, and why not
+/// for the others ("Name: reason").
+fn reach(turn: &mut Turn, chat: &str, from: Option<&str>, text: &str, files: &[String], to: &[Uuid], members: &[Element]) -> (Vec<Uuid>, Vec<String>) {
+    let (mut reached, mut missed) = (Vec::new(), Vec::new());
+    for &id in to {
+        let name = members.iter().find(|member| member.id == id).map_or_else(|| id.to_string(), |member| member.name.clone());
+        match turn.board.prompt_blocker(id) {
+            Some(reason) => missed.push(format!("{name}: {reason}")),
+            None => {
+                turn.board.prompt(id, &prompt(chat, from, text, files, &others(members, id)));
+                reached.push(id);
+            }
+        }
+    }
+    (reached, missed)
+}
+
+/// The user's message from a chat card: typed into the agents' terminals as a prompt and kept in
+/// the card. `group` (a board that shows the card as a group): to the agents it names with `@`,
+/// else to every agent joined to the card; otherwise to `agent` alone. Why not, when none takes it.
+// shortcut: when some take it and others can't, those others miss it silently; tell the board if users trip on it.
+pub(crate) fn send_chat(turn: &mut Turn, chat: Uuid, agent: Uuid, text: &str, files: Vec<String>, group: bool) -> Result<(), String> {
+    let text = text.trim();
+    let name = turn.chat(chat).map(|record| record.name.clone()).ok_or("the chat isn't on the board")?;
+    if text.is_empty() && files.is_empty() {
+        return Err("it is empty".to_string());
+    }
+    check_files(&files)?;
+    let members = members(turn, chat);
+    let to = match group {
+        true => Some(mentions(text, &members)).filter(|named| !named.is_empty()).unwrap_or_else(|| members.iter().map(|member| member.id).collect()),
+        false => vec![agent],
+    };
+    if to.is_empty() {
+        return Err("no agent is connected to the chat".to_string());
+    }
+    let (reached, missed) = reach(turn, &name, None, text, &files, &to, &members);
+    let Some(&first) = reached.first() else { return Err(missed.join("; ")) };
+    turn.board.add_chat_messages(vec![ChatMessage { id: Uuid::new(), chat, agent: first, mine: true, text: text.to_string(), time: now(), files, to: reached }]);
+    Ok(())
 }
 
 impl BoardView<'_> {
@@ -99,23 +192,6 @@ impl BoardView<'_> {
             self.broadcast(&BoardEvent::ChatCleared { chat, agent }, None);
         }
     }
-
-    /// The user's message from a chat card: typed into the agent's terminal as a prompt and kept
-    /// in the card. Why not, when the agent can't take it.
-    pub(crate) fn send_chat(&mut self, chat: Uuid, agent: Uuid, text: &str, files: Vec<String>) -> Result<(), String> {
-        let text = text.trim();
-        let name = self.chat(chat).map(|record| record.name.clone()).ok_or("the chat isn't on the board")?;
-        if text.is_empty() && files.is_empty() {
-            return Err("it is empty".to_string());
-        }
-        check_files(&files)?;
-        if let Some(reason) = self.prompt_blocker(agent) {
-            return Err(reason);
-        }
-        self.prompt(agent, &prompt(&name, text, &files));
-        self.add_chat_messages(vec![ChatMessage { id: Uuid::new(), chat, agent, mine: true, text: text.to_string(), time: now(), files }]);
-        Ok(())
-    }
 }
 
 /// `chat_send`: the caller's answer, in the chat card connected to it. Run by the core, so it
@@ -126,7 +202,7 @@ impl<'a> ToolProvider<Turn<'a>> for ChatTools {
     fn tools(&self, _turn: &mut Turn<'a>, _caller: Uuid) -> Vec<ToolDefinition> {
         vec![ToolDefinition::with_schema(
             "chat_send",
-            "Writes to a chat card connected to you, where the user reads it formatted as markdown (headings, lists, code, links). When a message comes from a chat, answer it with this, not in your terminal. Send pictures, PDFs or any other file with `files`: the user sees them in the message and opens them with a tap. Be brief: at most 2000 characters; the user reads it at a glance. `chat` names the card, needed only when more than one is connected to you.",
+            "Writes to a chat card connected to you, where the user reads it formatted as markdown (headings, lists, code, links). When a message comes from a chat, answer it with this, not in your terminal. In a chat joined to more agents, write @Name to reach one of them too. Send pictures, PDFs or any other file with `files`: the user sees them in the message and opens them with a tap. Be brief: at most 2000 characters; the user reads it at a glance. `chat` names the card, needed only when more than one is connected to you.",
             json!({"type": "object", "properties": {
                 "text": {"type": "string", "description": "The message, in markdown; may be empty when sending files."},
                 "chat": {"type": "string", "description": "Name or id of the chat card."},
@@ -162,6 +238,28 @@ fn send(turn: &mut Turn, arguments: &Map<String, Value>, caller: Uuid) -> Result
     if count > LIMIT {
         return Err(format!("Too long: {count} characters, at most {LIMIT}. Say less: the user reads it at a glance."));
     }
-    turn.board.add_chat_messages(vec![ChatMessage { id: Uuid::new(), chat: chat.id, agent: caller, mine: false, text: text.to_string(), time: now(), files }]);
-    Ok(format!("Sent to chat “{}”.", chat.name))
+    let members = members(turn, chat.id);
+    let named: Vec<Uuid> = mentions(text, &members).into_iter().filter(|id| *id != caller).collect();
+    let from = members.iter().find(|member| member.id == caller).map_or_else(|| "an agent".to_string(), |member| member.name.clone());
+    let (reached, missed) = reach(turn, &chat.name, Some(&from), text, &files, &named, &members);
+    turn.board.add_chat_messages(vec![ChatMessage { id: Uuid::new(), chat: chat.id, agent: caller, mine: false, text: text.to_string(), time: now(), files, to: reached }]);
+    match missed.is_empty() {
+        true => Ok(format!("Sent to chat “{}”.", chat.name)),
+        false => Ok(format!("Sent to chat “{}”; it didn't reach {}.", chat.name, missed.join("; "))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mentions_name_agents_by_their_whole_name() {
+        let agents = [Element::new(Uuid::new(), "Claude", ElementKind::agent()), Element::new(Uuid::new(), "Claude 2", ElementKind::agent())];
+        let (one, two) = (agents[0].id, agents[1].id);
+        assert_eq!(mentions("@claude 2 look", &agents), vec![two]);
+        assert_eq!(mentions("@Claude, and @Claude 2.", &agents), vec![two, one]);
+        assert!(mentions("mail me@claude.dev or @Claudette", &agents).is_empty());
+        assert!(mentions("no one", &agents).is_empty());
+    }
 }

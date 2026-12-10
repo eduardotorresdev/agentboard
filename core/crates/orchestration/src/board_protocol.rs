@@ -90,6 +90,9 @@ pub enum BoardRequest {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         files: Vec<String>,
+        /// The board shows the card as a group: the core picks the agents (see `chat::send_chat`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        group: bool,
     },
     /// Forgets the chat's messages with `agent`.
     ClearChat { chat: Uuid, agent: Uuid },

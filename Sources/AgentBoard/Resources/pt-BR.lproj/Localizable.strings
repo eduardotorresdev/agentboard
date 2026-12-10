@@ -982,3 +982,8 @@
 "Couldn't bring the file to this Mac." = "Não foi possível trazer o arquivo para este Mac.";
 "Opens %@ in its default app." = "Abre %@ no app padrão.";
 "Unavailable" = "Indisponível";
+"%@ typing…" = "%@ digitando…";
+"Clears this conversation from the card. The agents keep their own." = "Limpa esta conversa do cartão. Os agentes mantêm a deles.";
+"Every message leaves this card. This can't be undone." = "Todas as mensagens saem deste cartão. Isso não pode ser desfeito.";
+"Message everyone, or @ to name one" = "Mensagem para todos, ou @ para marcar um";
+"Sends the message to this agent only." = "Envia a mensagem só para este agente.";

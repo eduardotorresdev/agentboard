@@ -1353,9 +1353,43 @@ fn chat_messages_carry_files() {
     let file = std::env::temp_dir().join(format!("chat-{}.png", Uuid::new()));
     std::fs::write(&file, b"png").unwrap();
     let path = file.to_string_lossy().into_owned();
-    board.send(BoardRequest::SendChat { chat: chat.id, agent: a.id, text: String::new(), files: vec![path.clone()] });
+    board.send(BoardRequest::SendChat { chat: chat.id, agent: a.id, text: String::new(), files: vec![path.clone()], group: false });
     core.shows(a.id, &format!("- {path}"));
     std::fs::remove_file(&file).ok();
+}
+
+/// A chat joined to more than one agent is a group: the user's message goes to every agent, or
+/// to those it names with @, and an agent reaches another by naming it.
+#[test]
+fn chats_with_more_agents_are_groups() {
+    let core = Core::new();
+    let board = Board::open(&core);
+    let (a, b) = pair(&core, &board);
+    let chat = ChatRecord { id: Uuid::new(), worktree: a.worktree.clone(), name: "Team".into(), frame: Rect::new(0.0, 900.0, 560.0, 680.0), organization: None };
+    board.send(BoardRequest::AddChat(only(chat.clone())));
+    board.connect(chat.id, a.id);
+    board.connect(chat.id, b.id);
+    wait_until("the chat", || core.ask(|orchestrator, _| orchestrator.chats().len()) == 1);
+    let last = || core.ask(|orchestrator, _| orchestrator.chat_messages().last().cloned());
+    let send = |text: &str| board.send(BoardRequest::SendChat { chat: chat.id, agent: a.id, text: text.into(), files: vec![], group: true });
+
+    send("plan the release");
+    wait_until("to both", || last().is_some_and(|message| message.text == "plan the release"));
+    let mut both = last().unwrap().to;
+    both.sort_by_key(|id| id.to_string());
+    let mut expected = vec![a.id, b.id];
+    expected.sort_by_key(|id| id.to_string());
+    assert_eq!(both, expected);
+    core.shows(b.id, &format!("A group with the user and {}", a.name));
+
+    send(&format!("@{} only you", b.name.to_uppercase()));
+    wait_until("to one", || last().is_some_and(|message| message.text.ends_with("only you")));
+    assert_eq!(last().unwrap().to, vec![b.id]);
+
+    let (sent, failed) = core.call("chat_send", json!({"text": format!("@{} your turn", a.name)}), b.id);
+    assert!(!failed, "{sent}");
+    assert_eq!(last().map(|message| (message.agent, message.to)), Some((b.id, vec![a.id])));
+    core.shows(a.id, &format!("Message from {} in chat “Team”", b.name));
 }
 
 /// The core keeps chat cards and their messages: the user's reach the agent as a prompt,
@@ -1371,11 +1405,11 @@ fn chats_live_in_the_core() {
     board.connect(chat.id, a.id);
     wait_until("the chat", || core.ask(|orchestrator, _| orchestrator.chats().len()) == 1);
 
-    board.send(BoardRequest::SendChat { chat: chat.id, agent: a.id, text: "hi there".into(), files: vec![] });
+    board.send(BoardRequest::SendChat { chat: chat.id, agent: a.id, text: "hi there".into(), files: vec![], group: false });
     core.shows(a.id, "got Message from chat “Chat” (answer with chat_send):");
     board.wait("the user's message", |events| events.iter().any(|event| matches!(event, BoardEvent::ChatMessages(list) if list.value.iter().any(|message| message.mine && message.text == "hi there"))));
     // An agent that can't take it: back to the board, nothing kept.
-    board.send(BoardRequest::SendChat { chat: chat.id, agent: Uuid::new(), text: "lost".into(), files: vec![] });
+    board.send(BoardRequest::SendChat { chat: chat.id, agent: Uuid::new(), text: "lost".into(), files: vec![], group: false });
     board.wait("given back", |events| events.iter().any(|event| matches!(event, BoardEvent::PromptReturned { id, .. } if *id == chat.id)));
 
     board.disconnect();
@@ -1390,9 +1424,9 @@ fn chats_live_in_the_core() {
     let mut board = Board::open(&core);
     assert_eq!(board.state.chat_messages.as_ref().map(Vec::len), Some(2));
     let kept = messages()[0].clone();
-    let old = ChatMessage { id: Uuid::new(), chat: chat.id, agent: a.id, mine: true, text: "from the file".into(), time: kept.time - 60.0, files: vec![] };
+    let old = ChatMessage { id: Uuid::new(), chat: chat.id, agent: a.id, mine: true, text: "from the file".into(), time: kept.time - 60.0, files: vec![], to: vec![] };
     let other = ChatRecord { id: Uuid::new(), name: "Old chat".into(), ..chat.clone() };
-    let elsewhere = ChatMessage { id: Uuid::new(), chat: other.id, agent: b.id, mine: false, text: "elsewhere".into(), time: 1.0, files: vec![] };
+    let elsewhere = ChatMessage { id: Uuid::new(), chat: other.id, agent: b.id, mine: false, text: "elsewhere".into(), time: 1.0, files: vec![], to: vec![] };
     let import = BoardRequest::ImportChats { chats: vec![chat.clone(), other.clone()], messages: vec![kept.clone(), old.clone(), old.clone(), elsewhere.clone()] };
     board.send(import.clone());
     board.wait("the imported", |events| events.iter().any(|event| matches!(event, BoardEvent::ChatMessages(list) if list.value.len() == 2)));

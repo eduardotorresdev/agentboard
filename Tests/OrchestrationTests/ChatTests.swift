@@ -17,6 +17,27 @@ struct ChatTests {
         #expect(ChatMessage.waiting([early], chat: chat, agent: agent))
     }
 
+    @Test func inAGroupAnAgentWaitsOnlyForWhatReachedIt() {
+        let chat = UUID(), ada = UUID(), bob = UUID()
+        let toBoth = ChatMessage(chat: chat, agent: ada, mine: true, text: "plan it", time: Date(timeIntervalSinceReferenceDate: 1), to: [ada, bob])
+        let adaAnswers = ChatMessage(chat: chat, agent: ada, mine: false, text: "@Bob yours", time: Date(timeIntervalSinceReferenceDate: 2), to: [bob])
+        #expect(ChatMessage.waiting([toBoth], chat: chat, agent: bob))
+        #expect(!ChatMessage.waiting([toBoth, adaAnswers], chat: chat, agent: ada))
+        #expect(ChatMessage.waiting([toBoth, adaAnswers], chat: chat, agent: bob))
+        let toAdaOnly = ChatMessage(chat: chat, agent: ada, mine: true, text: "@Ada you", time: Date(timeIntervalSinceReferenceDate: 3), to: [ada])
+        #expect(!ChatMessage.waiting([toAdaOnly], chat: chat, agent: bob))
+    }
+
+    @Test func typingAnAtOffersTheNamesThatFit() {
+        #expect(ChatMention.query(in: "hi @Cl") == "Cl")
+        #expect(ChatMention.query(in: "@") == "")
+        #expect(ChatMention.query(in: "me@cl") == nil)
+        #expect(ChatMention.query(in: "@Claude done\nnext") == nil)
+        #expect(ChatMention.matches("cl", in: ["Claude", "Claude 2", "Codex"]) == ["Claude", "Claude 2"])
+        #expect(ChatMention.matches("Codex", in: ["Codex"]).isEmpty)
+        #expect(ChatMention.complete("hi @Cl", with: "Claude 2") == "hi @Claude 2 ")
+    }
+
     @Test func aReplyCarriesTheQuoteAndSplitsBackApart() {
         let sent = ChatQuote.compose("yes, do it", quoting: "Shall I run\nthe tests?")
         #expect(sent == "> Shall I run\n> the tests?\n\nyes, do it")

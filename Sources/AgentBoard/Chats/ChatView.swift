@@ -5,15 +5,16 @@ import SwiftUI
 
 /// A chat card's content, laid out like a messaging app: who you talk to on top, the
 /// conversation as bubbles, and a field with an attach button below. Agents answer with
-/// `chat_send`, so only what they mean for the user shows here.
+/// `chat_send`, so only what they mean for the user shows here. With more than one agent joined
+/// it is a group: a message goes to all of them, or to those it names with `@`, and they name
+/// each other the same way.
 struct ChatView: View {
     let chats: ChatStore
     let id: UUID
-    @State private var selected: UUID?
     @State private var draft = ""
     @State private var notice: String?
-    /// The agent whose conversation the user asked to clear, while the confirmation is open.
-    @State private var clearing: AgentRecord?
+    /// The user asked to clear the conversation, and the confirmation is open.
+    @State private var clearing = false
     /// The agent's message the next one answers: it goes ahead of the text as a quote.
     @State private var replying: ChatMessage?
     /// Files attached to the next message, as their paths on the agent's machine.
@@ -23,10 +24,10 @@ struct ChatView: View {
     var body: some View {
         let agents = chats.connectedAgents(of: id)
         VStack(spacing: 0) {
-            if let current = agents.first(where: { $0.id == selected }) ?? agents.first {
-                header(current, agents: agents)
-                conversation(with: current.id)
-                composer(to: current.id)
+            if let first = agents.first {
+                header(agents)
+                conversation(agents)
+                composer(to: first.id, agents: agents)
             } else {
                 Text(L("Connect agents to this card to talk to them here."))
                     .font(Theme.Font.caption).foregroundStyle(Theme.inkMuted)
@@ -36,7 +37,6 @@ struct ChatView: View {
             }
         }
         .animation(.snappy, value: replying)
-        .onChange(of: selected) { replying = nil }
     }
 
     /// The agent hasn't answered yet, and nothing of the user's waits behind its terminal.
@@ -44,62 +44,52 @@ struct ChatView: View {
         chats.waiting.contains([id, agent]) && chats.agentStore(of: id)?.heldMessages[agent] == nil
     }
 
-    /// Who the conversation is with, and the other connected agents to switch to.
-    private func header(_ current: AgentRecord, agents: [AgentRecord]) -> some View {
-        HStack(spacing: 8) {
-            Avatar(provider: current.providerID)
+    /// Who the conversation is with: the agent, or the group's name and its agents.
+    private func header(_ agents: [AgentRecord]) -> some View {
+        let typing = agents.filter { typing($0.id) }.map(\.name)
+        let group = agents.count > 1
+        return HStack(spacing: 8) {
+            HStack(spacing: 4) { ForEach(agents.prefix(4)) { Avatar(provider: $0.providerID) } }
             VStack(alignment: .leading, spacing: 1) {
-                Text(current.name).font(Theme.Font.heading).foregroundStyle(Theme.ink).lineLimit(1)
-                if typing(current.id) {
-                    Text(L("typing…")).font(Theme.Font.caption).foregroundStyle(Theme.accentText)
+                Text(group ? chats.record(id)?.name ?? "" : agents[0].name).font(Theme.Font.heading).foregroundStyle(Theme.ink).lineLimit(1)
+                if !typing.isEmpty {
+                    Text(group ? L("\(typing.joined(separator: ", ")) typing…") : L("typing…"))
+                        .font(Theme.Font.caption).foregroundStyle(Theme.accentText).lineLimit(1)
+                } else if group {
+                    Text(agents.map(\.name).joined(separator: ", ")).font(Theme.Font.caption).foregroundStyle(Theme.inkMuted).lineLimit(1)
                 }
             }
             Spacer(minLength: 8)
-            if agents.count > 1 { tabs(agents, current: current.id) }
-            Button { clearing = current } label: {
+            Button { clearing = true } label: {
                 Image(systemName: "trash").font(Theme.Font.label).foregroundStyle(Theme.ink)
                     .frame(width: 26, height: 26)
                     .background(Theme.surface, in: Circle())
             }
             .buttonStyle(.plain)
-            .disabled((chats.messages[id] ?? []).allSatisfy { $0.agent != current.id })
-            .help(L("Clears this conversation from the card. The agent keeps its own."))
+            .disabled((chats.messages[id] ?? []).isEmpty)
+            .help(L("Clears this conversation from the card. The agents keep their own."))
             .accessibilityLabel(L("Clear conversation"))
         }
         .padding(.horizontal, 12).frame(height: 46)
         .background(Theme.surfaceDeep)
-        .alert(L("Clear this conversation?"), isPresented: Binding(get: { clearing != nil }, set: { if !$0 { clearing = nil } }), presenting: clearing) { agent in
-            Button(L("Clear"), role: .destructive) { chats.clear(id, with: agent.id) }
+        .alert(L("Clear this conversation?"), isPresented: $clearing) {
+            Button(L("Clear"), role: .destructive) { chats.clear(id) }
             Button(L("Cancel"), role: .cancel) {}
-        } message: { agent in
-            Text(L("The messages with \(agent.name) leave this card. This can't be undone."))
+        } message: {
+            Text(L("Every message leaves this card. This can't be undone."))
         }
     }
 
-    private func tabs(_ agents: [AgentRecord], current: UUID) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(agents) { agent in
-                    let on = agent.id == current
-                    Button { withAnimation(.snappy) { selected = agent.id } } label: {
-                        Text(agent.name).font(Theme.Font.label).lineLimit(1)
-                            .foregroundStyle(on ? Theme.onAccent : Theme.ink)
-                            .padding(.horizontal, 10).frame(height: 26)
-                            .background(on ? Theme.accent : Theme.surface, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .help(L("Shows the conversation with this agent and sends to it."))
-                }
-            }
-        }
-        .frame(height: 26)
-    }
-
-    private func conversation(with agent: UUID) -> some View {
-        let messages = (chats.messages[id] ?? []).filter { $0.agent == agent }
-        let typing = typing(agent)
-        // The core holds the newest ones while the user has text typed in the agent's terminal.
-        let held = messages.filter(\.mine).suffix(chats.agentStore(of: id)?.heldMessages[agent] ?? 0).map(\.id)
+    private func conversation(_ agents: [AgentRecord]) -> some View {
+        let messages = chats.messages[id] ?? []
+        let typing = agents.contains { typing($0.id) }
+        let group = agents.count > 1
+        // The core holds the newest ones while the user has text typed in an agent's terminal.
+        let holding = agents.filter { (chats.agentStore(of: id)?.heldMessages[$0.id] ?? 0) > 0 }.map(\.id)
+        let heldIDs = Set(holding.flatMap { agent in
+            messages.filter { $0.mine && $0.reached(agent) }.suffix(chats.agentStore(of: id)?.heldMessages[agent] ?? 0).map(\.id)
+        })
+        let held = messages.filter { heldIDs.contains($0.id) }.map(\.id)
         return GeometryReader { outer in ScrollViewReader { reader in
             ScrollView {
                 // Not lazy: a LazyVStack measures rows as they scroll in and moves the content
@@ -111,10 +101,14 @@ struct ChatView: View {
                         if previous.map({ Calendar.current.isDate($0.time, inSameDayAs: message.time) }) != true {
                             DayChip(date: message.time).padding(.vertical, 8)
                         }
-                        Bubble(chats: chats, message: message, tail: next?.mine != message.mine, viewport: outer.size.height,
+                        // In a group, the first of an agent's run says who wrote it.
+                        let sender = group && !message.mine && (previous?.mine != false || previous?.agent != message.agent)
+                            ? agents.first { $0.id == message.agent }?.name ?? L("Agent") : nil
+                        Bubble(chats: chats, message: message, sender: sender, tail: next?.mine != message.mine || next?.agent != message.agent,
+                               viewport: outer.size.height,
                                held: held.contains(message.id), reply: message.mine ? nil : { replying = message; focused = true })
-                            .padding(.top, previous?.mine == message.mine ? 2 : 8)
-                        if message.id == held.last { forceSend(to: agent) }
+                            .padding(.top, previous?.mine == message.mine && previous?.agent == message.agent ? 2 : 8)
+                        if message.id == held.last { forceSend(to: holding) }
                     }
                     if typing { TypingBubble().padding(.top, 8) }
                     Color.clear.frame(height: 1).id("end")
@@ -130,9 +124,9 @@ struct ChatView: View {
         .frame(maxHeight: .infinity)
     }
 
-    /// Under the last held message: delivers what waits behind the agent's terminal now.
-    private func forceSend(to agent: UUID) -> some View {
-        Button { chats.agentStore(of: id)?.send(.deliverHeld(agent)) } label: {
+    /// Under the last held message: delivers what waits behind the agents' terminals now.
+    private func forceSend(to agents: [UUID]) -> some View {
+        Button { for agent in agents { chats.agentStore(of: id)?.send(.deliverHeld(agent)) } } label: {
             Text(L("Force send")).font(Theme.Font.label).foregroundStyle(Theme.onAccent)
                 .padding(.horizontal, 12).frame(height: 26)
                 .background(Theme.accent, in: Capsule())
@@ -143,8 +137,12 @@ struct ChatView: View {
         .padding(.top, 4)
     }
 
-    private func composer(to agent: UUID) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+    /// `agent` carries the attachments' progress and notices: the group's first.
+    private func composer(to agent: UUID, agents: [AgentRecord]) -> some View {
+        let group = agents.count > 1
+        let names = group ? ChatMention.query(in: draft).map { ChatMention.matches($0, in: agents.map(\.name)) } ?? [] : []
+        return VStack(alignment: .leading, spacing: 4) {
+            if !names.isEmpty { mentions(names) }
             if let quoted = replying { replyBar(quoted) }
             if !attached.isEmpty { chips }
             if let notice = notice ?? chats.agentStore(of: id)?.composerNotices[agent] {
@@ -155,7 +153,7 @@ struct ChatView: View {
                     .buttonStyle(.plain)
                     .help(L("Attaches pictures, videos or other files to the message."))
                     .accessibilityLabel(L("Attach"))
-                TextField(L("Message"), text: $draft, axis: .vertical)
+                TextField(group ? L("Message everyone, or @ to name one") : L("Message"), text: $draft, axis: .vertical)
                     .textFieldStyle(.plain).font(Theme.Font.reading).foregroundStyle(Theme.ink)
                     .lineLimit(1...8)
                     .focused($focused)
@@ -164,7 +162,7 @@ struct ChatView: View {
                         if press.modifiers.contains(.shift) {
                             NSApp.sendAction(#selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)), to: nil, from: nil)
                         } else {
-                            send(to: agent)
+                            send()
                         }
                         return .handled
                     }
@@ -185,7 +183,7 @@ struct ChatView: View {
                     .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
                     .onChange(of: draft) { notice = nil }
                 let empty = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attached.isEmpty
-                Button { send(to: agent) } label: { Round(symbol: "arrow.up", on: !empty) }
+                Button { send() } label: { Round(symbol: "arrow.up", on: !empty) }
                     .buttonStyle(.plain).disabled(empty)
                     .help(L("Sends the message to the agent (↩). Shift-Return breaks the line."))
                     .accessibilityLabel(L("Send"))
@@ -195,6 +193,26 @@ struct ChatView: View {
         .dropDestination(for: URL.self) { urls, _ in
             add(urls.map(ImageSource.file), for: agent)
             return true
+        }
+    }
+
+    /// The group's agents that fit the `@` being typed: one picked completes its name.
+    private func mentions(_ names: [String]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(names, id: \.self) { name in
+                    Button {
+                        draft = ChatMention.complete(draft, with: name)
+                        focused = true
+                    } label: {
+                        Text("@" + name).font(Theme.Font.label).foregroundStyle(Theme.ink).lineLimit(1)
+                            .padding(.horizontal, 10).frame(height: 26)
+                            .background(Theme.surfaceDeep, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help(L("Sends the message to this agent only."))
+                }
+            }
         }
     }
 
@@ -241,11 +259,11 @@ struct ChatView: View {
         }
     }
 
-    private func send(to agent: UUID) {
+    private func send() {
         let typed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !typed.isEmpty || !attached.isEmpty else { return }
         let quoted = replying.map { ChatQuote.split($0.text).body }
-        if let reason = chats.send(quoted.map { ChatQuote.compose(typed, quoting: $0) } ?? typed, files: attached, from: id, to: agent) {
+        if let reason = chats.send(quoted.map { ChatQuote.compose(typed, quoting: $0) } ?? typed, files: attached, from: id) {
             return notice = reason
         }
         draft = ""
@@ -349,6 +367,8 @@ private struct TypingBubble: View {
 private struct Bubble: View {
     let chats: ChatStore
     let message: ChatMessage
+    /// Who wrote it, shown on top in a group.
+    let sender: String?
     let tail: Bool
     /// The conversation's visible height: the copy button keeps near its bottom.
     let viewport: CGFloat
@@ -372,6 +392,7 @@ private struct Bubble: View {
         let parts = ChatQuote.split(message.text)
         VStack(alignment: .trailing, spacing: 3) {
             VStack(alignment: .leading, spacing: 6) {
+                if let sender { Text(sender).font(Theme.Font.label).foregroundStyle(Theme.accentText).lineLimit(1) }
                 if let quote = parts.quote {
                     Text(quote).font(Theme.Font.caption).foregroundStyle(mine ? Theme.onAccent : Theme.inkMuted).lineLimit(3)
                         .frame(maxWidth: .infinity, alignment: .leading)

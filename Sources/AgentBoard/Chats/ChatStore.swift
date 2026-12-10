@@ -71,15 +71,19 @@ final class ChatStore {
     /// Most an agent's message holds: the user reads it at a glance.
     static let limit = ChatMessage.limit
 
-    /// Sends the user's text and files (paths on the card's host) to `agent` as a message from
-    /// the card; why not, when it can't go.
-    func send(_ text: String, files: [String] = [], from chat: UUID, to agent: UUID) -> String? {
+    /// Sends the user's text and files (paths on the card's host) as a message from the card: the
+    /// core gives it to the agents it names with `@`, else to every agent joined to the card. Why
+    /// not, when it can't go.
+    func send(_ text: String, files: [String] = [], from chat: UUID) -> String? {
         guard let store = agentStore(of: chat), record(chat) != nil else { return L("The chat isn't on the board.") }
         guard store.chats?.contains(where: { $0.id == chat }) == true else {
             return L("The running core is older than this board; reopen the app to send from here.")
         }
-        if let blocker = store.promptBlocker(agent) { return blocker }
-        store.send(.sendChat(chat: chat, agent: agent, text: text, files: files.isEmpty ? nil : files))
+        let agents = connectedAgents(of: chat)
+        guard let first = agents.first else { return L("Connect agents to this card to talk to them here.") }
+        let blockers = agents.compactMap { store.promptBlocker($0.id) }
+        if blockers.count == agents.count, let blocker = blockers.first { return blocker }
+        store.send(.sendChat(chat: chat, agent: first.id, text: text, files: files.isEmpty ? nil : files, group: true))
         return nil
     }
 
@@ -108,10 +112,11 @@ final class ChatStore {
     /// The most one `fs.read` answers with (the core's `READ_LIMIT`).
     private static let readPiece = 16 * 1024 * 1024
 
-    /// Removes the messages with `agent` from `chat`.
-    func clear(_ chat: UUID, with agent: UUID) {
-        pending[chat]?.removeAll { $0.agent == agent }
-        agentStore(of: chat)?.send(.clearChat(chat: chat, agent: agent))
+    /// Removes every message from `chat`.
+    func clear(_ chat: UUID) {
+        let agents = Set((messages[chat] ?? []).map(\.agent))
+        pending[chat] = nil
+        for agent in agents { agentStore(of: chat)?.send(.clearChat(chat: chat, agent: agent)) }
     }
 
     private struct Board { weak var store: AgentStore? }

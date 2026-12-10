@@ -177,7 +177,7 @@ fn chat() -> ChatRecord {
 }
 
 fn chat_message() -> ChatMessage {
-    ChatMessage { id: id(5), chat: id(4), agent: id(1), mine: false, text: "Done: “all” tests pass ✅".into(), time: DATE, files: vec![] }
+    ChatMessage { id: id(5), chat: id(4), agent: id(1), mine: false, text: "Done: “all” tests pass ✅".into(), time: DATE, files: vec![], to: vec![] }
 }
 
 fn lines() -> Vec<Connection> {
@@ -202,7 +202,7 @@ fn requests_encode_as_swift_does() {
     assert_eq!(requests[at("setSketch")], BoardRequest::SetSketch(only(sketch())));
     assert_eq!(requests[at("addChat")], BoardRequest::AddChat(only(chat())));
     assert_eq!(requests[at("removeChat")], BoardRequest::RemoveChat(only(id(4))));
-    assert_eq!(requests[at("sendChat")], BoardRequest::SendChat { chat: id(4), agent: id(1), text: "run the tests".into(), files: vec!["/tmp/log.txt".into()] });
+    assert_eq!(requests[at("sendChat")], BoardRequest::SendChat { chat: id(4), agent: id(1), text: "run the tests".into(), files: vec!["/tmp/log.txt".into()], group: true });
     assert_eq!(requests[at("clearChat")], BoardRequest::ClearChat { chat: id(4), agent: id(1) });
     assert_eq!(requests[at("importChats")], BoardRequest::ImportChats { chats: vec![chat()], messages: vec![chat_message()] });
     assert_eq!(requests[at("addEventSource")], BoardRequest::AddEventSource(only(bare_event_source())));
@@ -440,7 +440,7 @@ fn chats_round_trip_in_the_database() {
     let database = CardDatabase::open(&path).unwrap();
     let chat = ChatRecord { name: "Chat".into(), ..file_tree() };
     database.save_chat(&chat).unwrap();
-    let message = |digit, agent, time| ChatMessage { id: id(digit), chat: chat.id, agent: id(agent), mine: digit % 2 == 0, text: format!("“{digit}”"), time, files: vec![] };
+    let message = |digit, agent, time| ChatMessage { id: id(digit), chat: chat.id, agent: id(agent), mine: digit % 2 == 0, text: format!("“{digit}”"), time, files: vec![], to: vec![] };
     let (late, early, other) = (message(1, 1, DATE + 5.0), message(2, 1, DATE), message(3, 2, DATE + 1.0));
     [&late, &early, &other, &late].iter().for_each(|each| database.save_chat_message(each).unwrap());
     database.save_chat_message(&ChatMessage { text: "rewritten".into(), ..late.clone() }).unwrap();

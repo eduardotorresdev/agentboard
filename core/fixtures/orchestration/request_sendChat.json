@@ -5,6 +5,7 @@
     "files" : [
       "\/tmp\/log.txt"
     ],
+    "group" : true,
     "text" : "run the tests"
   }
 }

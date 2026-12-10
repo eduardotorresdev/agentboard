@@ -199,7 +199,7 @@ struct BoardFixtures {
             ("addChat", .addChat(Self.chat)),
             ("updateChat", .updateChat(Self.chat)),
             ("removeChat", .removeChat(ids[3])),
-            ("sendChat", .sendChat(chat: ids[3], agent: ids[0], text: "run the tests", files: ["/tmp/log.txt"])),
+            ("sendChat", .sendChat(chat: ids[3], agent: ids[0], text: "run the tests", files: ["/tmp/log.txt"], group: true)),
             ("clearChat", .clearChat(chat: ids[3], agent: ids[0])),
             ("importChats", .importChats(chats: [Self.chat], messages: [Self.chatMessage])),
             ("addEventSource", .addEventSource(Self.bareEventSource)),
