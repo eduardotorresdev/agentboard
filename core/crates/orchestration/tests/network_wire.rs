@@ -37,7 +37,7 @@ fn the_new_arguments_are_snake_case_on_the_wire_among_camel_case_ones() {
     let args = IntentArgs {
         network: Some(ProjectNetwork { mode: NetworkMode::Vpn, profile: Some("work".into()) }),
         vpn_profile: Some(profile()),
-        vpn_secret: Some(VpnSecret { secret: Some("pw".into()), totp: Some("JBSWY3DP".into()) }),
+        vpn_secret: Some(VpnSecret { secret: Some("pw".into()), totp: Some("JBSWY3DP".into()) , config: None }),
         profile_id: Some("work".into()),
         app_store_key: None,
         ..Default::default()
@@ -86,7 +86,7 @@ fn the_network_intents_match_their_golden_files() {
     );
     let set = request("network.profile.set");
     assert_eq!(set.vpn_profile, Some(profile()));
-    assert_eq!(set.vpn_secret, Some(VpnSecret { secret: Some("not-a-real-password".into()), totp: Some("JBSWY3DPEHPK3PXP".into()) }));
+    assert_eq!(set.vpn_secret, Some(VpnSecret { secret: Some("not-a-real-password".into()), totp: Some("JBSWY3DPEHPK3PXP".into()) , config: None }));
     assert_eq!(request("network.profile.remove").profile_id.as_deref(), Some("work"));
     assert_eq!(request("network.status"), IntentArgs::default());
 
@@ -112,7 +112,7 @@ fn the_network_intents_match_their_golden_files() {
 fn a_secret_never_shows_in_a_debug_print_of_the_arguments() {
     let args = IntentArgs {
         vpn_profile: Some(profile()),
-        vpn_secret: Some(VpnSecret { secret: Some("hunter2-password".into()), totp: Some("SEEDSEEDSEED".into()) }),
+        vpn_secret: Some(VpnSecret { secret: Some("hunter2-password".into()), totp: Some("SEEDSEEDSEED".into()) , config: None }),
         ..Default::default()
     };
     let shown = format!("{args:?} {args:#?}");

@@ -420,9 +420,9 @@ mod tests {
     #[test]
     fn a_missing_secret_says_what_is_missing() {
         assert!(openconnect_arguments(&profile(VpnAuth::Password), &VpnSecret::default(), &[], "/bin/a", Path::new("/t")).unwrap_err().contains("no password"));
-        assert!(missing_secret(&profile(VpnAuth::Totp), Some(&VpnSecret { secret: Some("pw".into()), totp: None })).unwrap().contains("seed"));
+        assert!(missing_secret(&profile(VpnAuth::Totp), Some(&VpnSecret { secret: Some("pw".into()), totp: None , config: None })).unwrap().contains("seed"));
         assert!(missing_secret(&profile(VpnAuth::Cookie), None).unwrap().contains("cookie"));
-        assert_eq!(missing_secret(&profile(VpnAuth::Password), Some(&VpnSecret { secret: Some("x".into()), totp: None })), None);
+        assert_eq!(missing_secret(&profile(VpnAuth::Password), Some(&VpnSecret { secret: Some("x".into()), totp: None , config: None })), None);
     }
 
     #[test]

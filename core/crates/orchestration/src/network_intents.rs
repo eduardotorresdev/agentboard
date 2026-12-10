@@ -419,7 +419,7 @@ mod tests {
     fn profile_intents_check_what_becomes_a_file_name() {
         let fake = Fake::default();
         let home = Path::new("/");
-        let set = |id: &str| perform(&fake, "network.profile.set", &IntentArgs { vpn_profile: Some(profile(id)), vpn_secret: Some(VpnSecret { secret: Some("pw".into()), totp: None }), ..Default::default() }, home);
+        let set = |id: &str| perform(&fake, "network.profile.set", &IntentArgs { vpn_profile: Some(profile(id)), vpn_secret: Some(VpnSecret { secret: Some("pw".into()), totp: None , config: None }), ..Default::default() }, home);
         assert!(set("work-1").is_ok());
         for bad in ["", "../x", "a/b", ".hidden", "sp ace"] {
             assert_eq!(set(bad).err().unwrap().code, "invalid", "{bad:?}");
