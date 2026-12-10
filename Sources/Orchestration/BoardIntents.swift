@@ -44,11 +44,30 @@ public struct IntentArgs: Codable, Sendable, Equatable {
     public var slot: Int?
     /// `build.sign` on the Mac: the key the app read from its Keychain (only the app reads it).
     public var appStoreKey: AppStoreKey?
+    // Project network (docs/project-network.md). On the wire: `network`, `vpn_profile`, `vpn_secret`, `profile_id`.
+    /// The project's network, sent with every intent about a project that isn't on the host's.
+    public var network: ProjectNetwork?
+    /// `network.profile.set`: the profile, without its secret.
+    public var vpnProfile: VpnProfile?
+    /// `network.profile.set`: its secret, when it changed.
+    public var vpnSecret: VpnSecret?
+    /// `network.profile.remove`.
+    public var profileId: String?
+
+    enum CodingKeys: String, CodingKey {
+        case project, origin, name, branch, base, worktree, force, message, path, paths, depth, range, hash, data, offset, size, files,
+             id, remote, state, action, scheme, workspace, destination, configuration, archive, method, ipa, version, build, patch, slot,
+             appStoreKey, network
+        case vpnProfile = "vpn_profile"
+        case vpnSecret = "vpn_secret"
+        case profileId = "profile_id"
+    }
 
     public init(project: String? = nil, origin: String? = nil, name: String? = nil, branch: String? = nil, base: String? = nil,
                 worktree: String? = nil, force: Bool? = nil, message: String? = nil, path: String? = nil, paths: [String]? = nil,
                 depth: Int? = nil, range: IntentRange? = nil, hash: String? = nil, data: Data? = nil, offset: Int? = nil,
-                size: Int? = nil, files: Bool? = nil, id: String? = nil, remote: String? = nil, state: String? = nil, action: String? = nil, scheme: String? = nil, workspace: String? = nil, destination: String? = nil, configuration: String? = nil, archive: String? = nil, method: String? = nil, ipa: String? = nil, version: String? = nil, build: String? = nil, patch: Data? = nil, slot: Int? = nil, appStoreKey: AppStoreKey? = nil) {
+                size: Int? = nil, files: Bool? = nil, id: String? = nil, remote: String? = nil, state: String? = nil, action: String? = nil, scheme: String? = nil, workspace: String? = nil, destination: String? = nil, configuration: String? = nil, archive: String? = nil, method: String? = nil, ipa: String? = nil, version: String? = nil, build: String? = nil, patch: Data? = nil, slot: Int? = nil, appStoreKey: AppStoreKey? = nil,
+                network: ProjectNetwork? = nil, vpnProfile: VpnProfile? = nil, vpnSecret: VpnSecret? = nil, profileId: String? = nil) {
         self.project = project; self.origin = origin; self.name = name; self.branch = branch; self.base = base
         self.worktree = worktree; self.force = force; self.message = message; self.path = path; self.paths = paths
         self.depth = depth; self.range = range; self.hash = hash; self.data = data; self.offset = offset; self.size = size
@@ -69,6 +88,10 @@ public struct IntentArgs: Codable, Sendable, Equatable {
         self.patch = patch
         self.slot = slot
         self.appStoreKey = appStoreKey
+        self.network = network
+        self.vpnProfile = vpnProfile
+        self.vpnSecret = vpnSecret
+        self.profileId = profileId
     }
 }
 
@@ -165,18 +188,20 @@ public struct IntentResult: Codable, Sendable, Equatable {
     public var buildNumber: String?
     public var processing: String?
     public var review: String?
+    /// `network.status`: every project's network on the host.
+    public var networks: [NetworkStatus]?
 
     enum CodingKeys: String, CodingKey {
         case path, branch, warning, folder, start, problem, worktrees, changedFiles, unpushedCommits, ahead, behind, changed,
              result, entries, data, files, paths, size, id, exit, diagnostics, tests, artifacts, command, state, xcode, identity,
-             profiles, buildNumber, processing, review
+             profiles, buildNumber, processing, review, networks
         case localPath = "local_path"
     }
 
     public init(path: String? = nil, branch: String? = nil, warning: String? = nil, folder: String? = nil, start: String? = nil,
                 problem: String? = nil, worktrees: [IntentWorktree]? = nil, changedFiles: Int? = nil, unpushedCommits: Int? = nil,
                 ahead: Int? = nil, behind: Int? = nil, changed: Int? = nil, result: String? = nil, entries: [IntentEntry]? = nil,
-                data: Data? = nil, localPath: String? = nil, files: [String: String]? = nil, paths: [String]? = nil, size: Int? = nil, id: String? = nil, exit: Int? = nil, diagnostics: [BuildDiagnostic]? = nil, tests: [BuildTest]? = nil, artifacts: [BuildArtifact]? = nil, command: [String]? = nil, state: String? = nil, xcode: String? = nil, identity: String? = nil, profiles: [String]? = nil, buildNumber: String? = nil, processing: String? = nil, review: String? = nil) {
+                data: Data? = nil, localPath: String? = nil, files: [String: String]? = nil, paths: [String]? = nil, size: Int? = nil, id: String? = nil, exit: Int? = nil, diagnostics: [BuildDiagnostic]? = nil, tests: [BuildTest]? = nil, artifacts: [BuildArtifact]? = nil, command: [String]? = nil, state: String? = nil, xcode: String? = nil, identity: String? = nil, profiles: [String]? = nil, buildNumber: String? = nil, processing: String? = nil, review: String? = nil, networks: [NetworkStatus]? = nil) {
         self.path = path; self.branch = branch; self.warning = warning; self.folder = folder; self.start = start
         self.problem = problem; self.worktrees = worktrees; self.changedFiles = changedFiles; self.unpushedCommits = unpushedCommits
         self.ahead = ahead; self.behind = behind; self.changed = changed; self.result = result; self.entries = entries
@@ -194,6 +219,7 @@ public struct IntentResult: Codable, Sendable, Equatable {
         self.buildNumber = buildNumber
         self.processing = processing
         self.review = review
+        self.networks = networks
     }
 }
 
