@@ -231,14 +231,82 @@ pub fn serve(mut wire: Wire, identity: &SigningKey, tickets: &Tickets, admitted:
     Ok(())
 }
 
-/// A port on this host's loopback, never what this host can reach elsewhere.
-pub fn loopback(port: u16) -> Result<TcpStream, String> {
+/// Where a connection to a port of this host's loopback is made when the host's own loopback
+/// has nothing there. The core registers it at start (`project_network::dial_loopback`): a
+/// project with a network of its own has a loopback of its own, reached through a Unix socket.
+pub static LOOPBACK_FALLBACK: std::sync::OnceLock<fn(u16) -> Option<UnixStream>> = std::sync::OnceLock::new();
+
+/// A connection to a port on a loopback: this host's (TCP), or a project's own (a Unix socket
+/// to a helper inside its network namespace, `LOOPBACK_FALLBACK`).
+pub enum Loopback {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+impl Loopback {
+    pub fn try_clone(&self) -> std::io::Result<Loopback> {
+        match self {
+            Loopback::Tcp(stream) => stream.try_clone().map(Loopback::Tcp),
+            Loopback::Unix(stream) => stream.try_clone().map(Loopback::Unix),
+        }
+    }
+
+    pub fn shutdown(&self, how: Shutdown) -> std::io::Result<()> {
+        match self {
+            Loopback::Tcp(stream) => stream.shutdown(how),
+            Loopback::Unix(stream) => stream.shutdown(how),
+        }
+    }
+}
+
+impl Read for Loopback {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Loopback::Tcp(stream) => stream.read(buffer),
+            Loopback::Unix(stream) => stream.read(buffer),
+        }
+    }
+}
+
+impl Write for &Loopback {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Loopback::Tcp(stream) => (&*stream).write(bytes),
+            Loopback::Unix(stream) => (&*stream).write(bytes),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl From<Loopback> for OwnedFd {
+    fn from(stream: Loopback) -> OwnedFd {
+        match stream {
+            Loopback::Tcp(stream) => stream.into(),
+            Loopback::Unix(stream) => stream.into(),
+        }
+    }
+}
+
+/// A port on this host's loopback, never what this host can reach elsewhere; failing that, the
+/// same port on a project network's own loopback (`LOOPBACK_FALLBACK`).
+pub fn loopback(port: u16) -> Result<Loopback, String> {
+    loopback_with(port, LOOPBACK_FALLBACK.get().copied())
+}
+
+fn loopback_with(port: u16, fallback: Option<fn(u16) -> Option<UnixStream>>) -> Result<Loopback, String> {
     // Either loopback: a dev server may listen on `::1` alone.
-    let stream = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), PATIENCE)
-        .or_else(|_| TcpStream::connect_timeout(&SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)), PATIENCE))
-        .map_err(|error| format!("port {port}: {error}"))?;
-    let _ = stream.set_nodelay(true);
-    Ok(stream)
+    let local = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), PATIENCE)
+        .or_else(|_| TcpStream::connect_timeout(&SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)), PATIENCE));
+    match local {
+        Ok(stream) => {
+            let _ = stream.set_nodelay(true);
+            Ok(Loopback::Tcp(stream))
+        }
+        Err(error) => fallback.and_then(|dial| dial(port)).map(Loopback::Unix).ok_or_else(|| format!("port {port}: {error}")),
+    }
 }
 
 /// A channel carrying `boards` or `vault`: one JSON line per request and per reply, answered
@@ -312,6 +380,53 @@ fn bridge(wire: Wire, target: File, mut from_board: Sealed, mut to_board: Sealed
 pub mod tests {
     use super::*;
     use ed25519_dalek::Verifier;
+
+    /// A port nothing listens on, on the host's loopback.
+    fn closed_port() -> u16 {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    #[test]
+    fn a_port_with_nothing_on_the_host_goes_to_the_fallback_and_splices_over_its_socket() {
+        let port = closed_port();
+        // Nothing to fall back on: the error names the port.
+        assert!(loopback_with(port, None).err().unwrap().starts_with(&format!("port {port}:")));
+        // A fallback with nothing there either.
+        assert!(loopback_with(port, Some(|_| None)).is_err());
+        // One that has a socket pair: bytes cross both ways, through `&Loopback` as the tunnels write.
+        static ASKED: std::sync::Mutex<Option<u16>> = std::sync::Mutex::new(None);
+        static HELPER: std::sync::Mutex<Option<UnixStream>> = std::sync::Mutex::new(None);
+        let dial: fn(u16) -> Option<UnixStream> = |port| {
+            *ASKED.lock().unwrap() = Some(port);
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            *HELPER.lock().unwrap() = Some(theirs);
+            Some(ours)
+        };
+        let stream = loopback_with(port, Some(dial)).unwrap();
+        assert!(matches!(stream, Loopback::Unix(_)));
+        assert_eq!(*ASKED.lock().unwrap(), Some(port));
+        let mut helper = HELPER.lock().unwrap().take().unwrap();
+        (&stream).write_all(b"ping").unwrap();
+        let mut heard = [0u8; 4];
+        helper.read_exact(&mut heard).unwrap();
+        assert_eq!(&heard, b"ping");
+        let mut reading = stream.try_clone().unwrap();
+        helper.write_all(b"pong").unwrap();
+        reading.read_exact(&mut heard).unwrap();
+        assert_eq!(&heard, b"pong");
+        stream.shutdown(Shutdown::Both).unwrap();
+        assert_eq!(helper.read(&mut heard).unwrap(), 0);
+        let _owned: OwnedFd = stream.into();
+    }
+
+    #[test]
+    fn a_listening_port_is_reached_over_tcp_without_asking_the_fallback() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stream = loopback_with(port, Some(|_| panic!("the host's loopback has it"))).unwrap();
+        assert!(matches!(stream, Loopback::Tcp(_)));
+    }
 
     pub fn hex(text: &str) -> Vec<u8> {
         (0..text.len()).step_by(2).map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap()).collect()

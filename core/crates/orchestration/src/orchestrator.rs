@@ -1535,7 +1535,14 @@ impl Turn<'_> {
             BoardRequest::CreateProject { request, name, clone } => {
                 // git's clone lines go to the asking board as `progress` of the request, as an intent's do.
                 let asking = board.clone();
+                let data_folder = self.data_folder.clone();
                 self.create(request, board, move |projects| {
+                    // A project whose network a board already recorded here clones inside it.
+                    let _namespace = match clone.as_deref().map(|url| crate::network_intents::scope_for_clone(&crate::network_intents::Live, url, &data_folder)) {
+                        Some(Err(reason)) => return Err(reason),
+                        Some(Ok(scope)) => scope,
+                        None => None,
+                    };
                     crate::projects::create_project_with(projects, name.as_deref(), clone.as_deref(), &|line| {
                         let progress = crate::IntentProgress { step: "cloning".into(), share: None, line: Some(line.to_string()) };
                         asking.send(&BoardEvent::Progress { id: request, progress }.encoded());

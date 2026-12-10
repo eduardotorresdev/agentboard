@@ -275,6 +275,44 @@ pub(crate) fn git(directory: Option<&Path>, arguments: &[&str]) -> Result<String
     if ok { Ok(output.trim().to_string()) } else { Err(failure_message(&errors, &all)) }
 }
 
+thread_local! {
+    /// The prefix git runs behind on this thread (see `in_namespace`).
+    static NAMESPACE_PREFIX: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// While it lives, every git this thread runs through this module (`git`, `clone_repository`,
+/// `git_command`) goes behind `prefix` (a project network's `Namespace::prefix()`: it ends in
+/// `--`, git follows), so it runs inside the project's network. It nests and restores what
+/// was there. Not `Send`: it belongs to the thread that made it.
+pub(crate) struct NamespaceScope {
+    previous: Option<Vec<String>>,
+    _on_this_thread: std::marker::PhantomData<*const ()>,
+}
+
+/// Runs this thread's git behind `prefix` until the returned scope drops.
+pub(crate) fn in_namespace(prefix: Vec<String>) -> NamespaceScope {
+    let previous = NAMESPACE_PREFIX.with(|slot| slot.replace(Some(prefix)));
+    NamespaceScope { previous, _on_this_thread: std::marker::PhantomData }
+}
+
+impl Drop for NamespaceScope {
+    fn drop(&mut self) {
+        NAMESPACE_PREFIX.with(|slot| *slot.borrow_mut() = self.previous.take());
+    }
+}
+
+/// A `git` command, behind the thread's namespace prefix when `in_namespace` is active.
+pub(crate) fn git_command() -> Command {
+    NAMESPACE_PREFIX.with(|slot| match slot.borrow().as_deref() {
+        Some([program, rest @ ..]) => {
+            let mut command = Command::new(program);
+            command.args(rest).arg("git");
+            command
+        }
+        _ => Command::new("git"),
+    })
+}
+
 /// As `Git.run`'s `timeout` default.
 const GIT_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -309,7 +347,7 @@ fn clone_failure(lines: &[String]) -> String {
 /// Returns whether it succeeded, its stdout and its stderr.
 fn run_git(arguments: &[&str], timeout: Duration, mut on_line: impl FnMut(&str)) -> Result<(bool, String, String), String> {
     let path = std::env::var("PATH").ok();
-    let mut child = Command::new("git")
+    let mut child = git_command()
         .args(arguments)
         .env("PATH", search_path(path.as_deref()))
         // Never asks for a password on a terminal nobody sees: a clone that needs one fails.
@@ -404,6 +442,35 @@ mod tests {
         assert_eq!(search_path(Some("/usr/local/bin:/usr/bin")), "/usr/local/bin:/usr/bin:/opt/homebrew/bin");
         assert_eq!(search_path(None), "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin");
         assert_eq!(search_path(Some("")), search_path(None));
+    }
+
+    #[test]
+    fn git_runs_behind_the_namespace_prefix_only_while_the_scope_lives() {
+        let program = |command: &Command| command.get_program().to_string_lossy().into_owned();
+        let arguments = |command: &Command| command.get_args().map(|argument| argument.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!(program(&git_command()), "git");
+        {
+            let _outer = in_namespace(vec!["nsenter".into(), "-t".into(), "7".into(), "--".into()]);
+            let command = git_command();
+            assert_eq!(program(&command), "nsenter");
+            assert_eq!(arguments(&command), ["-t", "7", "--", "git"]);
+            {
+                let _inner = in_namespace(vec!["env".into()]);
+                assert_eq!(program(&git_command()), "env");
+            }
+            assert_eq!(program(&git_command()), "nsenter");
+        }
+        assert_eq!(program(&git_command()), "git");
+        // Other threads are never behind it.
+        let _scope = in_namespace(vec!["env".into()]);
+        assert_eq!(std::thread::spawn(move || git_command().get_program().to_string_lossy().into_owned()).join().unwrap(), "git");
+    }
+
+    #[test]
+    fn a_prefix_that_runs_the_program_still_gets_git_run() {
+        // `env` stands in for nsenter: it runs what follows.
+        let _scope = in_namespace(vec!["env".into(), "FROM_SCOPE=1".into()]);
+        assert!(git(None, &["--version"]).unwrap().starts_with("git version"));
     }
 
     #[test]

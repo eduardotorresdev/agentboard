@@ -22,6 +22,7 @@ use crate::file_tree::FileTreeRecord;
 use crate::image_card::ImageRecord;
 use crate::image_group::ImageGroup;
 use crate::post_it::PostItRecord;
+use crate::project_network::{NetworkStatus, ProjectNetwork, VpnProfile, VpnSecret};
 use crate::process_inspector::RunnerStats;
 use crate::sketch::SketchItem;
 
@@ -254,7 +255,10 @@ pub enum BoardEvent {
 }
 
 /// The arguments of an intent: each intent reads the ones it needs.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+///
+/// `Debug` is written by hand: it redacts the secrets (`vpn_secret`, `appStoreKey`), so no log,
+/// panic message or failed assertion carries them.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IntentArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -340,6 +344,39 @@ pub struct IntentArgs {
     /// app reads the Keychain, so the core never runs a tool an agent could also run to read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_store_key: Option<AppStoreKey>,
+    // Project network (docs/project-network.md). Their keys are snake_case on the wire, unlike the camelCase ones above.
+    /// The project's network, sent with every `worktree.*` and `git.*` intent about it; `network.set`'s payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<ProjectNetwork>,
+    /// `network.profile.set`: the profile, without its secret.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "vpn_profile")]
+    pub vpn_profile: Option<VpnProfile>,
+    /// `network.profile.set`: its secret, kept in the host's secret store and never echoed or logged.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "vpn_secret")]
+    pub vpn_secret: Option<VpnSecret>,
+    /// `network.profile.remove`: the profile's id.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "profile_id")]
+    pub profile_id: Option<String>,
+}
+
+/// Every field, as the derive would, except the secrets: a key or password shows as `(redacted)`.
+impl std::fmt::Debug for IntentArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut fields = match serde_json::to_value(self) {
+            Ok(serde_json::Value::Object(fields)) => fields,
+            _ => serde_json::Map::new(),
+        };
+        for secret in ["vpn_secret", "appStoreKey"] {
+            if let Some(value) = fields.get_mut(secret) {
+                *value = serde_json::Value::String("(redacted)".into());
+            }
+        }
+        let mut shown = f.debug_struct("IntentArgs");
+        for (name, value) in &fields {
+            shown.field(name, &format_args!("{value}"));
+        }
+        shown.finish()
+    }
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -405,6 +442,9 @@ pub struct IntentEntry {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IntentResult {
+    /// `network.status`: every project network on this host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub networks: Option<Vec<NetworkStatus>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

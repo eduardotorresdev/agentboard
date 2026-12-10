@@ -29,6 +29,11 @@ pub const USAGE: &str = "usage: agentboard <command>
   core [--socket <path>] [--socket-path]
   core --restart [--socket <path>]  exec the running core's binary in place, its programs kept (no service manager)
   core --take-over [--socket <path>]  replace the Swift core running there, its programs kept
+  network status                every project's network on this host, and where it is
+  network profile add <id> --name <name> --server <server> --protocol <protocol> [--user <user>] [--auth password|totp|cookie]
+                                save a VPN profile; the secret is read from stdin
+  network profile remove <id>   forget a VPN profile and its secret
+  network project <origin or folder> host|isolated|vpn:<profile id>  the network a project's git and agents run in
   update       install the latest release and restart the host in place (its programs keep running)
   data-folder  print where the host keeps its data
   version      the release installed here";
@@ -157,6 +162,8 @@ fn serve(socket_path: String, idle_timeout: f64) {
     if let Some(folder) = Path::new(&socket_path).parent() {
         let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(folder);
     }
+    // A board's tunnel to a runner's localhost reaches a project network's own loopback when the host's has nothing there.
+    let _ = host::LOOPBACK_FALLBACK.set(|port| orchestration::project_network::shared().dial_loopback(port));
     let mut server = CoreServer::<Orchestrator>::new(socket_path.as_str(), idle_timeout);
     server.on_log = Box::new(log);
     let started = match std::env::var(RESUME_VARIABLE) {
@@ -213,6 +220,11 @@ fn serve(socket_path: String, idle_timeout: f64) {
     log(&format!("listening on {socket_path}"));
     take_over::ready();
     server.run(orchestrator);
+    // `run` only returns when the core leaves for good (a restart in place execs instead, keeping
+    // the project networks' namespaces for the next one).
+    if data_folder::url().join("networks.db").exists() {
+        orchestration::project_network::shared().shutdown();
+    }
     log("exiting");
     let _ = std::fs::remove_file(&socket_path);
 }

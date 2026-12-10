@@ -7,8 +7,9 @@ use std::process::Command;
 
 use crate::config;
 
+// `passt`, `openconnect` and `iproute2`: a project's own network (docs/project-network.md).
 // `gh`: the vault signs it in, and `gh auth setup-git` makes git push with it.
-const PACKAGES: [&str; 8] = ["git", "curl", "ca-certificates", "build-essential", "unzip", "bubblewrap", "ffmpeg", "gh"];
+const PACKAGES: [&str; 11] = ["git", "curl", "ca-certificates", "build-essential", "unzip", "bubblewrap", "passt", "openconnect", "iproute2", "ffmpeg", "gh"];
 /// The catalog's agents and their install commands (`Sources/AgentRuntime/AgentProvider.swift`).
 /// The agent CLIs, and `uv`: many MCP servers start with `uvx`, as many do with `npx`.
 const AGENTS: [(&str, &str); 5] = [
@@ -274,7 +275,7 @@ mod tests {
     fn without_root_a_fresh_machine_gets_a_private_toolchain() {
         let steps = plan(&fresh());
         assert_eq!(names(&steps), ["system packages", "Docker", "docker group", "Tailscale", "worktree sandbox", "memory pressure", "micromamba", "git, curl, nodejs, gh", "browser libraries", "claude", "codex", "copilot", "agy", "uv", "Chromium", "~/.local/bin on PATH"]);
-        assert_eq!(*action(&steps, "system packages"), Action::NeedsRoot("sudo apt-get update && sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y git curl ca-certificates build-essential unzip bubblewrap ffmpeg gh".into()));
+        assert_eq!(*action(&steps, "system packages"), Action::NeedsRoot("sudo apt-get update && sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y git curl ca-certificates build-essential unzip bubblewrap passt openconnect iproute2 ffmpeg gh".into()));
         assert_eq!(*action(&steps, "Docker"), Action::NeedsRoot("curl -fsSL https://get.docker.com | sudo sh".into()));
         assert_eq!(*action(&steps, "docker group"), Action::NeedsRoot("sudo usermod -aG docker dev".into()));
         assert_eq!(*action(&steps, "Tailscale"), Action::NeedsRoot("(command -v tailscale >/dev/null || curl -fsSL https://tailscale.com/install.sh | sudo sh) && sudo tailscale up".into()));
@@ -310,7 +311,7 @@ mod tests {
     fn with_sudo_the_system_installs_what_it_can_and_node_stays_private() {
         let steps = plan(&Machine { root: true, ..fresh() });
         assert_eq!(names(&steps), ["system packages", "Docker", "docker group", "Tailscale", "worktree sandbox", "memory pressure", "micromamba", "nodejs", "browser libraries", "claude", "codex", "copilot", "agy", "uv", "Chromium", "~/.local/bin on PATH"]);
-        assert_eq!(*action(&steps, "system packages"), Action::Run("sudo -n apt-get update && sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y git curl ca-certificates build-essential unzip bubblewrap ffmpeg gh".into()));
+        assert_eq!(*action(&steps, "system packages"), Action::Run("sudo -n apt-get update && sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y git curl ca-certificates build-essential unzip bubblewrap passt openconnect iproute2 ffmpeg gh".into()));
         assert_eq!(*action(&steps, "Docker"), Action::Run("curl -fsSL https://get.docker.com | sudo -n sh".into()));
         assert_eq!(*action(&steps, "docker group"), Action::Run("sudo -n usermod -aG docker dev".into()));
         assert_eq!(*action(&steps, "browser libraries"), Action::Run("npx -y playwright install-deps chromium".into()));
@@ -322,7 +323,7 @@ mod tests {
         let asked = Machine { root: true, superuser: true, user: "root".into(), sudo_user: Some("dev".into()), programs: vec!["node"], ..fresh() };
         let steps = plan(&asked);
         assert_eq!(names(&steps), ["system packages", "Docker", "docker group", "Tailscale", "worktree sandbox", "memory pressure", "browser libraries"]);
-        assert_eq!(*action(&steps, "system packages"), Action::Run("apt-get update && env DEBIAN_FRONTEND=noninteractive apt-get install -y git curl ca-certificates build-essential unzip bubblewrap ffmpeg gh".into()));
+        assert_eq!(*action(&steps, "system packages"), Action::Run("apt-get update && env DEBIAN_FRONTEND=noninteractive apt-get install -y git curl ca-certificates build-essential unzip bubblewrap passt openconnect iproute2 ffmpeg gh".into()));
         assert_eq!(*action(&steps, "docker group"), Action::Run("usermod -aG docker dev".into()));
         assert_eq!(*action(&steps, "browser libraries"), Action::Run("npx -y playwright install-deps chromium".into()));
         // Node is the user's to install first.

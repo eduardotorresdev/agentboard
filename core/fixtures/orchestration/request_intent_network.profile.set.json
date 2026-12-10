@@ -1,0 +1,20 @@
+{
+  "intent" : {
+    "args" : {
+      "vpn_profile" : {
+        "auth" : "totp",
+        "id" : "work",
+        "name" : "Work",
+        "protocol" : "anyconnect",
+        "server" : "vpn.example.com",
+        "username" : "me"
+      },
+      "vpn_secret" : {
+        "secret" : "not-a-real-password",
+        "totp" : "JBSWY3DPEHPK3PXP"
+      }
+    },
+    "id" : "00000008-ABCD-4EF0-8A1B-000000000008",
+    "intent" : "network.profile.set"
+  }
+}

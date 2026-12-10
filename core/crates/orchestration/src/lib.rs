@@ -54,6 +54,7 @@ mod simulator_relay;
 mod mac_build;
 mod mac_build_relay;
 mod mac_build_source;
+pub mod network_intents;
 mod sandbox;
 mod sketch;
 mod transcript_context;

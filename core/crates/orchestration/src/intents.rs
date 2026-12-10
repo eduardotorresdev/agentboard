@@ -22,6 +22,12 @@ pub fn perform(intent: &str, args: &IntentArgs, home: &Path, data_folder: &Path)
 
 /// `perform`, telling `progress` the long steps (`worktree.create`'s clone and fetch) as they start.
 pub fn perform_with(intent: &str, args: &IntentArgs, home: &Path, data_folder: &Path, progress: &dyn Fn(IntentProgress)) -> Result<IntentResult, IntentError> {
+    if intent.starts_with("network.") {
+        return crate::network_intents::perform(&crate::network_intents::Live, intent, args, home);
+    }
+    // The project's network the intent carries is recorded first; git that reaches a remote runs
+    // in the project's namespace until `_namespace` drops (a core that can't says why: `invalid`).
+    let _namespace = crate::network_intents::prepare(&crate::network_intents::Live, intent, args, home, data_folder)?;
     match intent {
         "worktree.list" => {
             let Some(repository) = repository(args, home, false)? else {
@@ -49,6 +55,7 @@ pub fn perform_with(intent: &str, args: &IntentArgs, home: &Path, data_folder: &
                 return Err(invalid(format!("“{branch}” isn't a valid branch name.")));
             }
             let repository = find(args, home, true, progress)?.ok_or_else(|| invalid("The project isn't on this machine."))?;
+            crate::network_intents::note_clone(&crate::network_intents::Live, args, &repository);
             let is_clone = args.project.as_deref() != Some(&*text(&repository));
             if is_clone {
                 progress(IntentProgress { step: "fetching".into(), share: None, line: None });
@@ -389,7 +396,7 @@ pub fn status(worktree: &Path) -> IntentResult {
 /// `git.status`'s `files`: each changed file by its state (see `IntentResult::files`).
 pub fn file_states(worktree: &Path) -> std::collections::BTreeMap<String, String> {
     // Not `git()`: it trims, and the first line's leading space is part of its state.
-    let ran = std::process::Command::new("git").arg("-C").arg(worktree).args(["--no-optional-locks", "status", "--porcelain", "-uall"]).stdin(std::process::Stdio::null()).output();
+    let ran = crate::projects::git_command().arg("-C").arg(worktree).args(["--no-optional-locks", "status", "--porcelain", "-uall"]).stdin(std::process::Stdio::null()).output();
     let output = ran.ok().filter(|ran| ran.status.success()).map(|ran| String::from_utf8_lossy(&ran.stdout).into_owned()).unwrap_or_default();
     let mut states = std::collections::BTreeMap::new();
     for line in output.lines().filter(|line| line.chars().count() > 3) {
