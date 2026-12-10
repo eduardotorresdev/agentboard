@@ -45,6 +45,9 @@ struct NewWorktreeDialog: View {
                 // The full path, where the short form above leaves some out.
                 .help(draft.check?.fullPath ?? "")
                 if !remoteHosts.isEmpty { hostRow }
+                if needsLinuxHost {
+                    DialogError(message: L("This project has a network of its own, which needs a Linux host."))
+                }
                 if let created {
                     DialogError(message: L("The workspace was created, but git reported a problem: \(created.warning)"))
                 } else if let error = draft.error {
@@ -71,11 +74,15 @@ struct NewWorktreeDialog: View {
                 }
                 .buttonStyle(DialogButtonStyle(prominent: true))
                 .keyboardShortcut(.defaultAction)
-                .disabled(draft.trimmedName.isEmpty || draft.problem != nil || draft.isCreating || (hostID != nil && draft.core == nil))
+                .disabled(draft.trimmedName.isEmpty || draft.problem != nil || draft.isCreating || (hostID != nil && draft.core == nil) || needsLinuxHost)
             }
         }
         .animation(.smooth, value: draft.step)
         .task(id: hostID) { await reach(hostID) }
+        // A project with a network of its own can't be made here: its host is the first Linux one.
+        .onAppear {
+            if project.network.isOwn, hostID == nil, let linux = remoteHosts.first(where: { $0.online && isLinux($0) }) { hostID = linux.id }
+        }
         // Restarts on each keystroke and after a failure, so only the latest state is checked.
         .task(id: draft.revision) { await draft.validate() }
         .onAppear {
@@ -115,6 +122,14 @@ struct NewWorktreeDialog: View {
 
     private var remoteHosts: [Host] { hosts?.account.account == nil ? [] : hosts?.account.hosts ?? [] }
 
+    private func isLinux(_ host: Host) -> Bool { HostSystem(platform: host.platform) == .linux }
+
+    /// The project has a network of its own and the place picked (this Mac, or a host that isn't Linux) can't give it one.
+    private var needsLinuxHost: Bool {
+        guard project.network.isOwn else { return false }
+        return !(remoteHosts.first { $0.id == hostID }.map(isLinux) ?? false)
+    }
+
     /// Where the worktree goes: this Mac, or one of the account's hosts that is online.
     private var hostRow: some View {
         FormRow(label: L("Host"), message: hasOrigin
@@ -122,9 +137,10 @@ struct NewWorktreeDialog: View {
             : L("This project has no origin remote, so its workspaces can only be on this Mac.")) {
             Menu {
                 Button(L("This Mac")) { hostID = nil }
+                    .disabled(project.network.isOwn)
                 ForEach(remoteHosts) { host in
                     Button(host.online ? host.name : L("\(host.name) (offline)")) { hostID = host.id }
-                        .disabled(!host.online || !hasOrigin)
+                        .disabled(!host.online || !hasOrigin || (project.network.isOwn && !isLinux(host)))
                 }
             } label: {
                 HStack(spacing: 8) {

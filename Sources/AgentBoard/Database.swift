@@ -8,6 +8,8 @@ struct Project: Identifiable, Hashable {
     let id: Int64
     var name: String
     var path: String
+    /// How the project reaches the network on Linux hosts (see docs/project-network.md).
+    var network: ProjectNetwork = .host
 }
 
 /// A separate set of projects whose agents sign in to Claude Code on their own (see
@@ -154,6 +156,15 @@ final class Database {
             CREATE TABLE IF NOT EXISTS loose_workspaces (
                 path TEXT PRIMARY KEY,
                 organization TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS vpn_profiles (
+                id TEXT PRIMARY KEY,
+                organization TEXT NOT NULL,
+                name TEXT NOT NULL,
+                server TEXT NOT NULL,
+                protocol TEXT NOT NULL,
+                username TEXT,
+                auth TEXT NOT NULL
             )
             """)
         if try !columns(of: "projects").contains("organization") {
@@ -189,6 +200,9 @@ final class Database {
         try addColumn("simulators", "host TEXT")
         // Where the user dragged a project in the sidebar; null (never moved) sorts after, by name.
         try addColumn("projects", "position INTEGER")
+        // The project's network on Linux hosts: "isolated" or "vpn" (with the profile's id); null is the host's own.
+        try addColumn("projects", "network TEXT")
+        try addColumn("projects", "vpn_profile TEXT")
         try recoverOldBoards(file: url)
     }
 
@@ -270,17 +284,87 @@ final class Database {
     deinit { sqlite3_close(db) }
 
     func projects(in organization: UUID) throws -> [Project] {
-        let stmt = try prepare("SELECT id, name, path FROM projects WHERE organization = ? ORDER BY position IS NULL, position, name COLLATE NOCASE")
+        let stmt = try prepare("SELECT id, name, path, network, vpn_profile FROM projects WHERE organization = ? ORDER BY position IS NULL, position, name COLLATE NOCASE")
         defer { sqlite3_finalize(stmt) }
         bind(stmt, 1, organization.uuidString)
+        return readProjects(stmt)
+    }
+
+    /// Every organization's projects that aren't on the host's network.
+    func projectsWithOwnNetwork() throws -> [Project] {
+        let stmt = try prepare("SELECT id, name, path, network, vpn_profile FROM projects WHERE network IS NOT NULL AND network != 'host' ORDER BY id")
+        defer { sqlite3_finalize(stmt) }
+        return readProjects(stmt)
+    }
+
+    private func readProjects(_ stmt: OpaquePointer?) -> [Project] {
         var result: [Project] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
+            let mode = sqlite3_column_text(stmt, 3).flatMap { ProjectNetwork.Mode(rawValue: String(cString: $0)) } ?? .host
+            let profile = sqlite3_column_text(stmt, 4).map { String(cString: $0) }
             result.append(Project(
                 id: sqlite3_column_int64(stmt, 0),
                 name: String(cString: sqlite3_column_text(stmt, 1)),
-                path: String(cString: sqlite3_column_text(stmt, 2))))
+                path: String(cString: sqlite3_column_text(stmt, 2)),
+                network: ProjectNetwork(mode: mode, profile: mode == .vpn ? profile : nil)))
         }
         return result
+    }
+
+    /// Keeps the project's network: `host` is stored as none.
+    func setProjectNetwork(_ network: ProjectNetwork, project: Int64) throws {
+        let stmt = try prepare("UPDATE projects SET network = ?, vpn_profile = ? WHERE id = ?")
+        defer { sqlite3_finalize(stmt) }
+        if network.mode == .host { sqlite3_bind_null(stmt, 1) } else { bind(stmt, 1, network.mode.rawValue) }
+        if network.mode == .vpn, let profile = network.profile { bind(stmt, 2, profile) } else { sqlite3_bind_null(stmt, 2) }
+        sqlite3_bind_int64(stmt, 3, project)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { throw error() }
+    }
+
+    /// Every organization's VPN profiles (without their secrets), by organization, oldest first.
+    func vpnProfiles() throws -> [UUID: [VpnProfile]] {
+        let stmt = try prepare("SELECT organization, id, name, server, protocol, username, auth FROM vpn_profiles ORDER BY rowid")
+        defer { sqlite3_finalize(stmt) }
+        var result: [UUID: [VpnProfile]] = [:]
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let organization = UUID(uuidString: String(cString: sqlite3_column_text(stmt, 0))) else { continue }
+            result[organization, default: []].append(VpnProfile(
+                id: String(cString: sqlite3_column_text(stmt, 1)),
+                name: String(cString: sqlite3_column_text(stmt, 2)),
+                server: String(cString: sqlite3_column_text(stmt, 3)),
+                protocolName: String(cString: sqlite3_column_text(stmt, 4)),
+                username: sqlite3_column_text(stmt, 5).map { String(cString: $0) },
+                auth: VpnProfile.Auth(rawValue: String(cString: sqlite3_column_text(stmt, 6))) ?? .password))
+        }
+        return result
+    }
+
+    /// Updates a profile where it is, or adds it to `organization`; its organization never changes.
+    func saveVpnProfile(_ profile: VpnProfile, organization: UUID) throws {
+        let stmt = try prepare("""
+            INSERT INTO vpn_profiles (id, organization, name, server, protocol, username, auth) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET name = excluded.name, server = excluded.server, protocol = excluded.protocol,
+                                          username = excluded.username, auth = excluded.auth
+            """)
+        defer { sqlite3_finalize(stmt) }
+        bind(stmt, 1, profile.id)
+        bind(stmt, 2, organization.uuidString)
+        bind(stmt, 3, profile.name)
+        bind(stmt, 4, profile.server)
+        bind(stmt, 5, profile.protocolName)
+        if let username = profile.username { bind(stmt, 6, username) } else { sqlite3_bind_null(stmt, 6) }
+        bind(stmt, 7, profile.auth.rawValue)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { throw error() }
+    }
+
+    /// Removes the profile; the projects that used it go back to the host's network.
+    func deleteVpnProfile(id: String) throws {
+        for sql in ["UPDATE projects SET network = NULL, vpn_profile = NULL WHERE vpn_profile = ?", "DELETE FROM vpn_profiles WHERE id = ?"] {
+            let stmt = try prepare(sql)
+            defer { sqlite3_finalize(stmt) }
+            bind(stmt, 1, id)
+            guard sqlite3_step(stmt) == SQLITE_DONE else { throw error() }
+        }
     }
 
     func insertProject(name: String, path: String, organization: UUID) throws {
@@ -419,7 +503,7 @@ final class Database {
     /// Removes the organization and its projects.
     func deleteOrganization(id: UUID) throws {
         for sql in ["DELETE FROM workspaces WHERE project IN (SELECT id FROM projects WHERE organization = ?)",
-                    "DELETE FROM loose_workspaces WHERE organization = ?",
+                    "DELETE FROM loose_workspaces WHERE organization = ?", "DELETE FROM vpn_profiles WHERE organization = ?",
                     "DELETE FROM projects WHERE organization = ?", "DELETE FROM organizations WHERE id = ?"] {
             let stmt = try prepare(sql)
             defer { sqlite3_finalize(stmt) }

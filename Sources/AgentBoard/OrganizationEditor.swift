@@ -40,6 +40,15 @@ struct OrganizationEditor: View {
                     Text(L("An image replaces the initial and color."))
                         .font(Theme.Font.caption).foregroundStyle(Theme.inkMuted)
                 }
+                VStack(alignment: .leading, spacing: 6) {
+                    Button(L("VPN Profiles…")) {
+                        store.networks.editingOrganization = id
+                        onDone()
+                    }
+                    Text(L("Sign-ins its projects can use to reach a private network on Linux hosts."))
+                        .font(Theme.Font.caption).foregroundStyle(Theme.inkMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if !organization.isDefault {
                     VStack(alignment: .leading, spacing: 6) {
                         Button(L("Remove Organization"), role: .destructive) {
