@@ -27,8 +27,11 @@ use super::system::{find_tool, now};
 /// What the script leaves in `state.json` for the core to read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct ScriptState {
-    /// `up` or `down`.
+    /// `down`, `connecting`, `needs_auth`, `up` or `failed` (the names of `NetworkState`): the
+    /// supervisor writes every transition, the script `up` and `down`.
     pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     pub since: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
@@ -160,9 +163,9 @@ pub(super) fn state_for(env: &HashMap<String, String>, at: i64) -> Option<Script
     match value(env, "reason")? {
         "connect" | "reconnect" => {
             let dns = ["INTERNAL_IP4_DNS", "INTERNAL_IP6_DNS"].iter().filter_map(|name| value(env, name)).flat_map(|list| list.split([' ', ',', '\t'])).filter(|server| !server.is_empty()).map(String::from).collect();
-            Some(ScriptState { state: "up".into(), since: at, address: value(env, "INTERNAL_IP4_ADDRESS").or_else(|| value(env, "INTERNAL_IP6_ADDRESS")).map(String::from), dns })
+            Some(ScriptState { state: "up".into(), error: None, since: at, address: value(env, "INTERNAL_IP4_ADDRESS").or_else(|| value(env, "INTERNAL_IP6_ADDRESS")).map(String::from), dns })
         }
-        "disconnect" => Some(ScriptState { state: "down".into(), since: at, address: None, dns: Vec::new() }),
+        "disconnect" => Some(ScriptState { state: "down".into(), error: None, since: at, address: None, dns: Vec::new() }),
         _ => None,
     }
 }
@@ -292,7 +295,7 @@ mod tests {
     #[test]
     fn state_follows_the_event() {
         let up = state_for(&environment(&[("reason", "connect"), ("INTERNAL_IP4_ADDRESS", "10.1.1.1"), ("INTERNAL_IP4_DNS", "10.0.0.1")]), 100).unwrap();
-        assert_eq!(up, ScriptState { state: "up".into(), since: 100, address: Some("10.1.1.1".into()), dns: vec!["10.0.0.1".into()] });
+        assert_eq!(up, ScriptState { state: "up".into(), error: None, since: 100, address: Some("10.1.1.1".into()), dns: vec!["10.0.0.1".into()] });
         assert_eq!(state_for(&environment(&[("reason", "disconnect")]), 5).unwrap().state, "down");
         assert_eq!(state_for(&environment(&[("reason", "pre-init")]), 5), None);
     }

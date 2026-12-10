@@ -76,6 +76,19 @@ pub enum NetworkState {
     Failed,
 }
 
+impl NetworkState {
+    /// The name in `state.json` and on the wire.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NetworkState::Down => "down",
+            NetworkState::Connecting => "connecting",
+            NetworkState::NeedsAuth => "needs_auth",
+            NetworkState::Up => "up",
+            NetworkState::Failed => "failed",
+        }
+    }
+}
+
 /// One project's network on this host, for `network.status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkStatus {
@@ -110,6 +123,9 @@ use sha2::{Digest, Sha256};
 use store::Store;
 use system::{find_tool, is_holder, is_named, now, read_pid, terminate, tool_or_name};
 
+/// How long `agentboard network-wait` keeps waiting for the project's VPN.
+const WAIT_PATIENCE: Duration = Duration::from_secs(120);
+
 /// The variable that tells a program of a namespace (and `openconnect`'s script) its folder; the
 /// holder carries it too, which is how a core finds its own holders again after a restart.
 const FOLDER_VARIABLE: &str = "AGENTBOARD_NETWORK_FOLDER";
@@ -133,6 +149,14 @@ impl Namespace {
         list.extend(["--dev-bind", "/", "/", "--proc", "/proc"].map(String::from));
         list.extend(self.etc_binds());
         list.push("--".to_string());
+        list
+    }
+
+    /// `enter`, then `<exe> network-wait <folder> --`: what a program of a `vpn` project starts
+    /// with, so it doesn't run before the tunnel is up. `bwrap ...` follows.
+    pub fn enter_when_up(&self, executable: &Path) -> Vec<String> {
+        let mut list = self.enter();
+        list.extend([executable.to_string_lossy().into_owned(), "network-wait".to_string(), self.folder.to_string_lossy().into_owned(), "--".to_string()]);
         list
     }
 
@@ -249,14 +273,35 @@ impl Shared {
     }
 
     fn report(&self, key: &str, epoch: u64, state: NetworkState, error: Option<String>) {
+        let mut current = false;
         if let Some(entry) = locked(&self.entries).get_mut(key).filter(|entry| entry.epoch == epoch) {
             if entry.state != state {
                 entry.state = state;
                 entry.since = now();
             }
-            entry.error = error;
+            entry.error = error.clone();
+            current = true;
+        }
+        if current {
+            self.write_state(&self.folder(key), state, error);
         }
         self.changed.notify_all();
+    }
+
+    /// Leaves the project's state in `state.json` (`{"state", "error"?, "since"}`) for programs
+    /// waiting on it and a core that restarts. Not rewritten when it already says so (the
+    /// script's `up` keeps the address and DNS it wrote); not made for a folder that is gone.
+    fn write_state(&self, folder: &Path, state: NetworkState, error: Option<String>) {
+        if !folder.is_dir() {
+            return;
+        }
+        let file = folder.join("state.json");
+        let before = std::fs::read(&file).ok().and_then(|bytes| serde_json::from_slice::<script::ScriptState>(&bytes).ok());
+        if before.is_some_and(|before| before.state == state.as_str() && before.error == error) {
+            return;
+        }
+        let text = serde_json::to_string(&script::ScriptState { state: state.as_str().to_string(), error, since: now(), address: None, dns: Vec::new() }).unwrap_or_default();
+        let _ = script::write_atomically(&file, &text);
     }
 
     fn set_openconnect(&self, key: &str, epoch: u64, pid: Option<u32>) {
@@ -340,6 +385,8 @@ impl Shared {
         entry.state = NetworkState::Connecting;
         entry.since = now();
         entry.error = None;
+        // Written now, not by the thread: a program that waits mustn't read the last life's `up`.
+        self.write_state(&self.folder(key), NetworkState::Connecting, None);
         let (shared, key, epoch) = (self.clone(), key.to_string(), entry.epoch);
         std::thread::spawn(move || tunnel::supervise(shared, key, epoch));
     }
@@ -358,6 +405,7 @@ impl Shared {
         }
         entry.error = Some(error.to_string());
         drop(entries);
+        self.write_state(&self.folder(key), NetworkState::Failed, Some(error.to_string()));
         self.changed.notify_all();
     }
 }
@@ -369,9 +417,13 @@ fn make_private_folder(folder: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Ends whatever of the namespace in `folder` still runs: `openconnect`, `pasta`, the holder,
-/// each only when the pid in its file is still that program.
+/// Ends whatever of the namespace in `folder` still runs: what is inside it (programs and
+/// servers a project left, which would keep the namespace alive), `openconnect`, `pasta`, the
+/// holder, each only when the pid in its file is still that program.
 fn stop_leftovers(folder: &Path) {
+    if let Some(holder) = read_pid(&folder.join("holder.pid")).filter(|&pid| is_holder(pid, folder)) {
+        system::terminate_all(&system::namespace_members(holder));
+    }
     if let Some(pid) = read_pid(&folder.join("openconnect.pid")).filter(|&pid| is_named(pid, "openconnect") && system::has_environment(pid, FOLDER_VARIABLE, &folder.to_string_lossy())) {
         terminate(pid);
     }
@@ -594,10 +646,15 @@ impl Networks {
         Some((row.key.clone(), row.network.clone()))
     }
 
-    /// The namespace of project `key`, started (and its tunnel up) if it isn't, waiting at most
-    /// `patience`. `Ok(None)` for `host`. An error says why it isn't up (sign-in needed, no
-    /// profile, the tunnel failed), as the user should read it.
-    pub fn ensure(&self, key: &str, patience: Duration) -> Result<Option<Namespace>, String> {
+    /// The namespace of project `key`, made (or found) and, for `vpn`, with its tunnel being
+    /// brought up by the supervisor: it does NOT wait for the tunnel (a sign-in may take long).
+    /// What runs in it must wait for `Up` first (`agentboard network-wait`). `Ok(None)` for
+    /// `host`. An error says why there is no namespace, as the user should read it.
+    pub fn start(&self, key: &str) -> Result<Option<Namespace>, String> {
+        Ok(self.begin(key)?.map(|(namespace, _)| namespace))
+    }
+
+    fn begin(&self, key: &str) -> Result<Option<(Namespace, NetworkMode)>, String> {
         let shared = &self.shared;
         let Some(row) = shared.store.row(key)? else { return Ok(None) };
         let mode = row.network.mode;
@@ -611,7 +668,6 @@ impl Networks {
         if changed {
             shared.stop(key);
         }
-        let deadline = Instant::now() + patience;
         let namespace = match shared.start_holder(key) {
             Ok(namespace) => namespace,
             Err(error) => {
@@ -621,12 +677,15 @@ impl Networks {
             }
         };
         if mode == NetworkMode::Isolated {
-            let mut entries = locked(&shared.entries);
-            let entry = entries.entry(key.to_string()).or_insert_with(|| shared.new_entry(NetworkState::Up));
-            entry.state = NetworkState::Up;
-            entry.error = None;
-            entry.network = Some(row.network.clone());
-            return Ok(Some(namespace));
+            {
+                let mut entries = locked(&shared.entries);
+                let entry = entries.entry(key.to_string()).or_insert_with(|| shared.new_entry(NetworkState::Up));
+                entry.state = NetworkState::Up;
+                entry.error = None;
+                entry.network = Some(row.network.clone());
+            }
+            shared.write_state(&namespace.folder, NetworkState::Up, None);
+            return Ok(Some((namespace, mode)));
         }
 
         // The tunnel of a namespace this core didn't start (it restarted in place) is gone with
@@ -642,6 +701,19 @@ impl Networks {
         if !entry.supervising && entry.state != NetworkState::NeedsAuth {
             shared.spawn_supervisor(key, entry);
         }
+        Ok(Some((namespace, mode)))
+    }
+
+    /// `start`, then waits for the tunnel, at most `patience`. An error says why it isn't up
+    /// (sign-in needed, no profile, the tunnel failed). Blocks: never on a core's main thread.
+    pub fn ensure(&self, key: &str, patience: Duration) -> Result<Option<Namespace>, String> {
+        let deadline = Instant::now() + patience;
+        let Some((namespace, mode)) = self.begin(key)? else { return Ok(None) };
+        if mode == NetworkMode::Isolated {
+            return Ok(Some(namespace));
+        }
+        let shared = &self.shared;
+        let mut entries = locked(&shared.entries);
         loop {
             let Some(entry) = entries.get(key) else { return Err("The project's network was taken down.".to_string()) };
             match entry.state {
@@ -696,7 +768,7 @@ impl Networks {
     /// helper inside the namespace (`agentboard network-connect <port>`) splices to the port.
     pub fn dial_loopback(&self, port: u16) -> Option<UnixStream> {
         let namespace = self.running().into_iter().find(|namespace| ["tcp", "tcp6"].iter().any(|table| std::fs::read_to_string(format!("/proc/{}/net/{table}", namespace.holder)).is_ok_and(|text| files::listens_on(&text, port))))?;
-        let executable = std::env::current_exe().ok()?;
+        let executable = system::helper_executable().ok()?;
         let (ours, theirs) = UnixStream::pair().ok()?;
         let input: std::os::fd::OwnedFd = theirs.try_clone().ok()?.into();
         let output: std::os::fd::OwnedFd = theirs.into();
@@ -726,6 +798,73 @@ impl Networks {
 /// routes (kill switch, tailnet through `eth0`) and DNS files. Returns the exit status.
 pub fn script_main() -> i32 {
     script::run()
+}
+
+/// The `agentboard` program the namespace's helpers run (`network-script`, `network-connect`,
+/// `network-wait`): this process's, or the one `AGENTBOARD_EXE` names (in a test, the test
+/// binary is not it).
+pub fn helper_executable() -> Result<PathBuf, String> {
+    system::helper_executable()
+}
+
+/// What `state.json` says, for `agentboard network-wait`.
+#[derive(Debug, PartialEq, Eq)]
+enum Waiting {
+    Go,
+    Wait,
+    Refused(String),
+}
+
+fn read_waiting(folder: &Path) -> Waiting {
+    let Some(state) = std::fs::read(folder.join("state.json")).ok().and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok()) else { return Waiting::Wait };
+    let error = state.get("error").and_then(|error| error.as_str()).filter(|error| !error.is_empty());
+    match state.get("state").and_then(|state| state.as_str()) {
+        Some("up") => Waiting::Go,
+        Some("needs_auth") => Waiting::Refused(error.unwrap_or("The project's VPN needs you to sign in.").to_string()),
+        Some("failed") => Waiting::Refused(error.unwrap_or("The project's VPN failed.").to_string()),
+        _ => Waiting::Wait,
+    }
+}
+
+/// Polls `folder`'s `state.json` every `poll` until the network is `up` (`Ok`), refused (`Err`
+/// with the reason) or `patience` is over. `waiting` is called once, when the wait begins.
+fn wait_until_up(folder: &Path, patience: Duration, poll: Duration, waiting: impl FnOnce()) -> Result<(), String> {
+    let deadline = Instant::now() + patience;
+    let mut waiting = Some(waiting);
+    loop {
+        match read_waiting(folder) {
+            Waiting::Go => return Ok(()),
+            Waiting::Refused(reason) => return Err(reason),
+            Waiting::Wait => {
+                if let Some(notify) = waiting.take() {
+                    notify();
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("The project's VPN isn't up yet after {} seconds.", patience.as_secs()));
+        }
+        std::thread::sleep(poll);
+    }
+}
+
+/// `agentboard network-wait <network folder> -- <command...>`: waits until the project's VPN is
+/// up (`state.json`), then becomes `command` (exec: it keeps the terminal and the pid). Exits 1
+/// with the reason when the sign-in is needed, the tunnel failed or 120 seconds passed.
+pub fn wait_main(arguments: &[String]) -> i32 {
+    use std::os::unix::process::CommandExt;
+    let (Some(folder), Some(command)) = (arguments.first(), arguments.get(2..).filter(|rest| !rest.is_empty() && arguments.get(1).map(String::as_str) == Some("--"))) else {
+        eprintln!("usage: agentboard network-wait <network folder> -- <command...>");
+        return 2;
+    };
+    let waited = wait_until_up(Path::new(folder), WAIT_PATIENCE, Duration::from_millis(250), || eprintln!("Waiting for the project's VPN…"));
+    if let Err(reason) = waited {
+        eprintln!("{reason}");
+        return 1;
+    }
+    let error = std::process::Command::new(&command[0]).args(&command[1..]).exec();
+    eprintln!("agentboard network-wait: couldn't run {}: {error}", command[0]);
+    127
 }
 
 /// `agentboard network-connect <port>`: inside a namespace, connects to `127.0.0.1:<port>` and
@@ -853,6 +992,129 @@ mod tests {
         assert!(!system::is_running(namespace.holder));
         let _ = std::fs::remove_dir_all(folder);
     }
+
+    #[test]
+    fn waiting_follows_state_json() {
+        let folder = std::env::temp_dir().join(format!("pn-wait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let write = |text: &str| std::fs::write(folder.join("state.json"), text).unwrap();
+        assert_eq!(read_waiting(&folder), Waiting::Wait, "no file yet");
+        for text in [r#"{"state":"connecting","since":1}"#, r#"{"state":"down","since":1}"#, "half a fi"] {
+            write(text);
+            assert_eq!(read_waiting(&folder), Waiting::Wait, "{text}");
+        }
+        write(r#"{"state":"up","since":1,"address":"10.0.0.2"}"#);
+        assert_eq!(read_waiting(&folder), Waiting::Go);
+        write(r#"{"state":"needs_auth","error":"The profile has no password.","since":1}"#);
+        assert_eq!(read_waiting(&folder), Waiting::Refused("The profile has no password.".into()));
+        write(r#"{"state":"failed","since":1}"#);
+        assert!(matches!(read_waiting(&folder), Waiting::Refused(_)));
+
+        // The wait ends when the state flips, says so once, and gives up after its patience.
+        write(r#"{"state":"connecting","since":1}"#);
+        let flipper = {
+            let folder = folder.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                std::fs::write(folder.join("state.json"), r#"{"state":"up","since":2}"#).unwrap();
+            })
+        };
+        let told = std::cell::Cell::new(0);
+        assert_eq!(wait_until_up(&folder, Duration::from_secs(5), Duration::from_millis(20), || told.set(told.get() + 1)), Ok(()));
+        flipper.join().unwrap();
+        assert_eq!(told.get(), 1);
+        write(r#"{"state":"connecting","since":3}"#);
+        assert!(wait_until_up(&folder, Duration::from_millis(100), Duration::from_millis(20), || {}).unwrap_err().contains("isn't up yet"));
+        assert_eq!(wait_main(&["x".to_string()]), 2);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn a_vpn_programs_prefix_waits_for_the_tunnel_first() {
+        let list = namespace().enter_when_up(Path::new("/opt/agentboard"));
+        assert_eq!(&list[list.len() - 4..], ["/opt/agentboard", "network-wait", "/data/networks/abcd", "--"]);
+        assert!(list[0].ends_with("nsenter") && list.contains(&"--preserve-credentials".to_string()));
+    }
+
+    /// The `agentboard` the helpers run in the smoke tests (`cargo build -p agentboard` first):
+    /// `AGENTBOARD_EXE`, else this workspace's debug build.
+    fn built_agentboard() -> PathBuf {
+        let path = std::env::var_os("AGENTBOARD_EXE").map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/agentboard"));
+        let path = std::fs::canonicalize(&path).unwrap_or_else(|error| panic!("build it with `cargo build -p agentboard`: {}: {error}", path.display()));
+        std::env::set_var("AGENTBOARD_EXE", &path);
+        path
+    }
+
+    /// Run by hand as a regular user (see `smoke_isolated`), after `cargo build -p agentboard`:
+    /// `cargo test -p orchestration --lib smoke_dial_loopback -- --ignored`.
+    #[test]
+    #[ignore]
+    fn smoke_dial_loopback_reaches_a_listener_inside_the_namespace() {
+        use std::io::Write as _;
+        built_agentboard();
+        let folder = std::env::temp_dir().join(format!("pn-dial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let networks = Networks::new(&folder);
+        networks.set_project("smoke/dial", None, ProjectNetwork { mode: NetworkMode::Isolated, profile: None }).unwrap();
+        let namespace = networks.ensure("smoke/dial", Duration::from_secs(10)).unwrap().unwrap();
+        let mut command = namespace.prefix();
+        command.extend(["sh", "-c", "python3 -m http.server 18432 --bind 127.0.0.1 >/dev/null 2>&1 & echo $!"].map(String::from));
+        let output = std::process::Command::new(&command[0]).args(&command[1..]).stdin(std::process::Stdio::null()).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let server: u32 = String::from_utf8_lossy(&output.stdout).trim().parse().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut stream = loop {
+            if let Some(stream) = networks.dial_loopback(18432) {
+                break stream;
+            }
+            assert!(Instant::now() < deadline, "nothing listens on the namespace's 18432");
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        stream.write_all(b"GET / HTTP/1.0\r\n\r\n").unwrap();
+        let mut reply = String::new();
+        let _ = stream.read_to_string(&mut reply);
+        assert!(reply.starts_with("HTTP/1.0 200"), "{reply:?}");
+        // The leftover server dies with the namespace, which would otherwise outlive its holder.
+        assert!(system::is_running(server));
+        networks.shutdown();
+        assert!(!system::is_running(namespace.holder));
+        assert!(!system::is_running(server), "a server left in the namespace is ended with it");
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// `agentboard network-wait` waits on `state.json` and then becomes the command. Run by
+    /// hand after `cargo build -p agentboard`: `cargo test -p orchestration --lib smoke_network_wait -- --ignored`.
+    #[test]
+    #[ignore]
+    fn smoke_network_wait_runs_the_command_once_the_state_is_up() {
+        let executable = built_agentboard();
+        let folder = std::env::temp_dir().join(format!("pn-waiter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let state = |text: &str| std::fs::write(folder.join("state.json"), text).unwrap();
+        let spawn = || {
+            std::process::Command::new(&executable).arg("network-wait").arg(&folder).args(["--", "sh", "-c", "echo ran as $$"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap()
+        };
+        // connecting, then up: the command runs (as the waiter's own pid: exec).
+        state(r#"{"state":"connecting","since":1}"#);
+        let child = spawn();
+        let pid = child.id();
+        std::thread::sleep(Duration::from_millis(700));
+        state(r#"{"state":"up","since":2}"#);
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), format!("ran as {pid}"));
+        assert_eq!(String::from_utf8_lossy(&output.stderr).matches("Waiting for the project's VPN…").count(), 1, "{}", String::from_utf8_lossy(&output.stderr));
+        // needs_auth: the error is printed and the command never runs.
+        state(r#"{"state":"needs_auth","error":"The VPN profile Office has no password.","since":3}"#);
+        let output = spawn().wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty() && String::from_utf8_lossy(&output.stderr).contains("has no password"));
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
 
     #[test]
     fn a_worktrees_git_file_leads_to_its_clone() {

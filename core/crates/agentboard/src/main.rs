@@ -41,7 +41,9 @@ fn main() {
                 std::process::exit(2);
             }
         },
-        Some("network") => network::main(&arguments[1..]),
+        // Between a project's `nsenter` and its sandbox: runs the command once the project's VPN is up.
+        Some("network-wait") => std::process::exit(orchestration::project_network::wait_main(&arguments[1..])),
+        Some("network") =>network::main(&arguments[1..]),
         _ => {
             eprintln!("{}", core::USAGE);
             std::process::exit(2);

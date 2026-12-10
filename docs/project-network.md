@@ -221,9 +221,15 @@ nsenter -t H -U -n --preserve-credentials \
   addresses (resolved on the host, passed with `--resolve`) and the tailnet ranges
   (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) are routed through `eth0`'s gateway. `openconnect
   --script '<agentboard> network-script' --non-inter --passwd-on-stdin` (or `--cookie-on-stdin`;
-  `--token-mode=totp --token-secret=base32:<seed>`) sets `tun0`, the default route through it,
+  `--token-mode=totp --token-secret=@<namespace folder>/token`, a 0600 file holding `base32:<seed>`, so the seed is not in the command line) sets `tun0`, the default route through it,
   split routes when the server sends them, and the DNS files. A tunnel that drops is restarted
   with backoff (1 s doubling to 60 s); a sign-in failure stops and goes `needs_auth`.
+- The supervisor writes `state.json` (`{"state", "error"?, "since"}`) on every transition. Starting
+  a program (`sandbox::wrap`) never waits for a VPN: it starts the network (`Networks::start`) and
+  the launch is `nsenter ... -- agentboard network-wait <folder> -- bwrap ...`, which polls
+  `state.json` (250 ms), execs the program once `up`, exits 1 with the error on `needs_auth` or
+  `failed`, and gives up after 120 s. `isolated` needs no waiter. Stopping a namespace also ends
+  the processes still inside it (same net namespace, or descended from the holder).
 - Holders, pasta and openconnect live in cgroup leaves of their own like other programs; a core
   restarting in place keeps them (they are not its threads' children that die with it).
 

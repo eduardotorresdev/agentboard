@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, ToSocketAddrs};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -117,9 +118,16 @@ fn clean_seed(seed: &str) -> Result<String, String> {
     Ok(seed)
 }
 
+/// What goes into the 0600 file `--token-secret=@<file>` reads: the seed, so it never shows in
+/// a command line (`/proc/<pid>/cmdline` is readable by the user's other processes).
+pub(super) fn token_file_text(secret: &VpnSecret) -> Result<String, String> {
+    Ok(format!("base32:{}", clean_seed(secret.totp.as_deref().unwrap_or_default())?))
+}
+
 /// `openconnect`'s arguments and what goes to its stdin (a line: the password or the cookie).
-/// `resolved` is the server's address looked up on the host, given with `--resolve`.
-pub(super) fn openconnect_arguments(profile: &VpnProfile, secret: &VpnSecret, resolved: &[IpAddr], executable: &str) -> Result<(Vec<String>, String), String> {
+/// `resolved` is the server's address looked up on the host, given with `--resolve`. For `totp`,
+/// the seed is in `token_file` (see `token_file_text`), which the caller writes first.
+pub(super) fn openconnect_arguments(profile: &VpnProfile, secret: &VpnSecret, resolved: &[IpAddr], executable: &str, token_file: &Path) -> Result<(Vec<String>, String), String> {
     if let Some(missing) = missing_secret(profile, Some(secret)) {
         return Err(missing);
     }
@@ -138,7 +146,8 @@ pub(super) fn openconnect_arguments(profile: &VpnProfile, secret: &VpnSecret, re
         VpnAuth::Totp => {
             arguments.push("--passwd-on-stdin".into());
             arguments.push("--token-mode=totp".into());
-            arguments.push(format!("--token-secret=base32:{}", clean_seed(secret.totp.as_deref().unwrap_or_default())?));
+            token_file_text(secret)?;
+            arguments.push(format!("--token-secret=@{}", token_file.display()));
         }
         VpnAuth::Cookie => arguments.push("--cookie-on-stdin".into()),
     }
@@ -242,9 +251,14 @@ fn prepare(shared: &Shared, key: &str) -> Result<Ready, Preparation> {
         return Err(Preparation::NeedsAuth(missing));
     }
     let servers = resolve_server(&profile).map_err(Preparation::Failed)?;
-    let executable = std::env::current_exe().map_err(|error| Preparation::Failed(format!("Couldn't find the agentboard program: {error}")))?;
-    let (arguments, stdin) = openconnect_arguments(&profile, &secret.unwrap_or_default(), &servers, &executable.to_string_lossy()).map_err(Preparation::NeedsAuth)?;
+    let executable = system::helper_executable().map_err(Preparation::Failed)?;
     let namespace = shared.start_holder(key).map_err(Preparation::Failed)?;
+    let secret = secret.unwrap_or_default();
+    let token_file = namespace.folder.join("token");
+    let (arguments, stdin) = openconnect_arguments(&profile, &secret, &servers, &executable.to_string_lossy(), &token_file).map_err(Preparation::NeedsAuth)?;
+    if profile.auth == VpnAuth::Totp {
+        write_private(&token_file, &token_file_text(&secret).map_err(Preparation::NeedsAuth)?).map_err(|error| Preparation::Failed(format!("Couldn't write the one-time-code seed: {error}")))?;
+    }
     let gateways: Gateways = std::fs::read(namespace.folder.join("gateways.json")).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
     for command in routing_commands(&gateways, &servers) {
         // Adding a route can fail for a family the host doesn't have; deleting a default that is
@@ -252,6 +266,14 @@ fn prepare(shared: &Shared, key: &str) -> Result<Ready, Preparation> {
         let _ = namespace.run(&command);
     }
     Ok(Ready { namespace, arguments, stdin })
+}
+
+/// Writes `text` to `file`, readable by this user only from the first byte.
+fn write_private(file: &Path, text: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let _ = std::fs::remove_file(file);
+    let mut handle = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(file)?;
+    handle.write_all(text.as_bytes())
 }
 
 /// What `openconnect` printed last, to say why it ended.
@@ -278,7 +300,7 @@ fn attempt(shared: &Shared, key: &str, epoch: u64, kick: u64, ready: Ready) -> O
     let folder = &ready.namespace.folder;
     let state_file = folder.join("state.json");
     let started = system::now();
-    let _ = write_atomically(&state_file, &serde_json::to_string(&ScriptState { state: "down".into(), since: started, address: None, dns: Vec::new() }).unwrap_or_default());
+    shared.write_state(folder, NetworkState::Connecting, None);
 
     let mut command = Command::new(&ready.namespace.enter()[0]);
     command.args(&ready.namespace.enter()[1..]).arg(tool_or_name("openconnect")).args(&ready.arguments);
@@ -332,7 +354,8 @@ fn attempt(shared: &Shared, key: &str, epoch: u64, kick: u64, ready: Ready) -> O
     };
     shared.set_openconnect(key, epoch, None);
     let _ = std::fs::remove_file(folder.join("openconnect.pid"));
-    let _ = write_atomically(&state_file, &serde_json::to_string(&ScriptState { state: "down".into(), since: system::now(), address: None, dns: Vec::new() }).unwrap_or_default());
+    let _ = std::fs::remove_file(folder.join("token"));
+    shared.write_state(folder, NetworkState::Down, None);
     let _ = write_atomically(&folder.join("resolv.conf"), super::files::WAITING_RESOLV);
     outcome
 }
@@ -348,7 +371,7 @@ mod tests {
     #[test]
     fn password_profiles_read_the_password_from_stdin() {
         let secret = VpnSecret { secret: Some("hunter2".into()), totp: None };
-        let (arguments, stdin) = openconnect_arguments(&profile(VpnAuth::Password), &secret, &["203.0.113.9".parse().unwrap()], "/opt/agent board/agentboard").unwrap();
+        let (arguments, stdin) = openconnect_arguments(&profile(VpnAuth::Password), &secret, &["203.0.113.9".parse().unwrap()], "/opt/agent board/agentboard", Path::new("/data/token")).unwrap();
         assert_eq!(
             arguments,
             [
@@ -370,14 +393,16 @@ mod tests {
     #[test]
     fn totp_profiles_give_openconnect_the_seed() {
         let secret = VpnSecret { secret: Some("pw".into()), totp: Some("jbsw y3dp-ehpk 3pxp".into()) };
-        let (arguments, stdin) = openconnect_arguments(&profile(VpnAuth::Totp), &secret, &[], "/bin/agentboard").unwrap();
+        let (arguments, stdin) = openconnect_arguments(&profile(VpnAuth::Totp), &secret, &[], "/bin/agentboard", Path::new("/data/token")).unwrap();
         assert!(arguments.contains(&"--passwd-on-stdin".to_string()));
         assert!(arguments.contains(&"--token-mode=totp".to_string()));
-        assert!(arguments.contains(&"--token-secret=base32:JBSWY3DPEHPK3PXP".to_string()));
+        assert!(arguments.contains(&"--token-secret=@/data/token".to_string()));
+        assert!(!arguments.iter().any(|argument| argument.contains("JBSWY3DPEHPK3PXP")), "the seed stays out of the command line");
+        assert_eq!(token_file_text(&secret).unwrap(), "base32:JBSWY3DPEHPK3PXP");
         assert!(!arguments.iter().any(|argument| argument.starts_with("--resolve")), "nothing resolved, nothing pinned");
         assert_eq!(stdin, "pw\n");
         let bad = VpnSecret { secret: Some("pw".into()), totp: Some("not base32!".into()) };
-        assert!(openconnect_arguments(&profile(VpnAuth::Totp), &bad, &[], "/bin/agentboard").is_err());
+        assert!(openconnect_arguments(&profile(VpnAuth::Totp), &bad, &[], "/bin/agentboard", Path::new("/data/token")).is_err());
     }
 
     #[test]
@@ -385,7 +410,7 @@ mod tests {
         let mut cookie = profile(VpnAuth::Cookie);
         cookie.server = "198.51.100.4".into();
         cookie.username = None;
-        let (arguments, stdin) = openconnect_arguments(&cookie, &VpnSecret { secret: Some("COOKIE=1".into()), totp: None }, &["198.51.100.4".parse().unwrap()], "/bin/agentboard").unwrap();
+        let (arguments, stdin) = openconnect_arguments(&cookie, &VpnSecret { secret: Some("COOKIE=1".into()), totp: None }, &["198.51.100.4".parse().unwrap()], "/bin/agentboard", Path::new("/t")).unwrap();
         assert!(arguments.contains(&"--cookie-on-stdin".to_string()));
         assert!(!arguments.contains(&"--user".to_string()) && !arguments.iter().any(|argument| argument.starts_with("--resolve")));
         assert_eq!(arguments.last().unwrap(), "198.51.100.4");
@@ -394,7 +419,7 @@ mod tests {
 
     #[test]
     fn a_missing_secret_says_what_is_missing() {
-        assert!(openconnect_arguments(&profile(VpnAuth::Password), &VpnSecret::default(), &[], "/bin/a").unwrap_err().contains("no password"));
+        assert!(openconnect_arguments(&profile(VpnAuth::Password), &VpnSecret::default(), &[], "/bin/a", Path::new("/t")).unwrap_err().contains("no password"));
         assert!(missing_secret(&profile(VpnAuth::Totp), Some(&VpnSecret { secret: Some("pw".into()), totp: None })).unwrap().contains("seed"));
         assert!(missing_secret(&profile(VpnAuth::Cookie), None).unwrap().contains("cookie"));
         assert_eq!(missing_secret(&profile(VpnAuth::Password), Some(&VpnSecret { secret: Some("x".into()), totp: None })), None);

@@ -64,9 +64,9 @@ pub(super) fn is_holder(pid: u32, folder: &Path) -> bool {
     is_running(pid) && program_name(&line) == "sleep" && line.get(1).map(String::as_str) == Some("infinity") && has_environment(pid, super::FOLDER_VARIABLE, &folder.to_string_lossy())
 }
 
-/// Whether `pid` is a process named `name` (`pasta`, `openconnect`).
+/// Whether `pid` is a process named `name` (`pasta`, `openconnect`; pasta may add its CPU variant, `pasta.avx2`).
 pub(super) fn is_named(pid: u32, name: &str) -> bool {
-    is_running(pid) && std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|comm| comm.trim() == name)
+    is_running(pid) && std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|comm| comm.trim() == name || comm.trim().strip_prefix(name).is_some_and(|rest| rest.starts_with('.')))
 }
 
 pub(super) fn read_pid(file: &Path) -> Option<u32> {
@@ -95,6 +95,79 @@ fn reap(pid: u32) {
     let mut status = 0;
     // SAFETY: WNOHANG on a pid that may not be our child just fails with ECHILD.
     unsafe { libc::waitpid(pid as i32, &mut status, libc::WNOHANG) };
+}
+
+/// The pids that live in the network namespace of `holder`, besides it: its descendants and
+/// every process (of this user) whose `/proc/<pid>/ns/net` is the holder's. A server left
+/// listening inside keeps the namespace alive after the holder is gone, so these end with it.
+pub(super) fn namespace_members(holder: u32) -> Vec<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let Some(ours) = namespace_id("self", "net") else { return Vec::new() };
+    let Some(theirs) = namespace_id(&holder.to_string(), "net").filter(|id| *id != ours) else { return Vec::new() };
+    // SAFETY: getuid only reads.
+    let uid = unsafe { libc::getuid() };
+    let me = std::process::id();
+    let mut parents: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut members: Vec<u32> = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else { return Vec::new() };
+    for pid in entries.flatten().filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok()) {
+        if let Some(parent) = parent_of(pid) {
+            parents.insert(pid, parent);
+        }
+        if pid != holder && pid != me && std::fs::metadata(format!("/proc/{pid}")).is_ok_and(|meta| meta.uid() == uid) && namespace_id(&pid.to_string(), "net").as_deref() == Some(theirs.as_str()) {
+            members.push(pid);
+        }
+    }
+    // Descendants of the holder (they may have left the namespace, but were started by it).
+    let mut frontier = vec![holder];
+    while let Some(parent) = frontier.pop() {
+        for (&pid, _) in parents.iter().filter(|(_, &up)| up == parent) {
+            if pid != me && !members.contains(&pid) {
+                members.push(pid);
+                frontier.push(pid);
+            }
+        }
+    }
+    members
+}
+
+fn parent_of(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Ends all of `pids` together: asks, waits a little for the lot, insists on what is left.
+pub(super) fn terminate_all(pids: &[u32]) {
+    if pids.is_empty() {
+        return;
+    }
+    for &pid in pids {
+        // SAFETY: kill only signals the pid it is given.
+        unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        pids.iter().for_each(|&pid| reap(pid));
+        if !pids.iter().any(|&pid| is_running(pid)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for &pid in pids.iter().filter(|&&pid| is_running(pid)) {
+        // SAFETY: as above.
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    pids.iter().for_each(|&pid| reap(pid));
+}
+
+/// The program the namespace runs for its helpers (`network-script`, `network-connect`,
+/// `network-wait`): this one, or the one `AGENTBOARD_EXE` names (a test binary isn't it).
+pub(super) fn helper_executable() -> Result<PathBuf, String> {
+    if let Some(path) = std::env::var_os("AGENTBOARD_EXE").filter(|path| !path.is_empty()) {
+        return Ok(PathBuf::from(path));
+    }
+    std::env::current_exe().map_err(|error| format!("Couldn't find the agentboard program: {error}"))
 }
 
 /// The link of a process's namespace (`net:[4026531840]`), to tell whether two share one.
