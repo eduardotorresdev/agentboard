@@ -179,6 +179,8 @@ pub(super) fn namespace_id(pid: &str, kind: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    // `/proc` is Linux's: project networks run nowhere else.
+    #[cfg(target_os = "linux")]
     #[test]
     fn our_own_process_is_running_and_named() {
         let me = std::process::id();
