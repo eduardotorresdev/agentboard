@@ -37,7 +37,8 @@ pub struct VpnProfile {
     pub name: String,
     /// The VPN server, as `openconnect` takes it (`vpn.example.com`, `https://vpn.example.com/group`).
     pub server: String,
-    /// `openconnect --protocol`: `anyconnect`, `gp`, `pulse`, `nc`, `fortinet`, `array`, `f5`.
+    /// `openconnect --protocol`: `anyconnect`, `gp`, `pulse`, `nc`, `fortinet`, `array`, `f5`;
+    /// or `openvpn`, run with `openvpn` and the profile's imported `.ovpn` (`VpnSecret::config`).
     pub protocol: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
@@ -63,6 +64,9 @@ pub struct VpnSecret {
     /// For `totp`: the base32 seed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp: Option<String>,
+    /// For protocol `openvpn`: the imported `.ovpn` file's text (it may hold keys, so it is a secret).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<String>,
 }
 
 /// Where a project's network is: `down`, `connecting`, `needs_auth`, `up` or `failed`.
