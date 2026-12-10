@@ -225,6 +225,27 @@ nsenter -t H -U -n --preserve-credentials \
   `--token-mode=totp --token-secret=@<namespace folder>/token`, a 0600 file holding `base32:<seed>`, so the seed is not in the command line) sets `tun0`, the default route through it,
   split routes when the server sends them, and the DNS files. A tunnel that drops is restarted
   with backoff (1 s doubling to 60 s); a sign-in failure stops and goes `needs_auth`.
+- Retry policy (`tunnel::Schedule`, kept in the entry, not in the supervisor's thread): attempts
+  are spaced by a backoff of 1 s doubling to 60 s, and an attempt never starts before the
+  entry's `next_attempt_at`, whichever supervisor wants it. 5 attempts in a row that never came
+  up end in `failed` with the last error. A sign-in the server refuses is `needs_auth` and is
+  never retried. Only a changed profile or secret (`network.profile.set` with the same data is a
+  no-op) or a stop resets it. `ensure`/`start` on a `failed` network (a user action) allow one
+  more attempt, at most once per 60 s; on `needs_auth` only after the profile changed.
+  `ensure` returns the error of an attempt that ended instead of waiting out its patience.
+- VPN programs run with `LC_ALL=C LANG=C LANGUAGE=` so their messages are English.
+- `protocol: openvpn` runs `openvpn` with the imported `.ovpn` (`VpnSecret::config`), written to
+  `<folder>/openvpn.conf` (0600; `remote` names replaced by addresses resolved on the host;
+  `daemon`, `up`, `plugin` and similar directives dropped) and `<folder>/auth` (0600, user and
+  password), both deleted when the attempt ends. Flags: `--dev tun0 --dev-type tun
+  --auth-user-pass --auth-nocache --script-security 2 --route-noexec --ifconfig-noexec
+  --up-restart --up/--down '<exe> network-script'`. The script reads openvpn's environment:
+  the default route goes through the tunnel only with a pushed `redirect-gateway`; otherwise
+  only the pushed routes do (kill switch). `AUTH_FAILED` is `needs_auth`. The profile's `server`
+  is only a label. `openvpn` is needed only for such profiles.
+- An `openconnect` failure that looks like a wrong protocol ("Failed to complete
+  authentication", XML or 404 answers) says: "Check the profile's protocol; for an OpenVPN
+  server, import its .ovpn."
 - The supervisor writes `state.json` (`{"state", "error"?, "since"}`) on every transition. Starting
   a program (`sandbox::wrap`) never waits for a VPN: it starts the network (`Networks::start`) and
   the launch is `nsenter ... -- agentboard network-wait <folder> -- bwrap ...`, which polls
