@@ -751,7 +751,7 @@ impl BoardView<'_> {
                 .filter(|board| Some(*board) != except && self.feeds.lock().unwrap().get(&board.number()).is_some_and(|feed| feed.wants_media))
                 .cloned().collect();
             for board in &wanting {
-                self.push_media(vec![record.value.file.clone()], board);
+                self.push_media(record.value.files().map(str::to_string).collect(), board);
             }
         }
         let data = event.encoded();
@@ -798,7 +798,7 @@ impl BoardView<'_> {
 
     /// Deletes a picture file no image uses any more: one file can back several cards.
     pub(crate) fn remove_image_file(&self, file: &str) {
-        if !self.images.iter().any(|image| image.file == file) {
+        if !self.images.iter().any(|image| image.files().any(|other| other == file)) {
             ImageFiles::remove(file, &self.data_folder);
         }
     }
@@ -1783,8 +1783,8 @@ impl Turn<'_> {
             return;
         }
         let image = image.clone();
-        if image.file != before.file {
-            self.remove_image_file(&before.file);
+        for file in before.files().filter(|file| !image.files().any(|kept| kept == *file)) {
+            self.remove_image_file(file);
         }
         self.save(|database| database.save_image(&image));
         let reshaped = image.pixel_size != before.pixel_size && self.image_group_of(id).is_some();
@@ -1806,11 +1806,13 @@ impl Turn<'_> {
 
     /// Forgets an image, its lines and its file.
     pub(crate) fn remove_image(&mut self, id: Uuid, sender: Option<&CoreBoard>) {
-        let Some(file) = self.image(id).map(|image| image.file.clone()) else { return };
+        let Some(files) = self.image(id).map(|image| image.files().map(str::to_string).collect::<Vec<_>>()) else { return };
         self.disconnect_element(id);
         self.images.retain(|image| image.id != id);
         self.save(|database| database.delete_image(id));
-        self.remove_image_file(&file);
+        for file in &files {
+            self.remove_image_file(file);
+        }
         self.broadcast(&BoardEvent::ImageRemoved(only(id)), sender);
         self.image_left_board(id);
     }

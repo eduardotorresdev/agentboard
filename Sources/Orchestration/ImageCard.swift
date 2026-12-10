@@ -25,12 +25,29 @@ public struct ImageRecord: Identifiable, Hashable, Codable, Sendable {
     /// Seconds of video when the card plays one (see `ImageFiles.storeVideo`). A build that
     /// predates videos may have saved the card without it, so `isVideo` reads the file instead.
     public var duration: Double?
+    /// The pictures stacked under the top one, in the order the gallery shows them after it: a
+    /// card with any is a gallery. Only pictures stack, never videos.
+    public var stack: [Picture]?
+
+    /// One picture of a gallery.
+    public struct Picture: Hashable, Codable, Sendable {
+        public var file: String
+        public var pixelSize: CGSize
+
+        public init(file: String, pixelSize: CGSize) {
+            self.file = file
+            self.pixelSize = pixelSize
+        }
+    }
+
+    /// Every picture, the top one first: the gallery's slides in order.
+    public var pictures: [Picture] { [Picture(file: file, pixelSize: pixelSize)] + (stack ?? []) }
 
     /// Whether the stored file is a video: told by its extension, which the store chose.
     public var isVideo: Bool { ImageFiles.videoExtensions.contains((file as NSString).pathExtension.lowercased()) }
 
     public init(id: UUID, worktree: String, name: String, frame: CGRect, file: String, pixelSize: CGSize,
-                organization: UUID? = nil, duration: Double? = nil) {
+                organization: UUID? = nil, duration: Double? = nil, stack: [Picture]? = nil) {
         self.id = id
         self.worktree = worktree
         self.name = name
@@ -39,6 +56,7 @@ public struct ImageRecord: Identifiable, Hashable, Codable, Sendable {
         self.pixelSize = pixelSize
         self.organization = organization
         self.duration = duration
+        self.stack = stack
     }
 
     public var organizationID: UUID { organization ?? OrganizationHome.defaultID }

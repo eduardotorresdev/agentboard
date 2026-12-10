@@ -81,6 +81,7 @@ fn image() -> ImageRecord {
         pixel_size: Size::new(1280.0, 720.0),
         organization: Some(id(8)),
         duration: None,
+        stack: Vec::new(),
     }
 }
 
@@ -94,6 +95,7 @@ fn video() -> ImageRecord {
         pixel_size: Size::new(1920.0, 1080.0),
         organization: None,
         duration: Some(12.25),
+        stack: Vec::new(),
     }
 }
 

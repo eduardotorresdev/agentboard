@@ -987,3 +987,13 @@
 "Every message leaves this card. This can't be undone." = "Todas as mensagens saem deste cartão. Isso não pode ser desfeito.";
 "Message everyone, or @ to name one" = "Mensagem para todos, ou @ para marcar um";
 "Sends the message to this agent only." = "Envia a mensagem só para este agente.";
+
+/* Gallery */
+"%lld pictures" = "%lld fotos";
+"%lld of %lld" = "%lld de %lld";
+"Closes the gallery. Esc does too." = "Fecha a galeria. Esc também fecha.";
+"Previous picture (←)" = "Foto anterior (←)";
+"Next picture (→)" = "Próxima foto (→)";
+"Picture %lld" = "Foto %lld";
+"Mark areas on any picture; Send delivers them all at once." = "Marque áreas em qualquer foto; Enviar entrega todas de uma vez.";
+"Send delivers %lld marks on %lld pictures to %@ in one message." = "Enviar entrega %lld marcações em %lld fotos para %@ numa mensagem só.";

@@ -143,6 +143,8 @@ impl CardDatabase {
         database.migrate_notes_blocks()?;
         // Videos share the images table; a picture has no duration.
         database.add_columns("images", "duration", "ALTER TABLE images ADD COLUMN duration REAL")?;
+        // A gallery's pictures under the top one, as JSON.
+        database.add_columns("images", "stack", "ALTER TABLE images ADD COLUMN stack TEXT")?;
         database.add_columns("agents", "name", "ALTER TABLE agents ADD COLUMN name TEXT")?;
         // Runner cards: what they run, where, and the agent that started them.
         database.add_columns("agents", "command", "ALTER TABLE agents ADD COLUMN command TEXT; ALTER TABLE agents ADD COLUMN directory TEXT; ALTER TABLE agents ADD COLUMN owner TEXT")?;
@@ -404,7 +406,7 @@ impl CardDatabase {
 
     /// Images, in the order they were added.
     pub fn images(&self) -> Result<Vec<ImageRecord>> {
-        self.rows("SELECT id, worktree, name, x, y, width, height, file, pixel_width, pixel_height, organization, duration FROM images ORDER BY rowid", |row| {
+        self.rows("SELECT id, worktree, name, x, y, width, height, file, pixel_width, pixel_height, organization, duration, stack FROM images ORDER BY rowid", |row| {
             Some(ImageRecord {
                 id: uuid(row, 0)?,
                 worktree: text(row, 1)?,
@@ -414,14 +416,15 @@ impl CardDatabase {
                 pixel_size: Size::new(real(row, 8).unwrap_or(0.0), real(row, 9).unwrap_or(0.0)),
                 organization: uuid(row, 10),
                 duration: real(row, 11),
+                stack: text(row, 12).and_then(|stack| serde_json::from_str(&stack).ok()).unwrap_or_default(),
             })
         })
     }
 
     pub fn save_image(&self, image: &ImageRecord) -> Result<()> {
         self.db.execute(
-            "INSERT OR REPLACE INTO images (id, worktree, name, x, y, width, height, file, pixel_width, pixel_height, organization, duration)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO images (id, worktree, name, x, y, width, height, file, pixel_width, pixel_height, organization, duration, stack)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 image.id.to_string(),
                 image.worktree,
@@ -435,6 +438,7 @@ impl CardDatabase {
                 image.pixel_size.height,
                 image.organization.map(|organization| organization.to_string()),
                 image.duration,
+                (!image.stack.is_empty()).then(|| serde_json::to_string(&image.stack).unwrap_or_default()),
             ],
         )?;
         Ok(())

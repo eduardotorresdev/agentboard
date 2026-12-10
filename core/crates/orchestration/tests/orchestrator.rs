@@ -1015,7 +1015,7 @@ fn the_tools_are_listed_with_their_instructions() {
     let tools = rpc("tools/list")["tools"].clone();
     let names: Vec<&str> = tools.as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
     let expected = "list_peers list_foreign_agents send_message runner_start runner_list runner_logs runner_stop runner_restart runner_input runner_close postit_create postit_read postit_write postit_edit \
-                    image_create image_read image_replace image_resize image_remove video_create video_read video_replace video_resize video_remove browser_open browser_list browser_navigate browser_snapshot \
+                    image_create image_read image_replace image_resize image_remove image_add video_create video_read video_replace video_resize video_remove browser_open browser_list browser_navigate browser_snapshot \
                     browser_screenshot browser_click browser_type browser_press browser_scroll browser_evaluate browser_console browser_wait simulator_open simulator_list \
                     simulator_snapshot simulator_screenshot simulator_tap simulator_swipe simulator_type simulator_press simulator_wait simulator_close mac_build mac_sign mac_build_status mac_build_cancel project_list project_create chat_send \
                     worktree_set_title host_list worktree_create worktree_remove app_store_upload app_store_submit agent_start agent_close agent_clear agent_compact terminal_open postit_remove browser_close element_remove element_connect element_disconnect \
@@ -1547,6 +1547,36 @@ fn agents_create_and_read_images() {
     assert_eq!((core.images().len(), stored(&core).len(), core.lines().len()), (1, 1, 1));
 }
 
+/// Several pictures make one gallery card: created at once or stacked later, read one by one,
+/// refused whole when one file is, and every file goes with the card.
+#[test]
+fn agents_stack_pictures_into_a_gallery() {
+    let core = Core::new();
+    let a = agent("Ada", &core.folder);
+    let board = Board::open(&core);
+    board.add(&[&a]);
+    wait_until("the card", || core.card("Ada").is_some());
+    std::fs::write(core.folder.join("one.png"), png(800, 400)).unwrap();
+    std::fs::write(core.folder.join("two.png"), png(400, 800)).unwrap();
+    std::fs::write(core.folder.join("notes.txt"), "not a picture").unwrap();
+
+    assert_eq!(core.call("image_create", json!({"paths": ["one.png", "notes.txt"]}), a.id), (format!("{}/notes.txt isn't an image.", core.folder.display()), true));
+    assert!(stored(&core).is_empty(), "a refused gallery left a copy");
+    assert_eq!(core.call("image_create", json!({"paths": ["one.png", "two.png"], "name": "Flow"}), a.id), ("Added the gallery “Flow” of 2 pictures, connected to you.".to_string(), false));
+    let record = core.images().remove(0);
+    assert_eq!((record.pixel_size, record.stack.len(), record.stack[0].pixel_size), (connections::Size::new(800.0, 400.0), 1, connections::Size::new(400.0, 800.0)));
+
+    assert_eq!(core.call("image_add", json!({"paths": ["two.png", "one.png"]}), a.id), ("Stacked 2 pictures on “Flow”; it is a gallery of 4.".to_string(), false));
+    assert_eq!(stored(&core).len(), 4);
+    let read = core.call_result("image_read", json!({"picture": 2}), a.id);
+    assert_eq!(read["content"][0]["text"], "Flow, picture 2 of 4, 400×800 pixels.");
+    assert_eq!(core.call("image_read", json!({"picture": 5}), a.id), ("“Flow” has 4 pictures; `picture` is 1 to 4.".to_string(), true));
+    assert_eq!(core.call("video_read", json!({}), a.id).1, true);
+
+    core.call("image_remove", json!({}), a.id);
+    assert!(stored(&core).is_empty(), "a gallery's files stayed behind");
+}
+
 /// One line per connected image reaches an agent's context: when its session starts, then what
 /// was connected, replaced, renamed or disconnected since, but not what it did itself.
 #[test]
@@ -1644,7 +1674,7 @@ fn boards_add_and_remove_images() {
     let file = ImageFiles::store(&png(640, 480), &folder).unwrap();
     assert_eq!((file.pixel_size, file.duration), (connections::Size::new(640.0, 480.0), None));
     std::fs::write(folder.join("outside.png"), png(8, 8)).unwrap();
-    let record = |name: &str, file: &str| ImageRecord { id: Uuid::new(), worktree: folder.to_string_lossy().into_owned(), name: name.into(), frame: Rect::new(0.0, 0.0, 480.0, 392.0), file: file.into(), pixel_size: file_size(), organization: None, duration: None };
+    let record = |name: &str, file: &str| ImageRecord { id: Uuid::new(), worktree: folder.to_string_lossy().into_owned(), name: name.into(), frame: Rect::new(0.0, 0.0, 480.0, 392.0), file: file.into(), pixel_size: file_size(), organization: None, duration: None, stack: Vec::new() };
     fn file_size() -> connections::Size {
         connections::Size::new(640.0, 480.0)
     }

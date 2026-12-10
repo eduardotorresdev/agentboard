@@ -50,6 +50,8 @@ final class AgentStore {
     @ObservationIgnored var sendingMedia: Set<String> = []
     /// The user's unsent annotations, by image.
     @ObservationIgnored var imageMarks: [UUID: ImageMarks] = [:]
+    /// The same for a gallery's pictures under the top one, by image and place.
+    @ObservationIgnored var slideMarks: [String: ImageMarks] = [:]
     /// The agent annotations were last sent to: the one offered next time.
     var lastMarkedAgent: UUID?
     /// A card's note or waiting changed; its picture didn't.
@@ -551,6 +553,7 @@ final class AgentStore {
         case .imageRemoved(let id):
             forgetHostMedia(of: id)
             imageMarks[id] = nil
+            slideMarks = slideMarks.filter { !$0.key.hasPrefix(id.uuidString) }
             ImageMarks.forget(id)
             images.removeAll { $0.id == id }
             connections.removeAll { $0.touches(id) }

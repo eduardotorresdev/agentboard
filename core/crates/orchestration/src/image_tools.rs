@@ -1,11 +1,11 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
 use connections::{find_element, BoardName, Element, ElementKind, Rect, Reply, ToolContent, ToolDefinition, ToolProvider, ToolResult, Uuid};
 
-use crate::image_card::{Failure, ImageFiles, ImageRecord, Kind, Stored};
+use crate::image_card::{Failure, ImageFiles, ImageRecord, Inspected, Kind, Picture, Stored};
 use crate::orchestrator::{is_inline_space, Orchestrator, Turn};
 use crate::runner_tools::absolute;
 
@@ -57,6 +57,10 @@ impl ImageTools {
     }
 }
 
+fn paths_argument(description: &str) -> Value {
+    json!({"type": "array", "items": {"type": "string"}, "description": format!("{description} Each absolute, with `~`, or relative to your worktree; any image format, up to 20 MB.")})
+}
+
 /// The `width` argument: `None` when left out, or why it can't be used.
 fn width(arguments: &Map<String, Value>) -> Result<Option<f64>, String> {
     let Some(value) = arguments.get("width") else { return Ok(None) };
@@ -83,8 +87,10 @@ impl<'a> ToolProvider<Turn<'a>> for ImageTools {
             "Images are pictures on the user's board. You hear in your context when one is connected to you, replaced \
              or disconnected; see its pixels with image_read. image_create puts a picture file you made (a screenshot, \
              a chart) on the board next to you, connected to you; image_replace swaps the picture of a connected image, \
-             image_resize makes its card wider or narrower, image_remove takes one off the board. Give a file path; \
-             images are never passed inline. For videos use the video_ tools."
+             image_resize makes its card wider or narrower, image_remove takes one off the board. Several pictures that \
+             belong together (the screens of a flow, variants to compare) make one gallery: image_create with `paths`, \
+             or image_add onto a connected image; they stack on one card, and the user flips through them like slides \
+             and marks them in one go. Give file paths; images are never passed inline. For videos use the video_ tools."
                 .to_string(),
         )
     }
@@ -99,21 +105,27 @@ impl<'a> ToolProvider<Turn<'a>> for ImageTools {
         let mut read = which();
         if picture {
             read.insert("marks".into(), json!({"type": "string", "description": "The id of marks the user sent you on this image: the picture comes with those numbered areas drawn on it. Leave out for the picture as it is."}));
+            read.insert("picture".into(), json!({"type": "integer", "description": "In a gallery, which picture, from 1 (the top one) up. Leave out for the top one."}));
         }
         let mut replaced = which();
         replaced.insert("path".into(), self.path_argument());
         replaced.insert("width".into(), self.width_argument());
         let mut resized = which();
         resized.insert("width".into(), self.width_argument());
-        vec![
+        let mut created = Map::new();
+        created.insert("path".into(), self.path_argument());
+        if picture {
+            created.insert("paths".into(), paths_argument("Several picture files for one gallery, in the order the user flips through them; instead of `path`."));
+        }
+        created.insert("name".into(), json!({"type": "string", "description": format!("Its title, e.g. `{}`. “{}” when left out.", if picture { "Login screen" } else { "Signup flow" }, self.title())}));
+        created.insert("width".into(), self.width_argument());
+        let mut added = which();
+        added.insert("paths".into(), paths_argument("The picture files to stack under the ones it has, in order."));
+        let mut tools = vec![
             ToolDefinition::with_schema(
                 &format!("{word}_create"),
-                if picture { "Puts a picture file on the board next to you, connected to you." } else { "Puts a video file on the board next to you, connected to you. It never plays on its own." },
-                json!({"type": "object", "properties": {
-                    "path": self.path_argument(),
-                    "name": {"type": "string", "description": format!("Its title, e.g. `{}`. “{}” when left out.", if picture { "Login screen" } else { "Signup flow" }, self.title())},
-                    "width": self.width_argument(),
-                }, "required": ["path"]}),
+                if picture { "Puts a picture file on the board next to you, connected to you; several make one gallery." } else { "Puts a video file on the board next to you, connected to you. It never plays on its own." },
+                json!({"type": "object", "properties": created, "required": if picture { json!([]) } else { json!(["path"]) }}),
             ),
             ToolDefinition::with_schema(
                 &format!("{word}_read"),
@@ -131,7 +143,15 @@ impl<'a> ToolProvider<Turn<'a>> for ImageTools {
                 json!({"type": "object", "properties": resized, "required": ["width"]}),
             ),
             ToolDefinition::with_schema(&format!("{word}_remove"), &format!("Takes a connected {word} off the board."), json!({"type": "object", "properties": which(), "required": []})),
-        ]
+        ];
+        if picture {
+            tools.push(ToolDefinition::with_schema(
+                "image_add",
+                "Stacks more pictures on a connected image, making it a gallery the user flips through like slides.",
+                json!({"type": "object", "properties": added, "required": ["paths"]}),
+            ));
+        }
+        tools
     }
 
     fn call(&mut self, turn: &mut Turn<'a>, name: &str, arguments: &Map<String, Value>, caller: Uuid, reply: Reply) {
@@ -146,6 +166,17 @@ impl<'a> ToolProvider<Turn<'a>> for ImageTools {
         let Some(record) = turn.image(element.id).cloned() else { return reply.send(ToolResult::error(format!("That {word} is gone."))) };
         let size = format!("{}×{}", record.pixel_size.width as i64, record.pixel_size.height as i64);
         match name.strip_prefix(word).unwrap_or(name) {
+            "_add" if video => reply.send(ToolResult::error("Only pictures stack into a gallery.")),
+            "_add" => {
+                let stored = match self.store_pictures(turn, arguments, caller) {
+                    Ok(stored) => stored,
+                    Err(refusal) => return reply.send(ToolResult::error(refusal)),
+                };
+                let count = stored.len();
+                turn.update_image(record.id, None, |image| image.stack.extend(stored.into_iter().map(Picture::from)));
+                let total = record.stack.len() + 1 + count;
+                reply.send(ToolResult::text(format!("Stacked {count} picture{} on “{}”; it is a gallery of {total}.", if count == 1 { "" } else { "s" }, record.name)))
+            }
             "_read" if video => {
                 let Some(tools) = turn.video_tools() else { return reply.send(ToolResult::error(NO_VIDEO_TOOLS)) };
                 let data_folder = turn.data_folder.clone();
@@ -177,10 +208,19 @@ impl<'a> ToolProvider<Turn<'a>> for ImageTools {
                     None => ToolResult::error(format!("There are no marks “{marks}”. See the picture without `marks`.")),
                 })
             }
-            "_read" => reply.send(match ImageFiles::reading(&record.file, &turn.data_folder) {
-                Some((data, mime_type)) => ToolResult::new(vec![ToolContent::Text(format!("{}, {size} pixels.", record.name)), ToolContent::Image { data, mime_type }]),
-                None => ToolResult::error(format!("The picture of {} can't be read.", record.name)),
-            }),
+            "_read" => {
+                let pictures = record.pictures();
+                let number = arguments.get("picture").and_then(Value::as_u64).unwrap_or(1) as usize;
+                let Some(picture) = number.checked_sub(1).and_then(|index| pictures.get(index)) else {
+                    return reply.send(ToolResult::error(format!("“{}” has {} picture{}; `picture` is 1 to {}.", record.name, pictures.len(), if pictures.len() == 1 { "" } else { "s" }, pictures.len())));
+                };
+                let size = format!("{}×{}", picture.pixel_size.width as i64, picture.pixel_size.height as i64);
+                let which = if pictures.len() == 1 { String::new() } else { format!(", picture {number} of {}", pictures.len()) };
+                reply.send(match ImageFiles::reading(&picture.file, &turn.data_folder) {
+                    Some((data, mime_type)) => ToolResult::new(vec![ToolContent::Text(format!("{}{which}, {size} pixels.", record.name)), ToolContent::Image { data, mime_type }]),
+                    None => ToolResult::error(format!("The picture of {} can't be read.", record.name)),
+                })
+            }
             "_resize" => {
                 let wide = match width(arguments) {
                     Ok(Some(wide)) => wide,
@@ -261,7 +301,10 @@ impl<'a> ToolProvider<Turn<'a>> for ImageTools {
             if seen == Some(&current) {
                 continue;
             }
-            let size = format!("{}×{}{}", record.pixel_size.width as i64, record.pixel_size.height as i64, record.duration.map(|duration| format!(", {duration:.1} s")).unwrap_or_default());
+            let size = match record.stack.len() {
+                0 => format!("{}×{}{}", record.pixel_size.width as i64, record.pixel_size.height as i64, record.duration.map(|duration| format!(", {duration:.1} s")).unwrap_or_default()),
+                more => format!("a gallery of {} pictures; image_read's `picture` picks one", more + 1),
+            };
             parts.push(match seen {
                 Some(old) if old.1 != current.1 => format!("{title} “{}” has a new {} ({size}); see it with {word}_read.", record.name, if self.video { "clip" } else { "picture" }),
                 Some(old) => format!("{title} “{}” is now called “{}”.", old.0, record.name),
@@ -290,66 +333,121 @@ impl ImageTools {
             Ok(wide) => wide,
             Err(refusal) => return reply.send(ToolResult::error(refusal)),
         };
+        let place = move |turn: &mut Turn, stored: Result<(Stored, Vec<Picture>), String>| {
+            let (stored, stack) = match stored {
+                Ok(stored) => stored,
+                Err(refusal) => return reply.send(ToolResult::error(refusal)),
+            };
+            let Some(agent) = turn.record(caller).cloned() else {
+                for file in std::iter::once(&stored.file).chain(stack.iter().map(|picture| &picture.file)) {
+                    turn.remove_image_file(file);
+                }
+                return reply.send(only_agents());
+            };
+            let siblings = turn.images.iter().filter(|image| image.worktree == agent.worktree && image.organization_id() == agent.organization_id());
+            let name = ImageRecord::unique_name(if trimmed.is_empty() { title } else { &trimmed }, siblings);
+            let size = wide.map_or_else(|| ImageRecord::card_size(stored.pixel_size), |wide| ImageRecord::card_size_wide(wide, stored.pixel_size));
+            let count = stack.len() + 1;
+            let record = ImageRecord {
+                id: Uuid::new(),
+                worktree: agent.worktree.clone(),
+                name: name.clone(),
+                frame: Rect::at(turn.origin(&agent, size), size),
+                file: stored.file,
+                pixel_size: stored.pixel_size,
+                organization: agent.organization,
+                duration: stored.duration,
+                stack,
+            };
+            let (id, file) = (record.id, record.file.clone());
+            turn.insert_image(record, None);
+            turn.made(id, caller);
+            turn.connect(caller, id);
+            turn.delivered_images.entry((video, caller)).or_default().insert(id, (name.clone(), file));
+            reply.send(ToolResult::text(if count > 1 {
+                format!("Added the gallery “{name}” of {count} pictures, connected to you.")
+            } else {
+                format!("Added {word} “{name}” ({}×{}), connected to you.", stored.pixel_size.width as i64, stored.pixel_size.height as i64)
+            }))
+        };
+        // A gallery: the first picture on top, the rest stacked under it.
+        if !video && arguments.get("paths").is_some_and(|paths| !paths.is_null()) {
+            let stored = self.store_pictures(turn, arguments, caller).map(|mut stored| {
+                let top = stored.remove(0);
+                (top, stored.into_iter().map(Picture::from).collect())
+            });
+            return place(turn, stored);
+        }
         self.store_file(
             turn,
             arguments,
             caller,
-            Box::new(move |turn: &mut Turn, stored: Result<Stored, String>| {
-                let stored = match stored {
-                    Ok(stored) => stored,
-                    Err(refusal) => return reply.send(ToolResult::error(refusal)),
-                };
-                let Some(agent) = turn.record(caller).cloned() else {
-                    turn.remove_image_file(&stored.file);
-                    return reply.send(only_agents());
-                };
-                let siblings = turn.images.iter().filter(|image| image.worktree == agent.worktree && image.organization_id() == agent.organization_id());
-                let name = ImageRecord::unique_name(if trimmed.is_empty() { title } else { &trimmed }, siblings);
-                let size = wide.map_or_else(|| ImageRecord::card_size(stored.pixel_size), |wide| ImageRecord::card_size_wide(wide, stored.pixel_size));
-                let record = ImageRecord {
-                    id: Uuid::new(),
-                    worktree: agent.worktree.clone(),
-                    name: name.clone(),
-                    frame: Rect::at(turn.origin(&agent, size), size),
-                    file: stored.file,
-                    pixel_size: stored.pixel_size,
-                    organization: agent.organization,
-                    duration: stored.duration,
-                };
-                let (id, file) = (record.id, record.file.clone());
-                turn.insert_image(record, None);
-                turn.made(id, caller);
-                turn.connect(caller, id);
-                turn.delivered_images.entry((video, caller)).or_default().insert(id, (name.clone(), file));
-                reply.send(ToolResult::text(format!("Added {word} “{name}” ({}×{}), connected to you.", stored.pixel_size.width as i64, stored.pixel_size.height as i64)))
-            }),
+            Box::new(move |turn: &mut Turn, stored: Result<Stored, String>| place(turn, stored.map(|stored| (stored, Vec::new())))),
         )
+    }
+
+    /// The pictures at `paths` (or the one at `path`), stored in order; none are kept when one is refused.
+    fn store_pictures(&self, turn: &mut Turn, arguments: &Map<String, Value>, caller: Uuid) -> Result<Vec<Stored>, String> {
+        let paths: Vec<&str> = match arguments.get("paths") {
+            Some(Value::Array(paths)) => paths.iter().map(|path| path.as_str().ok_or_else(|| "`paths` is a list of file paths.".to_string())).collect::<Result<_, _>>()?,
+            Some(Value::Null) | None => arguments.get("path").and_then(Value::as_str).into_iter().collect(),
+            Some(_) => return Err("`paths` is a list of file paths.".into()),
+        };
+        if paths.is_empty() {
+            return Err("Give the picture files with `paths`.".into());
+        }
+        let mut stored: Vec<Stored> = Vec::new();
+        for path in paths {
+            match self.store_picture(turn, path, caller) {
+                Ok(picture) => stored.push(picture),
+                Err(refusal) => {
+                    for picture in &stored {
+                        turn.remove_image_file(&picture.file);
+                    }
+                    return Err(refusal);
+                }
+            }
+        }
+        Ok(stored)
+    }
+
+    /// The file at `path`, resolved against the caller's worktree and inspected once.
+    fn inspect(&self, turn: &Turn, path: &str, caller: Uuid) -> Result<(PathBuf, Inspected), String> {
+        let path = path.trim_matches(is_inline_space);
+        if path.is_empty() {
+            return Err(format!("Give the {}'s file with `path`.", if self.video { "video" } else { "picture" }));
+        }
+        let worktree = turn.record(caller).map(|record| record.worktree.clone()).unwrap_or_else(|| std::env::current_dir().unwrap_or_default().to_string_lossy().into_owned());
+        let path = absolute(path, &worktree);
+        let file = ImageFiles::inspect(&path).map_err(|failure| refusal(&failure, &path, self.video))?;
+        // Each medium takes only its own files, so the agent's choice of tool is the card it
+        // gets. The kind comes from the resolved file, decided once.
+        let video = file.kind == Kind::Video;
+        if video != self.video {
+            let shown = path.display();
+            return Err(if video { format!("{shown} is a video; put it on the board with video_create.") } else { format!("{shown} isn't a video; pictures go on the board with image_create.") });
+        }
+        Ok((path, file))
+    }
+
+    /// A picture file stored at once.
+    fn store_picture(&self, turn: &Turn, path: &str, caller: Uuid) -> Result<Stored, String> {
+        let (path, file) = self.inspect(turn, path, caller)?;
+        ImageFiles::store_picture(&file, &turn.data_folder).map_err(|failure| refusal(&failure, &path, false))
     }
 
     /// The file at `path`, stored with `ImageFiles`: a picture at once, a video on a thread of
     /// its own, `then` hearing of it back on the main loop.
     fn store_file(&self, turn: &mut Turn, arguments: &Map<String, Value>, caller: Uuid, then: Storing) {
-        let path = arguments.get("path").and_then(Value::as_str).map_or("", |path| path.trim_matches(is_inline_space));
-        if path.is_empty() {
-            return then(turn, Err(format!("Give the {}'s file with `path`.", if self.video { "video" } else { "picture" })));
-        }
-        let worktree = turn.record(caller).map(|record| record.worktree.clone()).unwrap_or_else(|| std::env::current_dir().unwrap_or_default().to_string_lossy().into_owned());
-        let path = absolute(path, &worktree);
-        // Each medium takes only its own files, so the agent's choice of tool is the card it
-        // gets. The kind comes from the resolved file, decided once.
-        let file = match ImageFiles::inspect(&path) {
-            Ok(file) => file,
-            Err(failure) => return then(turn, Err(refusal(&failure, &path, self.video))),
-        };
-        let video = file.kind == Kind::Video;
-        if video != self.video {
-            let shown = path.display();
-            return then(turn, Err(if video { format!("{shown} is a video; put it on the board with video_create.") } else { format!("{shown} isn't a video; pictures go on the board with image_create.") }));
-        }
-        if !video {
-            let stored = ImageFiles::store_picture(&file, &turn.data_folder).map_err(|failure| refusal(&failure, &path, false));
+        let path = arguments.get("path").and_then(Value::as_str).unwrap_or("");
+        if !self.video {
+            let stored = self.store_picture(turn, path, caller);
             return then(turn, stored);
         }
+        let (path, file) = match self.inspect(turn, path, caller) {
+            Ok(found) => found,
+            Err(refusal) => return then(turn, Err(refusal)),
+        };
         let (tools, data_folder, handle) = (turn.video_tools(), turn.data_folder.clone(), turn.handle.clone());
         std::thread::spawn(move || {
             let stored = ImageFiles::store_video(&file, &data_folder, tools.as_ref()).map_err(|failure| refusal(&failure, &path, true));

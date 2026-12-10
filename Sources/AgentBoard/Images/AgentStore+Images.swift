@@ -158,48 +158,77 @@ extension AgentStore {
 
     // MARK: Annotations
 
-    /// The annotations on the image, started over when its picture was replaced.
-    func marks(of record: ImageRecord) -> ImageMarks {
-        if let state = imageMarks[record.id], state.file == record.file { return state }
-        let state = ImageMarks(file: record.file, image: record.id)
-        imageMarks[record.id] = state
+    /// The annotations on the image's picture at `picture` (0 the top one), started over when
+    /// that picture was replaced.
+    func marks(of record: ImageRecord, picture: Int = 0) -> ImageMarks {
+        let file = record.pictures.indices.contains(picture) ? record.pictures[picture].file : record.file
+        if picture == 0 {
+            if let state = imageMarks[record.id], state.file == file { return state }
+            let state = ImageMarks(file: file, image: record.id)
+            imageMarks[record.id] = state
+            return state
+        }
+        let key = "\(record.id.uuidString)/\(picture)"
+        if let state = slideMarks[key], state.file == file { return state }
+        let state = ImageMarks(file: file, image: record.id, slide: picture)
+        slideMarks[key] = state
         return state
     }
 
-    /// Sends the image's annotations, with a copy of the picture that has them drawn on it, to
-    /// `agent` alone (connected to the image first when it isn't), then clears them. `remember` is
-    /// false for a one-off pick from the menu, so it doesn't become the next recommendation.
+    /// Every annotation on the image, a gallery's pictures all in one message, sent with a copy of
+    /// each marked picture that has them drawn on it, to `agent` alone (connected to the image
+    /// first when it isn't), then cleared. `remember` is false for a one-off pick from the menu,
+    /// so it doesn't become the next recommendation.
     func sendMarks(of id: UUID, to agent: UUID, remember: Bool = true) async {
-        guard let record = image(id), let state = imageMarks[id], !state.sending, let name = self.record(agent)?.name else { return }
-        let marks = state.kept
-        guard !marks.isEmpty else { return }
+        guard let record = image(id), let name = self.record(agent)?.name else { return }
+        let pictures = record.pictures
+        let states = pictures.indices.map { marks(of: record, picture: $0) }
+        guard let state = states.first, !state.sending else { return }
+        let marked = states.indices.filter { !states[$0].kept.isEmpty }
+        guard !marked.isEmpty else { return }
         state.failure = nil
-        guard let picture = ImageCardLayer.cache[record.file], let data = ImageMarks.render(picture, marks: marks, pixelSize: record.pixelSize),
-              let stored = try? ImageFiles.store(data, in: dataFolder) else {
-            state.failure = L("Couldn't draw the marks on the picture. Nothing was sent.")
-            return
+        state.sending = true
+        defer { state.sending = false }
+        var slides: [ImageMarks.Slide] = []
+        for index in marked {
+            let picture = pictures[index], marks = states[index].kept
+            let loaded = if let cached = ImageCardLayer.cache[picture.file] { cached } else { await ImageCardLayer.picture(picture.file, in: dataFolder) }
+            guard let loaded, let data = ImageMarks.render(loaded, marks: marks, pixelSize: picture.pixelSize),
+                  let stored = try? ImageFiles.store(data, in: dataFolder) else {
+                state.failure = L("Couldn't draw the marks on the picture. Nothing was sent.")
+                return
+            }
+            slides.append(ImageMarks.Slide(number: index + 1, marks: marks, pixelSize: picture.pixelSize, marked: stored.file))
         }
         if let host {
-            state.sending = true
-            defer { state.sending = false }
-            // The host's core reads the marked copy from its own folder.
-            do { try await upload(stored.file) { _ in } } catch {
-                if !images.contains(where: { $0.file == stored.file }) { ImageFiles.remove(stored.file, in: dataFolder) }
-                state.failure = L("Couldn't send the picture to \(host.name). Nothing was sent.")
-                return
+            // The host's core reads the marked copies from its own folder.
+            for slide in slides {
+                do { try await upload(slide.marked) { _ in } } catch {
+                    for slide in slides where !images.contains(where: { $0.pictures.contains { $0.file == slide.marked } }) {
+                        ImageFiles.remove(slide.marked, in: dataFolder)
+                    }
+                    state.failure = L("Couldn't send the picture to \(host.name). Nothing was sent.")
+                    return
+                }
             }
         }
         if remember { state.oneOff.remove(agent) }
         else if !connections.contains(where: { $0.other(than: id) == agent }) { state.oneOff.insert(agent) }
         connect(id, agent)
-        send(.deliver(from: id, text: ImageMarks.message(for: marks, on: BoardMention(name: record.name, type: ElementKind.image.rawValue, id: id),
-                                                         pixelSize: record.pixelSize, marked: stored.file), to: agent))
+        let mention = BoardMention(name: record.name, type: ElementKind.image.rawValue, id: id)
+        let text = pictures.count == 1
+            ? ImageMarks.message(for: slides[0].marks, on: mention, pixelSize: slides[0].pixelSize, marked: slides[0].marked)
+            : ImageMarks.message(for: slides, on: mention, pictures: pictures.count)
+        send(.deliver(from: id, text: text, to: agent))
         if remember { lastMarkedAgent = agent }
+        for index in marked {
+            states[index].marks = []
+            states[index].selected = nil
+        }
+        states.forEach { $0.marking = false }
         state.agent = nil
-        state.marks = []
-        state.selected = nil
-        state.marking = false
-        state.sent = marks.count == 1 ? L("Sent 1 annotation to \(name)") : L("Sent \(marks.count) annotations to \(name)")
+        let count = slides.reduce(0) { $0 + $1.marks.count }
+        state.sent = count == 1 ? L("Sent 1 annotation to \(name)") : L("Sent \(count) annotations to \(name)")
         onMediaNote?(record.file)
         try? await Task.sleep(for: .seconds(2.5))
         state.sent = nil
@@ -248,7 +277,7 @@ extension AgentStore {
     /// an older one is fetched from, one file at a time.
     func wantMedia(_ records: [ImageRecord], subscribing: Bool = false) {
         guard let host else { return }
-        let missing = Array(Set(records.map(\.file).filter {
+        let missing = Array(Set(records.flatMap { $0.pictures.map(\.file) }.filter {
             Self.isPlainName($0) && mediaNotes[$0] == nil && !FileManager.default.fileExists(atPath: ImageFiles.url(of: $0, in: dataFolder).path)
         }))
         if corePushesMedia {

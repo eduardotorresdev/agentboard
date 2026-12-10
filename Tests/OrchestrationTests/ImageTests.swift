@@ -75,3 +75,16 @@ struct ImageTests {
         #expect(throws: ImageFiles.Failure.missing) { try ImageFiles.store(contentsOf: folder.appendingPathComponent("none"), in: folder) }
     }
 }
+
+/// A gallery from the core: its stack decodes, the top picture first among its pictures.
+@Test func aGalleryDecodesItsStack() throws {
+    let json = """
+    {"id": "00000006-ABCD-4EF0-8A1B-000000000006", "worktree": "/w", "name": "Flow", "frame": [[0, 0], [480, 302]],
+     "file": "a.png", "pixelSize": [1280, 720], "stack": [{"file": "b.png", "pixelSize": [390, 844]}]}
+    """
+    let record = try JSONDecoder().decode(ImageRecord.self, from: Data(json.utf8))
+    #expect(record.pictures == [ImageRecord.Picture(file: "a.png", pixelSize: CGSize(width: 1280, height: 720)),
+                                ImageRecord.Picture(file: "b.png", pixelSize: CGSize(width: 390, height: 844))])
+    let plain = ImageRecord(id: record.id, worktree: "/w", name: "One", frame: record.frame, file: "a.png", pixelSize: record.pixelSize)
+    #expect(try !String(decoding: JSONEncoder().encode(plain), as: UTF8.self).contains("stack"))
+}

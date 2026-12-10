@@ -126,6 +126,72 @@ struct ImageMarksTests {
         #expect(ImageMarks(file: "a.png", image: image, defaults: defaults).marks.isEmpty)
     }
 
+    /// A gallery's pictures keep their marks apart, by place; removing the image drops them all.
+    @Test func keepsEachGalleryPicturesMarksApart() throws {
+        let suite = "ImageMarksTests." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let image = UUID()
+        ImageMarks(file: "a.png", image: image, defaults: defaults).marks = [ImageMark(area: .zero, text: "top")]
+        // The same picture twice in a gallery: each place has its own.
+        ImageMarks(file: "b.png", image: image, slide: 1, defaults: defaults).marks = [ImageMark(area: .zero, text: "second")]
+        #expect(ImageMarks(file: "b.png", image: image, slide: 2, defaults: defaults).marks.isEmpty)
+        #expect(ImageMarks(file: "b.png", image: image, slide: 1, defaults: defaults).marks.first?.text == "second")
+        #expect(ImageMarks(file: "a.png", image: image, defaults: defaults).marks.first?.text == "top")
+
+        ImageMarks.forget(image, in: defaults)
+        #expect(ImageMarks(file: "b.png", image: image, slide: 1, defaults: defaults).marks.isEmpty)
+        #expect(ImageMarks(file: "a.png", image: image, defaults: defaults).marks.isEmpty)
+    }
+
+    @Test func writesTheGalleryMessage() {
+        let id = UUID(uuidString: "8F2C41D0-0000-4000-8000-000000000000")!
+        let slides = [
+            ImageMarks.Slide(number: 1, marks: [ImageMark(area: CGRect(x: 0, y: 0, width: 10, height: 20), text: "Too small.")],
+                             pixelSize: CGSize(width: 800, height: 600), marked: "A1.png"),
+            ImageMarks.Slide(number: 3, marks: [ImageMark(area: CGRect(x: 5, y: 6, width: 7, height: 8), text: "Say “Pay”.\nNot “Submit”."),
+                                                ImageMark(area: CGRect(x: 1, y: 1, width: 2, height: 2), text: "Gone.")],
+                             pixelSize: CGSize(width: 390, height: 844), marked: "A3.png"),
+        ]
+        let text = ImageMarks.message(for: slides, on: BoardMention(name: "Flow", type: "image", id: id), pictures: 4)
+        #expect(text == """
+        Annotations from the user on the gallery @[Flow](image:\(id.uuidString)): 3 marks on 2 of its 4 pictures.
+        Each area is x, y, width, height in that picture's pixels, from the top left corner.
+
+        Picture 1, 800×600 pixels:
+        1. Area 0, 0, 10, 20
+           Too small.
+        With its numbered marks drawn on it: image_read with image "\(id.uuidString)" and marks "A1.png".
+
+        Picture 3, 390×844 pixels:
+        1. Area 5, 6, 7, 8
+           Say “Pay”.
+           Not “Submit”.
+        2. Area 1, 1, 2, 2
+           Gone.
+        With its numbered marks drawn on it: image_read with image "\(id.uuidString)" and marks "A3.png".
+
+        See a picture without marks: image_read with image "\(id.uuidString)" and its number as picture.
+        """)
+    }
+
+    /// The lightbox shows a picture as large as fits, never above its own pixels.
+    @Test func fitsTheGalleryPicture() {
+        #expect(GalleryView.fit(CGSize(width: 2000, height: 1000), in: CGSize(width: 1000, height: 800)) == CGSize(width: 1000, height: 500))
+        #expect(GalleryView.fit(CGSize(width: 390, height: 844), in: CGSize(width: 1000, height: 422)) == CGSize(width: 195, height: 422))
+        #expect(GalleryView.fit(CGSize(width: 300, height: 200), in: CGSize(width: 1000, height: 800)) == CGSize(width: 300, height: 200))
+    }
+
+    /// Piled cards lean by their file, so they stay put, alternate sides, and fan out further when hovered.
+    @Test func pilesTheGalleryCards() {
+        let first = ImageCardLayer.lean(of: "a.png", at: 0, fanned: false), again = ImageCardLayer.lean(of: "a.png", at: 0, fanned: false)
+        let second = ImageCardLayer.lean(of: "b.png", at: 1, fanned: false), fanned = ImageCardLayer.lean(of: "a.png", at: 0, fanned: true)
+        #expect(first.angle == again.angle && first.shift == again.shift)
+        #expect(first.angle > 0 && second.angle < 0 && second.shift.height > first.shift.height)
+        #expect(abs(fanned.angle) > abs(first.angle) && fanned.shift.height > first.shift.height)
+        #expect(abs(first.angle) < .pi / 30)
+    }
+
     /// The balloon goes to the mark's left when the window ends first; a click finds the mark on top.
     @Test func flipsTheBalloonAndFindsTheMark() {
         let layout = ImageMarksLayout(card: CGSize(width: 720, height: 450 + 32), pixelSize: CGSize(width: 720, height: 450))

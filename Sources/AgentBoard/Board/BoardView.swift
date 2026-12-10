@@ -273,6 +273,8 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
     private var balloons: [UUID: (view: ZoomedView, model: DecisionBalloonModel)] = [:]
     /// The annotation chrome over each picture.
     private var markHosts: [UUID: ImageMarksHost] = [:]
+    /// A gallery open in its lightbox, over the window.
+    private var galleryHost: GalleryHost?
     /// The runner control under the pointer.
     private var hoveredRunnerControl: (card: UUID, control: RunnerControl)?
     private var browserCards: [UUID: BrowserCardLayer] = [:]
@@ -1851,6 +1853,11 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
         }
         setFrame(frame, for: interaction.id, persist: true)
         self.interaction = nil
+        // A click on a gallery's picture, not a drag: the gallery opens.
+        if interaction.kind == .move, frame == interaction.frame, let record = store.image(interaction.id), record.pictures.count > 1,
+           local(world(convert(event.locationInWindow, from: nil)), in: frame).y > ImageRecord.titleHeight {
+            openGallery(record.id)
+        }
     }
 
     /// The middle button pans from anywhere, over cards too.
@@ -3762,11 +3769,33 @@ extension BoardView {
 extension BoardView {
     /// A host's picture arrived, or couldn't: its cards are made again, to load it from the start.
     fileprivate func mediaChanged(_ file: String) {
-        for record in store.images where record.file == file {
+        for record in store.images where record.pictures.contains(where: { $0.file == file }) {
             imageCards[record.id]?.forget()
             imageCards[record.id]?.removeFromSuperlayer()
             imageCards[record.id] = nil
         }
+        syncLayers()
+    }
+
+    /// Opens a gallery's lightbox over the whole window, at its top picture.
+    fileprivate func openGallery(_ id: UUID) {
+        closeGallery()
+        guard let content = window?.contentView else { return }
+        let model = GalleryModel(store: store, id: id)
+        let host = GalleryHost(model: model) { [weak self] in self?.addAgent($0) }
+        model.close = { [weak self] in self?.closeGallery() }
+        host.frame = content.bounds
+        host.autoresizingMask = [.width, .height]
+        content.addSubview(host)
+        galleryHost = host
+        window?.makeFirstResponder(host)
+    }
+
+    fileprivate func closeGallery() {
+        guard let host = galleryHost else { return }
+        galleryHost = nil
+        host.removeFromSuperview()
+        window?.makeFirstResponder(self)
         syncLayers()
     }
 
@@ -3838,7 +3867,8 @@ extension BoardView {
             }
             card.update(frame: record.frame, record: record, dataFolder: store.dataFolder, focused: highlighted(record.id),
                         closeHovered: hoveredClose == record.id, renaming: renamingCard == record.id, scale: scale,
-                        visible: visible, note: store.mediaNotes[record.file], sending: store.sendingMedia.contains(record.file))
+                        visible: visible, note: store.mediaNotes[record.file], sending: store.sendingMedia.contains(record.file),
+                        hovered: record.id == hoveredCard)
             let showsHandles = linkDrag != nil || record.id == hoveredCard
             let lit: Int? = if let linkDrag {
                 linkDrag.from == record.id ? linkDrag.side.rawValue : linkDrag.target == record.id ? linkDrag.targetSide?.rawValue : nil

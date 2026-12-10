@@ -35,6 +35,26 @@ pub struct ImageRecord {
     /// predates videos may have saved the card without it, so `is_video` reads the file instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>,
+    /// The pictures stacked under the top one, in the order the gallery shows them after it: a
+    /// card with any is a gallery. Only pictures stack, never videos.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stack: Vec<Picture>,
+}
+
+/// One picture of a gallery's stack.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Picture {
+    /// Its file name inside `ImageFiles::folder`.
+    pub file: String,
+    #[serde(with = "size")]
+    pub pixel_size: Size,
+}
+
+impl From<Stored> for Picture {
+    fn from(stored: Stored) -> Self {
+        Self { file: stored.file, pixel_size: stored.pixel_size }
+    }
 }
 
 impl ImageRecord {
@@ -50,6 +70,16 @@ impl ImageRecord {
     /// Whether the stored file is a video: told by its extension, which the store chose.
     pub fn is_video(&self) -> bool {
         extension(Path::new(&self.file)).is_some_and(|extension| ImageFiles::VIDEO_EXTENSIONS.contains(&extension.as_str()))
+    }
+
+    /// Every picture, the top one first: the gallery's slides in order.
+    pub fn pictures(&self) -> Vec<Picture> {
+        std::iter::once(Picture { file: self.file.clone(), pixel_size: self.pixel_size }).chain(self.stack.iter().cloned()).collect()
+    }
+
+    /// Every file the card keeps.
+    pub fn files(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.file.as_str()).chain(self.stack.iter().map(|picture| picture.file.as_str()))
     }
 
     pub fn organization_id(&self) -> Uuid {
