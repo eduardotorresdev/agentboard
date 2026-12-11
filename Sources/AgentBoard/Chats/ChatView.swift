@@ -11,6 +11,8 @@ import SwiftUI
 struct ChatView: View {
     let chats: ChatStore
     let id: UUID
+    /// Opens a gallery in the lightbox over the window, by its image id.
+    var openGallery: (UUID) -> Void = { _ in }
     @State private var draft = ""
     @State private var notice: String?
     /// The user asked to clear the conversation, and the confirmation is open.
@@ -19,7 +21,12 @@ struct ChatView: View {
     @State private var replying: ChatMessage?
     /// Files attached to the next message, as their paths on the agent's machine.
     @State private var attached: [String] = []
-    @FocusState private var focused: Bool
+    /// Bumped to put the caret in the field.
+    @State private var focus = 0
+    /// What follows the `@` being typed in the field.
+    @State private var query: String?
+    /// A suggestion clicked: the field makes it a tag.
+    @State private var pick: String?
 
     var body: some View {
         let agents = chats.connectedAgents(of: id)
@@ -39,9 +46,11 @@ struct ChatView: View {
         .animation(.snappy, value: replying)
     }
 
-    /// The agent hasn't answered yet, and nothing of the user's waits behind its terminal.
+    /// The core says the agent is writing an answer (an older core: it hasn't answered yet), and
+    /// nothing of the user's waits behind its terminal.
     private func typing(_ agent: UUID) -> Bool {
-        chats.waiting.contains([id, agent]) && chats.agentStore(of: id)?.heldMessages[agent] == nil
+        guard let store = chats.agentStore(of: id), store.heldMessages[agent] == nil else { return false }
+        return store.chatTyping.map { $0.contains(ChatTyping(chat: id, agent: agent)) } ?? chats.waiting.contains([id, agent])
     }
 
     /// Who the conversation is with: the agent, or the group's name and its agents.
@@ -106,7 +115,8 @@ struct ChatView: View {
                             ? agents.first { $0.id == message.agent }?.name ?? L("Agent") : nil
                         Bubble(chats: chats, message: message, sender: sender, tail: next?.mine != message.mine || next?.agent != message.agent,
                                viewport: outer.size.height,
-                               held: held.contains(message.id), reply: message.mine ? nil : { replying = message; focused = true })
+                               held: held.contains(message.id), reply: message.mine ? nil : { replying = message; focus += 1 },
+                               openGallery: openGallery, tags: group ? agents.map { ChatTag(name: $0.name, provider: $0.providerID) } : [])
                             .padding(.top, previous?.mine == message.mine && previous?.agent == message.agent ? 2 : 8)
                         if message.id == held.last { forceSend(to: holding) }
                     }
@@ -140,7 +150,7 @@ struct ChatView: View {
     /// `agent` carries the attachments' progress and notices: the group's first.
     private func composer(to agent: UUID, agents: [AgentRecord]) -> some View {
         let group = agents.count > 1
-        let names = group ? ChatMention.query(in: draft).map { ChatMention.matches($0, in: agents.map(\.name)) } ?? [] : []
+        let names = group ? query.map { ChatMention.matches($0, in: agents.map(\.name)) } ?? [] : []
         return VStack(alignment: .leading, spacing: 4) {
             if !names.isEmpty { mentions(names) }
             if let quoted = replying { replyBar(quoted) }
@@ -153,32 +163,9 @@ struct ChatView: View {
                     .buttonStyle(.plain)
                     .help(L("Attaches pictures, videos or other files to the message."))
                     .accessibilityLabel(L("Attach"))
-                TextField(group ? L("Message everyone, or @ to name one") : L("Message"), text: $draft, axis: .vertical)
-                    .textFieldStyle(.plain).font(Theme.Font.reading).foregroundStyle(Theme.ink)
-                    .lineLimit(1...8)
-                    .focused($focused)
-                    // Return sends; Shift-Return breaks the line.
-                    .onKeyPress(.return, phases: .down) { press in
-                        if press.modifiers.contains(.shift) {
-                            NSApp.sendAction(#selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)), to: nil, from: nil)
-                        } else {
-                            send()
-                        }
-                        return .handled
-                    }
-                    // Command-V with files or a picture on the pasteboard attaches them; text pastes as usual.
-                    .task(id: focused ? agent : nil) {
-                        guard focused else { return }
-                        let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-                            guard event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
-                                  event.charactersIgnoringModifiers == "v",
-                                  let sources = Self.pasted(from: .general) else { return event }
-                            MainActor.assumeIsolated { add(sources, for: agent) }
-                            return nil
-                        }
-                        while !Task.isCancelled { try? await Task.sleep(for: .seconds(3600)) }
-                        if let monitor { NSEvent.removeMonitor(monitor) }
-                    }
+                ChatField(text: $draft, query: $query, placeholder: group ? L("Message everyone, or @ to name one") : L("Message"),
+                          tags: group ? agents.map { ChatTag(name: $0.name, provider: $0.providerID) } : [],
+                          submit: send, paste: { add($0, for: agent) }, focus: focus, pick: $pick)
                     .padding(.horizontal, 12).padding(.vertical, 8)
                     .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
                     .onChange(of: draft) { notice = nil }
@@ -202,8 +189,8 @@ struct ChatView: View {
             HStack(spacing: 6) {
                 ForEach(names, id: \.self) { name in
                     Button {
-                        draft = ChatMention.complete(draft, with: name)
-                        focused = true
+                        pick = name
+                        focus += 1
                     } label: {
                         Text("@" + name).font(Theme.Font.label).foregroundStyle(Theme.ink).lineLimit(1)
                             .padding(.horizontal, 10).frame(height: 26)
@@ -269,7 +256,7 @@ struct ChatView: View {
         draft = ""
         attached = []
         replying = nil
-        focused = true
+        focus += 1
     }
 
     private func attach(to agent: UUID) {
@@ -376,6 +363,9 @@ private struct Bubble: View {
     let held: Bool
     /// Answers the message (the agent's only).
     let reply: (() -> Void)?
+    let openGallery: (UUID) -> Void
+    /// The group's agents, shown as tags where the message names them.
+    let tags: [ChatTag]
     static let viewport = "chat-viewport"
     @State private var hover = false
     @State private var copied = false
@@ -399,8 +389,17 @@ private struct Bubble: View {
                         .padding(.horizontal, 8).padding(.vertical, 6)
                         .background(Theme.surface.opacity(mine ? 0.35 : 1), in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                 }
-                if !parts.body.isEmpty { MarkdownBlocks(text: parts.body, mine: mine) }
-                ForEach(Array((message.files ?? []).enumerated()), id: \.offset) { index, path in
+                if !parts.body.isEmpty { MarkdownBlocks(text: parts.body, mine: mine, tags: tags) }
+                let files = Array((message.files ?? []).enumerated())
+                let pictures = files.filter { ChatFile.isPicture($0.element) }
+                if !pictures.isEmpty {
+                    ChatPictures(paths: pictures.map(\.element)) { index in
+                        await chats.localFile(pictures[index].element, index: pictures[index].offset, of: message)
+                    } open: { urls in
+                        if let gallery = await chats.gallery(urls, of: message) { openGallery(gallery) }
+                    }
+                }
+                ForEach(files.filter { !ChatFile.isPicture($0.element) }, id: \.offset) { index, path in
                     ChatFile(path: path) { await chats.localFile(path, index: index, of: message) }
                 }
                 ForEach(Self.previewPaths(in: message.text), id: \.self) { path in
@@ -493,6 +492,9 @@ private struct Bubble: View {
 struct MarkdownBlocks: View {
     let text: String
     let mine: Bool
+    /// The group's agents: `@Name` shows as a tag, their mark and name.
+    var tags: [ChatTag] = []
+    @Environment(\.displayScale) private var scale
 
     enum Block: Hashable {
         case heading(String), paragraph(String), bullet(String, marker: String, depth: Int = 0), quote(String), code(String)
@@ -501,12 +503,39 @@ struct MarkdownBlocks: View {
 
     var body: some View {
         // One text for the whole message, so a selection runs across its blocks.
-        Text(Self.attributed(text, mine: mine)).font(Theme.Font.reading)
+        Self.tagged(Self.attributed(text, mine: mine), tags: tags, mine: mine, scale: scale).font(Theme.Font.reading)
             .foregroundStyle(mine ? Theme.onAccent : Theme.ink)
             .tint(mine ? Theme.onAccent : Theme.accentText)
             .lineSpacing(2)
             .textSelection(.enabled)
             .fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// `attributed` as one text, each agent it names as a tag: the agent's mark, then its name on a soft fill.
+    static func tagged(_ attributed: AttributedString, tags: [ChatTag], mine: Bool, scale: CGFloat) -> Text {
+        let plain = String(attributed.characters)
+        let parts = ChatMention.segments(plain, names: tags.map(\.name))
+        guard parts.contains(where: { $0.name != nil }) else { return Text(attributed) }
+        var result = Text(verbatim: "")
+        var offset = plain.startIndex
+        for part in parts {
+            let end = plain.index(offset, offsetBy: part.text.count)
+            guard let lower = AttributedString.Index(offset, within: attributed),
+                  let upper = AttributedString.Index(end, within: attributed) else { return Text(attributed) }
+            offset = end
+            guard let name = part.name, let tag = tags.first(where: { $0.name == name }) else {
+                result = Text("\(result)\(AttributedString(attributed[lower..<upper]))")
+                continue
+            }
+            if let icon = CardFrame.agentIcon(provider: tag.provider).image(size: 13, scale: scale) {
+                result = Text("\(result)\(Image(decorative: icon, scale: scale)) ")
+            }
+            var label = AttributedString(tag.name)
+            label.font = .system(size: Theme.Font.readingSize, weight: .semibold)
+            label.backgroundColor = mine ? Theme.accentText.opacity(0.35) : Theme.accentSoft
+            result = Text("\(result)\(label)")
+        }
+        return result
     }
 
     static func attributed(_ text: String, mine: Bool) -> AttributedString {

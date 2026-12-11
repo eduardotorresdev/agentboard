@@ -93,6 +93,9 @@ pub enum BoardRequest {
         /// The board shows the card as a group: the core picks the agents (see `chat::send_chat`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         group: bool,
+        /// The agent's message it answers: it goes to that message's author alone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<Uuid>,
     },
     /// Forgets the chat's messages with `agent`.
     ClearChat { chat: Uuid, agent: Uuid },
@@ -197,6 +200,8 @@ pub enum BoardEvent {
     ChatMessages(Unlabelled<Vec<ChatMessage>>),
     /// The chat's messages with `agent` are gone.
     ChatCleared { chat: Uuid, agent: Uuid },
+    /// Every agent writing an answer in a chat now, whole (see `chat::Typing`).
+    ChatTyping(Unlabelled<Vec<crate::chat::Typing>>),
     /// Sent to every board, the one that added it too: only the core knows its secret.
     EventSourceAdded(Unlabelled<EventSourceRecord>),
     /// Its name, frame, channels, rules, history or secret changed.
@@ -599,6 +604,9 @@ pub struct BoardState {
     /// Every chat's messages, oldest first; none from a core that predates them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_messages: Option<Vec<ChatMessage>>,
+    /// The agents writing an answer in a chat now; none from a core that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_typing: Option<Vec<crate::chat::Typing>>,
     /// The event sources (local webhooks), deleted ones left out; none from a core that predates them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_sources: Option<Vec<EventSourceRecord>>,

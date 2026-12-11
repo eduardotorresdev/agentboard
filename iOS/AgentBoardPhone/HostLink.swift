@@ -44,6 +44,8 @@ import UIKit
     /// The chat cards the core keeps (a file tree's shape), and every chat's messages, oldest first.
     private(set) var chats: [FileTreeRecord] = []
     private(set) var chatMessages: [ChatMessage] = []
+    /// Who is writing an answer in a chat, as the core tells; nil from a core that predates it.
+    private(set) var chatTyping: Set<ChatTyping>?
     /// What the running runners serve and cost; its stats change every second, so only runner cards read it.
     private(set) var runners = RunnerReport()
     /// Each card's last session status as the core reported it, as the Mac's `AgentStore.statuses`.
@@ -85,6 +87,8 @@ import UIKit
     @ObservationIgnored var imageMarks: [UUID: ImageMarks] = [:]
     /// The same for a gallery's pictures under the top one, by image and place.
     @ObservationIgnored var slideMarks: [String: ImageMarks] = [:]
+    /// Chat messages' pictures opened large, by message: not on the board.
+    @ObservationIgnored var chatGalleries: [UUID: ChatGallery] = [:]
 
     init(host: Host) {
         self.host = host
@@ -430,6 +434,9 @@ import UIKit
         return await client.run(executable, arguments, input: input).map { ($0.status, $0.output) }
     }
 
+    /// Keeps a picture the phone already has (a chat's) as `file`, for the gallery to show.
+    func keep(_ data: Data, as file: String) { files[file] = data }
+
     /// Brings a card's picture or video from the host (64 MiB at most), as the Mac does.
     func fetch(_ file: String) {
         // A plain file name inside the pictures folder, never a path out of it.
@@ -658,6 +665,7 @@ import UIKit
         fileTrees = state.fileTrees ?? []
         chats = state.chats ?? []
         chatMessages = state.chatMessages ?? []
+        chatTyping = state.chatTyping.map(Set.init)
         eventSources = state.eventSources ?? []
         runners = state.runners ?? RunnerReport()
         live = true
@@ -719,6 +727,7 @@ import UIKit
             let known = Set(chatMessages.map(\.id))
             chatMessages = (chatMessages + list.filter { !known.contains($0.id) }).sorted { $0.time < $1.time }
         case .chatCleared(let chat, let agent): chatMessages.removeAll { $0.chat == chat && $0.agent == agent }
+        case .chatTyping(let list): chatTyping = Set(list)
         case .runners(let report): runners = report
         case .streamTicket(let card, let port, let token):
             let answer = port.flatMap { port in token.map { (port: port, token: $0) } }

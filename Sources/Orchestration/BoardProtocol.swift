@@ -62,7 +62,8 @@ public enum BoardRequest: Codable, Sendable {
     /// `files` are paths on the core's machine the board copied the user's attachments to.
     /// `group`: the card shows as a group, so the core sends it to the agents it names with `@`,
     /// else to every agent joined to the card (`agent` is for a core from before groups).
-    case sendChat(chat: UUID, agent: UUID, text: String, files: [String]? = nil, group: Bool? = nil)
+    /// `replyTo`: the agent's message it answers; the core sends it to that message's author alone.
+    case sendChat(chat: UUID, agent: UUID, text: String, files: [String]? = nil, group: Bool? = nil, replyTo: UUID? = nil)
     /// Forgets the chat's messages with `agent`.
     case clearChat(chat: UUID, agent: UUID)
     /// Chats and messages a board kept before the core did: the core keeps those it lacks (by id)
@@ -153,6 +154,8 @@ public enum BoardEvent: Codable, Sendable {
     case chatMessages([ChatMessage])
     /// The chat's messages with `agent` are gone.
     case chatCleared(chat: UUID, agent: UUID)
+    /// Every agent writing an answer in a chat now, whole.
+    case chatTyping([ChatTyping])
     /// Sent to every board, the one that added it too: only the core knows its secret.
     case eventSourceAdded(EventSourceRecord)
     /// Its name, frame, channels, rules, history or secret changed.
@@ -211,6 +214,8 @@ public struct BoardState: Codable, Sendable {
     public var chats: [ChatRecord]?
     /// Every chat's messages, oldest first; nil from a core that predates them.
     public var chatMessages: [ChatMessage]?
+    /// The agents writing an answer in a chat now; nil from a core that predates it.
+    public var chatTyping: [ChatTyping]?
     /// The event sources; nil from a core that predates them.
     public var eventSources: [EventSourceRecord]?
     /// The organizational groups; nil when there are none or from a core that predates them.

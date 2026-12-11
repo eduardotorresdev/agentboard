@@ -30,6 +30,12 @@ jobs:
       - name: Write the App Store Connect key
         env: { ASC_KEY_P8: "${{ secrets.ASC_KEY_P8 }}" }
         run: echo "$ASC_KEY_P8" | base64 --decode > "$RUNNER_TEMP/asc.p8"
+      # App Store Connect wants the newest iOS SDK; the image's default Xcode lags behind it.
+      - name: Use the newest Xcode
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)"
+          xcodebuild -version
+          xcodebuild -showsdks | grep iphoneos
       - run: brew install xcodegen
       - name: Build and upload
         env:

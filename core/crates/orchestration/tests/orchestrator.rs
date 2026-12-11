@@ -1354,7 +1354,7 @@ fn chat_messages_carry_files() {
     let file = std::env::temp_dir().join(format!("chat-{}.png", Uuid::new()));
     std::fs::write(&file, b"png").unwrap();
     let path = file.to_string_lossy().into_owned();
-    board.send(BoardRequest::SendChat { chat: chat.id, agent: a.id, text: String::new(), files: vec![path.clone()], group: false });
+    board.send(BoardRequest::SendChat { chat: chat.id, agent: a.id, text: String::new(), files: vec![path.clone()], group: false, reply_to: None });
     // The path itself wraps on the test terminal's narrow screen.
     core.shows(a.id, "Attached files:");
     std::fs::remove_file(&file).ok();
@@ -1373,7 +1373,7 @@ fn chats_with_more_agents_are_groups() {
     board.connect(chat.id, b.id);
     wait_until("the chat", || core.ask(|orchestrator, _| orchestrator.chats().len()) == 1);
     let last = || core.ask(|orchestrator, _| orchestrator.chat_messages().last().cloned());
-    let send = |text: &str| board.send(BoardRequest::SendChat { chat: chat.id, agent: a.id, text: text.into(), files: vec![], group: true });
+    let send = |text: &str| board.send(BoardRequest::SendChat { chat: chat.id, agent: a.id, text: text.into(), files: vec![], group: true, reply_to: None });
 
     send("plan the release");
     wait_until("to both", || last().is_some_and(|message| message.text == "plan the release"));
@@ -1392,6 +1392,12 @@ fn chats_with_more_agents_are_groups() {
     assert!(!failed, "{sent}");
     assert_eq!(last().map(|message| (message.agent, message.to)), Some((b.id, vec![a.id])));
     core.shows(a.id, &format!("Message from {} in chat “Team”", b.name));
+
+    // A reply to an agent's message goes to its author alone, even in a group.
+    let from_b = last().unwrap().id;
+    board.send(BoardRequest::SendChat { chat: chat.id, agent: a.id, text: "see the marks".into(), files: vec![], group: true, reply_to: Some(from_b) });
+    wait_until("the reply", || last().is_some_and(|message| message.text == "see the marks"));
+    assert_eq!(last().unwrap().to, vec![b.id]);
 }
 
 /// The core keeps chat cards and their messages: the user's reach the agent as a prompt,
@@ -1407,11 +1413,17 @@ fn chats_live_in_the_core() {
     board.connect(chat.id, a.id);
     wait_until("the chat", || core.ask(|orchestrator, _| orchestrator.chats().len()) == 1);
 
-    board.send(BoardRequest::SendChat { chat: chat.id, agent: a.id, text: "hi there".into(), files: vec![], group: false });
+    board.send(BoardRequest::SendChat { chat: chat.id, agent: a.id, text: "hi there".into(), files: vec![], group: false, reply_to: None });
     core.shows(a.id, "got Message from chat “Chat” (answer with chat_send):");
+    // It writes an answer until its turn ends, answered or not.
+    let typing = || core.ask(|orchestrator, _| orchestrator.chat_typing().to_vec());
+    assert_eq!(typing(), [ChatTyping { chat: chat.id, agent: a.id }]);
+    core.hook(a.id, json!({"hook_event_name": "Stop"}));
+    wait_until("the turn ended", || typing().is_empty());
+    board.wait("not typing", |events| events.iter().any(|event| matches!(event, BoardEvent::ChatTyping(list) if list.value.is_empty())));
     board.wait("the user's message", |events| events.iter().any(|event| matches!(event, BoardEvent::ChatMessages(list) if list.value.iter().any(|message| message.mine && message.text == "hi there"))));
     // An agent that can't take it: back to the board, nothing kept.
-    board.send(BoardRequest::SendChat { chat: chat.id, agent: Uuid::new(), text: "lost".into(), files: vec![], group: false });
+    board.send(BoardRequest::SendChat { chat: chat.id, agent: Uuid::new(), text: "lost".into(), files: vec![], group: false, reply_to: None });
     board.wait("given back", |events| events.iter().any(|event| matches!(event, BoardEvent::PromptReturned { id, .. } if *id == chat.id)));
 
     board.disconnect();

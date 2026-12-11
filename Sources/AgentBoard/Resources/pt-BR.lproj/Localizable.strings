@@ -1000,3 +1000,8 @@
 "Zoom out (−)" = "Afastar (−)";
 "Shows the whole picture (0)" = "Mostra a foto inteira (0)";
 "Zoom in (+). Pinch or ⌘-scroll zooms where the pointer is; scroll or drag moves." = "Aproximar (+). Pinça ou ⌘ com a rolagem aproxima onde está o ponteiro; rolar ou arrastar move.";
+"Couldn't attach the marked pictures. Nothing was sent." = "Não foi possível anexar as fotos marcadas. Nada foi enviado.";
+"Your pictures" = "Suas fotos";
+"Couldn't bring the pictures to this Mac." = "Não foi possível trazer as fotos para este Mac.";
+"Opens the pictures large: zoom, move and mark them for the agent." = "Abre as fotos grandes: aproxime, mova e marque para o agente.";
+"Picture" = "Foto";

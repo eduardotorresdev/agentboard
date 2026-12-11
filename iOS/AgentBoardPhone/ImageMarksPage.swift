@@ -37,7 +37,12 @@ struct ImageMarksPage: View {
     /// The top picture's state: who gets the marks, and how sending went.
     private var cover: ImageMarks { link.marks(of: current) }
     private var picture: UIImage? { link.files[pictures[shownIndex].file].flatMap { UIImage(data: $0) } }
-    private var agents: [Card] { link.cards(in: item.worktree).filter { $0.runner == nil } }
+    /// A chat message's pictures: their marks go back to the agent that sent them, and only to it.
+    private var chat: ChatGallery? { link.chatGalleries[item.id] }
+    private var agents: [Card] {
+        if let chat { return link.cards.filter { $0.id == chat.sender } }
+        return link.cards(in: item.worktree).filter { $0.runner == nil }
+    }
     private var connected: [UUID] { link.lines.compactMap { $0.a == item.id ? $0.b : $0.b == item.id ? $0.a : nil }.filter { id in agents.contains { $0.id == id } } }
     private var recommended: UUID? { ImageMarks.recommended(connected: connected, last: link.lastMarkedAgent, all: agents.map(\.id)) }
     private var target: Card? { agents.first { $0.id == cover.agent } ?? agents.first { $0.id == recommended } }
@@ -326,7 +331,9 @@ struct ImageMarksPage: View {
     }
 
     @ViewBuilder private var footer: some View {
-        if let sent = cover.sent {
+        if let chat, chat.sender == nil {
+            // The user's own pictures in a chat: nothing to mark them for.
+        } else if let sent = cover.sent {
             Text(sent).font(Theme.Font.label).foregroundStyle(Theme.deep)
             Text("The annotations are gone from the picture. The agent has them.").font(Theme.Font.caption).foregroundStyle(Theme.inkMuted)
         } else {
@@ -371,7 +378,11 @@ struct ImageMarksPage: View {
 
     @ViewBuilder private var sending: some View {
         HStack(spacing: 6) {
-            if let target {
+            if let target, chat != nil {
+                Button("Send") { send(to: target) }
+                    .buttonStyle(SolidButton())
+                    .disabled(cover.sending)
+            } else if let target {
                 Menu {
                     ForEach(agents) { agent in
                         Button { cover.agent = agent.id } label: {

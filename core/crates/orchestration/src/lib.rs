@@ -73,7 +73,7 @@ pub use card_database::CardDatabase;
 pub use decision::{Answer, Ask, Card as DecisionCard, Decision, Evidence, Pin, State as DecisionState, Variant};
 pub use cards::{default_organization, AgentRecord, ElementInfo, RunnerSpec};
 pub use event_source::{EventAction, EventChannel, EventLogEntry, EventRule, EventSourceRecord, StandardWebhook};
-pub use chat::{ChatMessage, ChatRecord};
+pub use chat::{ChatMessage, ChatRecord, Typing as ChatTyping};
 pub use file_tree::FileTreeRecord;
 pub use sketch::{SketchItem, SketchKind};
 pub use image_group::{Direction, ImageGroup};

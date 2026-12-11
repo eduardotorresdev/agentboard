@@ -32,6 +32,8 @@ final class AgentStore {
     var chats: [ChatRecord]?
     /// Every chat's messages, oldest first, as the core keeps them.
     var chatMessages: [ChatMessage] = []
+    /// Who is writing an answer in a chat, as the core tells; nil from a core that predates it.
+    var chatTyping: Set<ChatTyping>?
     /// Called when the core answers and after each chat change it sends (see `ChatStore.migrate`).
     @ObservationIgnored var onChats: (() -> Void)?
     /// Event sources (see AgentStore+EventSources.swift).
@@ -52,6 +54,8 @@ final class AgentStore {
     @ObservationIgnored var imageMarks: [UUID: ImageMarks] = [:]
     /// The same for a gallery's pictures under the top one, by image and place.
     @ObservationIgnored var slideMarks: [String: ImageMarks] = [:]
+    /// Chat messages' pictures opened in the gallery, by message: not on the board.
+    @ObservationIgnored var chatGalleries: [UUID: ChatGallery] = [:]
     /// The agent annotations were last sent to: the one offered next time.
     var lastMarkedAgent: UUID?
     /// A card's note or waiting changed; its picture didn't.
@@ -410,6 +414,7 @@ final class AgentStore {
         fileTrees = state.fileTrees
         chats = state.chats
         chatMessages = state.chatMessages ?? []
+        chatTyping = state.chatTyping.map(Set.init)
         eventSources = state.eventSources ?? []
         attention = state.attention ?? []
         decisions = state.decisions ?? []
@@ -581,6 +586,8 @@ final class AgentStore {
             onChats?()
         case .chatCleared(let chat, let agent):
             chatMessages.removeAll { $0.chat == chat && $0.agent == agent }
+        case .chatTyping(let list):
+            chatTyping = Set(list)
         case .eventSourceAdded(let record):
             guard eventSource(record.id) == nil else { return }
             eventSources.append(record)

@@ -5,6 +5,12 @@ import UniformTypeIdentifiers
 
 /// One message of a chat card, as the core keeps it (`ChatMessage`, Sources/Orchestration/Chat.swift).
 /// `agent` wrote it; for the user's, the first agent it reached.
+/// An agent writing an answer in a chat, as the core tells (the Mac's `ChatTyping`).
+struct ChatTyping: Codable, Hashable {
+    let chat: UUID
+    let agent: UUID
+}
+
 struct ChatMessage: Codable, Hashable, Identifiable {
     let id: UUID
     let chat: UUID
@@ -42,6 +48,47 @@ enum ChatMention {
         names.filter { $0.lowercased().hasPrefix(query.lowercased()) && $0.count > query.count }
     }
 
+    /// The name `text` ends with as a whole `@Name` (case ignored), the longest that fits: typing a
+    /// space after it makes it a tag. Its range covers the `@`.
+    static func finished(_ text: String, names: [String]) -> (range: Range<String.Index>, name: String)? {
+        for name in names.sorted(by: { $0.count > $1.count }) where !name.isEmpty {
+            let needle = "@" + name
+            guard text.count >= needle.count else { continue }
+            let start = text.index(text.endIndex, offsetBy: -needle.count)
+            guard text[start...].caseInsensitiveCompare(needle) == .orderedSame,
+                  start == text.startIndex || text[text.index(before: start)].isWhitespace else { continue }
+            return (start..<text.endIndex, name)
+        }
+        return nil
+    }
+
+    /// `text` cut where it names an agent with `@Name` (case ignored, a whole word, the longest name
+    /// first): the plain pieces with nil, each mention with the agent's name as written in `names`.
+    static func segments(_ text: String, names: [String]) -> [(text: String, name: String?)] {
+        let sorted = names.filter { !$0.isEmpty }.sorted { $0.count > $1.count }
+        var parts: [(text: String, name: String?)] = []
+        var plain = "", index = text.startIndex
+        while index < text.endIndex {
+            let atWordStart = index == text.startIndex || !text[text.index(before: index)].isLetter && !text[text.index(before: index)].isNumber
+            if text[index] == "@", atWordStart, let name = sorted.first(where: { name in
+                guard let end = text.index(index, offsetBy: name.count + 1, limitedBy: text.endIndex) else { return false }
+                let next = end < text.endIndex ? text[end] : nil
+                return text[text.index(after: index)..<end].caseInsensitiveCompare(name) == .orderedSame
+                    && next.map { !$0.isLetter && !$0.isNumber } ?? true
+            }) {
+                if !plain.isEmpty { parts.append((plain, nil)) }
+                plain = ""
+                parts.append((String(text[index..<text.index(index, offsetBy: name.count + 1)]), name))
+                index = text.index(index, offsetBy: name.count + 1)
+            } else {
+                plain.append(text[index])
+                index = text.index(after: index)
+            }
+        }
+        if !plain.isEmpty { parts.append((plain, nil)) }
+        return parts
+    }
+
     /// `draft` with the `@` being typed completed to `name`.
     static func complete(_ draft: String, with name: String) -> String {
         guard let at = draft.lastIndex(of: "@") else { return draft }
@@ -75,6 +122,10 @@ struct ChatPage: View {
     let link: HostLink
     let element: Element
     @State private var draft = ""
+    /// What follows the `@` being typed in the field.
+    @State private var query: String?
+    /// A suggestion tapped: the field makes it a tag.
+    @State private var pick: String?
     @State private var replying: ChatMessage?
     @State private var attachments: [PendingAttachment] = []
     @State private var photo: PhotosPickerItem?
@@ -83,6 +134,8 @@ struct ChatPage: View {
     @State private var swipe: (id: UUID, x: CGFloat)?
     /// A message's file the system shows full screen (Quick Look), to read, share or open elsewhere.
     @State private var opened: URL?
+    /// A message's pictures opened large, to zoom, move and mark.
+    @State private var gallery: Media?
 
     private var agents: [Card] {
         let peers = Set(link.lines.compactMap { $0.a == element.id ? $0.b : $0.b == element.id ? $0.a : nil })
@@ -90,6 +143,9 @@ struct ChatPage: View {
     }
 
     private var group: Bool { agents.count > 1 }
+
+    /// The group's agents: `@Name` in a message or the field shows as their tag.
+    private var tags: [ChatTag] { group ? agents.map { ChatTag(name: $0.name, providerID: $0.providerID) } : [] }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -113,7 +169,11 @@ struct ChatPage: View {
     }
 
     private var title: some View {
-        let typing = agents.filter { ChatMessage.waiting(link.chatMessages, chat: element.id, agent: $0.id) && (link.heldMessages[$0.id] ?? 0) == 0 }
+        // The core says who writes an answer; an older core: whoever hasn't answered yet.
+        let typing = agents.filter { agent in
+            (link.chatTyping.map { $0.contains(ChatTyping(chat: element.id, agent: agent.id)) }
+                ?? ChatMessage.waiting(link.chatMessages, chat: element.id, agent: agent.id)) && (link.heldMessages[agent.id] ?? 0) == 0
+        }
         return VStack(spacing: 1) {
             HStack(spacing: 6) {
                 ForEach(agents.prefix(4)) { AgentIcon(providerID: $0.providerID).frame(width: 14, height: 14) }
@@ -159,6 +219,25 @@ struct ChatPage: View {
 
     private static let bottom = "bottom"
 
+    /// `text` as markdown, each agent it names as a tag: the agent's mark, then its name on a soft fill.
+    private func tagged(_ text: String, mine: Bool) -> Text {
+        let parts = ChatMention.segments(text, names: tags.map(\.name))
+        guard parts.contains(where: { $0.name != nil }) else { return Text(LocalizedStringKey(text)) }
+        var result = Text(verbatim: "")
+        for part in parts {
+            guard let name = part.name, let tag = tags.first(where: { $0.name == name }) else {
+                result = Text("\(result)\(Text(LocalizedStringKey(part.text)))")
+                continue
+            }
+            if let icon = tag.icon { result = Text("\(result)\(Image(uiImage: icon)) ") }
+            var label = AttributedString(tag.name)
+            label.font = Theme.Font.body.weight(.semibold)
+            label.backgroundColor = mine ? Theme.accentText.opacity(0.35) : Theme.accentSoft
+            result = Text("\(result)\(label)")
+        }
+        return result
+    }
+
     /// `forcing`: under the last held message, the agents whose held messages Force send delivers.
     private func bubble(_ message: ChatMessage, sender: String?, held: Bool, forcing: [UUID]) -> some View {
         let parts = ChatQuote.split(message.text)
@@ -176,11 +255,19 @@ struct ChatPage: View {
                         .padding(.horizontal, 8).padding(.vertical, 6)
                         .background(Theme.surface.opacity(message.mine ? 0.35 : 1), in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                 }
-                ForEach(Array((message.files ?? []).enumerated()), id: \.offset) { index, path in
+                let files = Array((message.files ?? []).enumerated())
+                let pictures = files.filter { ChatPictures.isPicture($0.element) }.map { (index: $0.offset, path: $0.element) }
+                if !pictures.isEmpty {
+                    ChatPictures(link: link, message: message, pictures: pictures) { urls in
+                        let name = message.mine ? String(localized: "Your pictures") : link.cards.first { $0.id == message.agent }?.name ?? String(localized: "Agent")
+                        gallery = link.chatGallery(urls, of: message, named: name, in: element.worktree)
+                    }
+                }
+                ForEach(files.filter { !ChatPictures.isPicture($0.element) }, id: \.offset) { index, path in
                     ChatFile(link: link, path: path, copy: ChatFile.copy(of: message, index: index, path: path)) { opened = $0 }
                 }
                 if !parts.body.isEmpty {
-                    Text(LocalizedStringKey(parts.body)).font(Theme.Font.body)
+                    tagged(parts.body, mine: message.mine).font(Theme.Font.body)
                         .foregroundStyle(ink)
                         .tint(message.mine ? Theme.onAccent : Theme.accentText)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -244,16 +331,16 @@ struct ChatPage: View {
                 .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
             }
             if !attachments.isEmpty { chips }
-            if group, let query = ChatMention.query(in: draft) {
+            if group, let query {
                 let names = ChatMention.matches(query, in: agents.map(\.name))
                 if !names.isEmpty { mentions(names) }
             }
             if let notice = link.composerNotices[element.id] { Text(notice).font(Theme.Font.caption).foregroundStyle(Theme.danger) }
             HStack(alignment: .bottom, spacing: 8) {
                 attachMenu
-                TextField(group ? "Message everyone, or @ to name one" : "Message \(agents.first?.name ?? "")", text: $draft, axis: .vertical)
-                    .lineLimit(1...6)
-                    .textFieldStyle(.plain).font(Theme.Font.body).foregroundStyle(Theme.ink)
+                ChatField(text: $draft, query: $query,
+                          placeholder: group ? String(localized: "Message everyone, or @ to name one") : String(localized: "Message \(agents.first?.name ?? "")"),
+                          tags: tags, pick: $pick)
                     .padding(.horizontal, 12).padding(.vertical, 10)
                     .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
                 let empty = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty || sending
@@ -305,6 +392,7 @@ struct ChatPage: View {
                 photo = nil
             }
         }
+        .fullScreenCover(item: $gallery) { ImageMarksPage(link: link, item: $0) }
         .fullScreenCover(isPresented: Binding { choosing == .camera } set: { if !$0 { choosing = nil } }) {
             CameraPicker { image in
                 if let data = image.jpegData(compressionQuality: 0.85) { add([PendingAttachment(name: "photo.jpg", data: data)]) }
@@ -318,7 +406,7 @@ struct ChatPage: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
                 ForEach(names, id: \.self) { name in
-                    Button { draft = ChatMention.complete(draft, with: name) } label: {
+                    Button { pick = name } label: {
                         Text("@" + name).font(Theme.Font.label).foregroundStyle(Theme.ink).lineLimit(1)
                             .padding(.horizontal, 12).frame(minHeight: 36)
                             .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
@@ -474,27 +562,24 @@ struct ChatFile: View {
         guard !loading else { return nil }
         loading = true
         defer { loading = false }
+        let url = await Self.bring(path, to: copy, link: link)
+        missing = url == nil
+        if let url { size = Self.size(of: url) }
+        return url
+    }
+
+    /// `path` on the host as the phone's copy at `copy`, read in pieces the first time; nil when it can't come.
+    static func bring(_ path: String, to copy: URL, link: HostLink) async -> URL? {
+        if FileManager.default.fileExists(atPath: copy.path) { return copy }
         var data = Data()
-        while data.count <= Self.limit {
-            guard let read = try? await link.ask("fs.read", ["path": path, "range": ["offset": data.count, "length": Self.piece]]) else {
-                missing = true
-                return nil
-            }
-            let piece = (read["data"] as? String).flatMap { Data(base64Encoded: $0) } ?? Data()
-            data += piece
-            if piece.count < Self.piece { break }
+        while data.count <= limit {
+            guard let read = try? await link.ask("fs.read", ["path": path, "range": ["offset": data.count, "length": piece]]) else { return nil }
+            let part = (read["data"] as? String).flatMap { Data(base64Encoded: $0) } ?? Data()
+            data += part
+            if part.count < piece { break }
         }
-        guard data.count <= Self.limit else {
-            missing = true
-            return nil
-        }
+        guard data.count <= limit else { return nil }
         try? FileManager.default.createDirectory(at: copy.deletingLastPathComponent(), withIntermediateDirectories: true)
-        guard (try? data.write(to: copy, options: .atomic)) != nil else {
-            missing = true
-            return nil
-        }
-        missing = false
-        size = data.count
-        return copy
+        return (try? data.write(to: copy, options: .atomic)) != nil ? copy : nil
     }
 }

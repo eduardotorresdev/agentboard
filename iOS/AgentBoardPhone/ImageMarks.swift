@@ -238,6 +238,25 @@ final class ImageMarks {
         var marked: String
     }
 
+    /// The annotations on pictures an agent sent in a chat, answering it there (as the Mac writes it); the marked
+    /// copies go with the message as its files, in the order of `slides`.
+    nonisolated static func chatMessage(for slides: [Slide], pictures: Int) -> String {
+        let count = slides.reduce(0) { $0 + $1.marks.count }
+        var text = "Annotations on the \(pictures == 1 ? "picture" : "pictures") you sent: \(count) \(count == 1 ? "mark" : "marks")"
+        text += pictures == 1 ? ".\n" : " on \(slides.count) of the \(pictures) pictures.\n"
+        text += "Each area is x, y, width, height in the picture's pixels, from the top left corner. "
+        text += "The attached files are the marked pictures, with the numbered marks drawn on them, in this order.\n"
+        for slide in slides {
+            text += "\n" + (pictures == 1 ? "" : "Picture \(slide.number), ") + "\(Int(slide.pixelSize.width))×\(Int(slide.pixelSize.height)) pixels:\n"
+            for (index, mark) in slide.marks.enumerated() {
+                let area = mark.area.integral
+                let remark = mark.text.replacingOccurrences(of: "\n", with: "\n   ")
+                text += "\(index + 1). Area \(Int(area.minX)), \(Int(area.minY)), \(Int(area.width)), \(Int(area.height))\n   \(remark)\n"
+            }
+        }
+        return text
+    }
+
     /// The annotations on several pictures of a gallery of `pictures`, in one message (as the Mac writes it).
     nonisolated static func message(for slides: [Slide], on image: BoardMention, pictures: Int) -> String {
         let id = image.id.uuidString

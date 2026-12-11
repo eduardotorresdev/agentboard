@@ -54,6 +54,18 @@ public struct ChatMessage: Codable, Hashable, Identifiable, Sendable {
     }
 }
 
+/// An agent writing an answer in a chat, as the core tells: a message reached it there and it has
+/// neither answered nor ended its turn since. The chat shows "typing…" for it.
+public struct ChatTyping: Codable, Hashable, Sendable {
+    public let chat: UUID
+    public let agent: UUID
+
+    public init(chat: UUID, agent: UUID) {
+        self.chat = chat
+        self.agent = agent
+    }
+}
+
 /// Naming an agent in a group chat: `@` and the start of its name offers the names that fit; one
 /// picked completes it. The phone has the same (iOS/AgentBoardPhone/ChatPage.swift).
 public enum ChatMention {
@@ -69,6 +81,47 @@ public enum ChatMention {
     /// The names that fit what is typed after the `@`.
     public static func matches(_ query: String, in names: [String]) -> [String] {
         names.filter { $0.lowercased().hasPrefix(query.lowercased()) && $0.count > query.count }
+    }
+
+    /// The name `text` ends with as a whole `@Name` (case ignored), the longest that fits: typing a
+    /// space after it makes it a tag. Its range covers the `@`.
+    public static func finished(_ text: String, names: [String]) -> (range: Range<String.Index>, name: String)? {
+        for name in names.sorted(by: { $0.count > $1.count }) where !name.isEmpty {
+            let needle = "@" + name
+            guard text.count >= needle.count else { continue }
+            let start = text.index(text.endIndex, offsetBy: -needle.count)
+            guard text[start...].caseInsensitiveCompare(needle) == .orderedSame,
+                  start == text.startIndex || text[text.index(before: start)].isWhitespace else { continue }
+            return (start..<text.endIndex, name)
+        }
+        return nil
+    }
+
+    /// `text` cut where it names an agent with `@Name` (case ignored, a whole word, the longest name
+    /// first): the plain pieces with nil, each mention with the agent's name as written in `names`.
+    public static func segments(_ text: String, names: [String]) -> [(text: String, name: String?)] {
+        let sorted = names.filter { !$0.isEmpty }.sorted { $0.count > $1.count }
+        var parts: [(text: String, name: String?)] = []
+        var plain = "", index = text.startIndex
+        while index < text.endIndex {
+            let atWordStart = index == text.startIndex || !text[text.index(before: index)].isLetter && !text[text.index(before: index)].isNumber
+            if text[index] == "@", atWordStart, let name = sorted.first(where: { name in
+                guard let end = text.index(index, offsetBy: name.count + 1, limitedBy: text.endIndex) else { return false }
+                let next = end < text.endIndex ? text[end] : nil
+                return text[text.index(after: index)..<end].caseInsensitiveCompare(name) == .orderedSame
+                    && next.map { !$0.isLetter && !$0.isNumber } ?? true
+            }) {
+                if !plain.isEmpty { parts.append((plain, nil)) }
+                plain = ""
+                parts.append((String(text[index..<text.index(index, offsetBy: name.count + 1)]), name))
+                index = text.index(index, offsetBy: name.count + 1)
+            } else {
+                plain.append(text[index])
+                index = text.index(after: index)
+            }
+        }
+        if !plain.isEmpty { parts.append((plain, nil)) }
+        return parts
     }
 
     /// `draft` with the `@` being typed completed to `name`.

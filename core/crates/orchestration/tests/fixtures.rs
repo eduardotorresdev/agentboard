@@ -204,7 +204,7 @@ fn requests_encode_as_swift_does() {
     assert_eq!(requests[at("setSketch")], BoardRequest::SetSketch(only(sketch())));
     assert_eq!(requests[at("addChat")], BoardRequest::AddChat(only(chat())));
     assert_eq!(requests[at("removeChat")], BoardRequest::RemoveChat(only(id(4))));
-    assert_eq!(requests[at("sendChat")], BoardRequest::SendChat { chat: id(4), agent: id(1), text: "run the tests".into(), files: vec!["/tmp/log.txt".into()], group: true });
+    assert_eq!(requests[at("sendChat")], BoardRequest::SendChat { chat: id(4), agent: id(1), text: "run the tests".into(), files: vec!["/tmp/log.txt".into()], group: true, reply_to: Some(id(5)) });
     assert_eq!(requests[at("clearChat")], BoardRequest::ClearChat { chat: id(4), agent: id(1) });
     assert_eq!(requests[at("importChats")], BoardRequest::ImportChats { chats: vec![chat()], messages: vec![chat_message()] });
     assert_eq!(requests[at("addEventSource")], BoardRequest::AddEventSource(only(bare_event_source())));
@@ -272,6 +272,7 @@ fn events_encode_as_swift_does() {
         "imageRemoved", "attention", "held", "promptReturned", "elements", "decisions", "created", "created_refused", "fileTreeAdded", "fileTreeUpdated", "fileTreeRemoved", "imageGroups",
         "sketch", "sketchesRemoved", "progress", "answer_check", "answer_status", "answer_index", "answer_piece", "answer_pendingWork", "answer_list", "answer_media", "answer_error", "worktrees", "git", "image", "mediaFile", "mediaFile_too_large",
         "eventSourceAdded", "eventSourceUpdated", "eventSourceRemoved", "chatAdded", "chatUpdated", "chatRemoved", "chatMessages", "chatCleared",
+        "chatTyping",
     ];
     let events: Vec<BoardEvent> = names.iter().map(|name| round_trip(&format!("event_{name}"))).collect();
     let at = |name: &str| &events[names.iter().position(|each| *each == name).unwrap()];
@@ -331,6 +332,7 @@ fn events_encode_as_swift_does() {
     assert_eq!(*at("chatUpdated"), BoardEvent::ChatUpdated(only(chat())));
     assert_eq!(*at("chatMessages"), BoardEvent::ChatMessages(only(vec![chat_message()])));
     assert_eq!(*at("chatCleared"), BoardEvent::ChatCleared { chat: id(4), agent: id(1) });
+    assert_eq!(*at("chatTyping"), BoardEvent::ChatTyping(only(vec![ChatTyping { chat: id(4), agent: id(1) }])));
     assert_eq!(events[21], BoardEvent::FileTreeAdded(only(file_tree())));
     assert_eq!(events[22], BoardEvent::FileTreeUpdated(only(bare_file_tree())));
     assert_eq!(events[23], BoardEvent::FileTreeRemoved(only(id(9))));

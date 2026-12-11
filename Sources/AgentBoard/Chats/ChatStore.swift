@@ -109,6 +109,13 @@ final class ChatStore {
         return (try? data.write(to: url, options: .atomic)) != nil ? url : nil
     }
 
+    /// `message`'s pictures (`urls`, on this Mac) as a gallery to open in the lightbox; its id.
+    func gallery(_ urls: [URL], of message: ChatMessage) async -> UUID? {
+        guard let store = agentStore(of: message.chat), let chat = record(message.chat) else { return nil }
+        let name = message.mine ? L("Your pictures") : store.record(message.agent)?.name ?? L("Agent")
+        return await store.chatGallery(urls, of: message, named: name, in: chat.worktree)
+    }
+
     /// The most one `fs.read` answers with (the core's `READ_LIMIT`).
     private static let readPiece = 16 * 1024 * 1024
 

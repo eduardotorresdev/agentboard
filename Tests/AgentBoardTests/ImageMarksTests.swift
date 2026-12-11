@@ -44,6 +44,24 @@ struct ImageMarksTests {
         """)
     }
 
+    /// Marks on a chat's pictures answer the agent in the chat: by picture, the marked copies attached in order.
+    @Test func writesTheChatMessage() {
+        var mark = ImageMark(area: CGRect(x: 10, y: 20, width: 30, height: 40))
+        mark.text = "Bigger."
+        let slide = ImageMarks.Slide(number: 2, marks: [mark], pixelSize: CGSize(width: 800, height: 600), marked: "B2.png")
+        #expect(ImageMarks.chatMessage(for: [slide], pictures: 3) == """
+        Annotations on the pictures you sent: 1 mark on 1 of the 3 pictures.
+        Each area is x, y, width, height in the picture's pixels, from the top left corner. \
+        The attached files are the marked pictures, with the numbered marks drawn on them, in this order.
+
+        Picture 2, 800×600 pixels:
+        1. Area 10, 20, 30, 40
+           Bigger.
+
+        """)
+        #expect(ImageMarks.chatMessage(for: [slide], pictures: 1).hasPrefix("Annotations on the picture you sent: 1 mark.\n"))
+    }
+
     /// Areas go to picture pixels and back whatever the card's size; clicks outside the chrome pass through.
     @Test func laysOutAndCatchesClicks() {
         let layout = ImageMarksLayout(card: CGSize(width: 720, height: 450 + 32), pixelSize: CGSize(width: 1440, height: 900))

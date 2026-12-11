@@ -71,6 +71,9 @@ pub struct Store {
     /// The chat cards and their messages, oldest first (see chat.rs).
     pub(crate) chats: Vec<ChatRecord>,
     pub(crate) chat_messages: Vec<ChatMessage>,
+    /// Agents writing an answer in a chat: from the message that reached them to their answer or
+    /// the end of their turn. Not saved: a restarted core has no turn running.
+    pub(crate) chat_typing: Vec<crate::chat::Typing>,
     /// The event sources, deleted ones kept so their URLs answer 410 (see orchestrator_event_sources.rs).
     pub(crate) event_sources: Vec<EventSourceRecord>,
     pub(crate) event_traffic: EventTraffic,
@@ -294,6 +297,7 @@ impl Orchestrator {
             file_trees: saved_file_trees,
             chats: saved_chats,
             chat_messages: saved_chat_messages,
+            chat_typing: Vec::new(),
             event_sources: saved_event_sources,
             event_traffic: EventTraffic::default(),
             attention: Vec::new(),
@@ -391,6 +395,10 @@ impl Orchestrator {
 
     pub fn chat_messages(&self) -> &[ChatMessage] {
         &self.store.chat_messages
+    }
+
+    pub fn chat_typing(&self) -> &[crate::chat::Typing] {
+        &self.store.chat_typing
     }
 
     pub fn attention(&self) -> &[AttentionRequest] {
@@ -1190,6 +1198,7 @@ impl CoreService for Orchestrator {
             file_trees: Some(store.file_trees.clone()),
             chats: Some(store.chats.clone()),
             chat_messages: Some(store.chat_messages.clone()),
+            chat_typing: Some(store.chat_typing.clone()),
             event_sources: Some(store.visible_event_sources()),
             image_groups: (!store.image_groups.is_empty()).then(|| store.image_groups.clone()),
             sketches: (!store.sketches.is_empty()).then(|| store.sketches.clone()),
@@ -1326,6 +1335,7 @@ impl Turn<'_> {
             self.disconnect_element(id);
             self.chats.retain(|chat| chat.id != id);
             self.chat_messages.retain(|message| message.chat != id);
+            self.set_typing(|typing| typing.retain(|entry| entry.chat != id));
             self.save(|database| database.delete_chat(id));
             self.broadcast(&BoardEvent::ChatRemoved(only(id)), sender);
         }
@@ -1505,8 +1515,8 @@ impl Turn<'_> {
                 chat.frame = record.frame;
             }),
             BoardRequest::RemoveChat(Unlabelled { value: id }) => self.remove_chat(id, sender),
-            BoardRequest::SendChat { chat, agent, text, files, group } => {
-                if let Err(reason) = crate::chat::send_chat(self, chat, agent, &text, files, group) {
+            BoardRequest::SendChat { chat, agent, text, files, group, reply_to } => {
+                if let Err(reason) = crate::chat::send_chat(self, chat, agent, &text, files, group, reply_to) {
                     board.send(&BoardEvent::PromptReturned { id: chat, text, reason }.encoded());
                 }
             }

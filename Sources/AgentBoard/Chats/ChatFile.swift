@@ -17,6 +17,11 @@ struct ChatFile: View {
     /// The user clicked it while it was still on its way.
     @State private var opening = false
 
+    /// Pictures show piled in a gallery (`ChatPictures`) rather than one by one.
+    static func isPicture(_ path: String) -> Bool {
+        UTType(filenameExtension: (path as NSString).pathExtension)?.conforms(to: .image) == true
+    }
+
     private var name: String { (path as NSString).lastPathComponent }
     private var type: UTType? { UTType(filenameExtension: (path as NSString).pathExtension) }
     /// Pictures and PDFs show what they hold, so they come at once; other files on a click.

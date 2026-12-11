@@ -75,8 +75,9 @@ extension AgentStore {
         images.filter { $0.worktree == worktree && $0.organizationID == organizationID }
     }
 
+    /// A card on the board, or a chat message's pictures opened in the gallery.
     func image(_ id: UUID) -> ImageRecord? {
-        images.first { $0.id == id }
+        images.first { $0.id == id } ?? chatGalleries[id]?.record
     }
 
     /// Stores the picture or video and adds a card for it at `origin`, named `name` (made
@@ -200,27 +201,18 @@ extension AgentStore {
             }
             slides.append(ImageMarks.Slide(number: index + 1, marks: marks, pixelSize: picture.pixelSize, marked: stored.file))
         }
-        if let host {
-            // The host's core reads the marked copies from its own folder.
-            for slide in slides {
-                do { try await upload(slide.marked) { _ in } } catch {
-                    for slide in slides where !images.contains(where: { $0.pictures.contains { $0.file == slide.marked } }) {
-                        ImageFiles.remove(slide.marked, in: dataFolder)
-                    }
-                    state.failure = L("Couldn't send the picture to \(host.name). Nothing was sent.")
-                    return
-                }
+        if let gallery = chatGalleries[id] {
+            // Back in the chat, to the agent that sent the pictures, with the marked copies attached.
+            let paths = await attachmentPaths(slides.map { .file(ImageFiles.url(of: $0.marked, in: dataFolder)) }, for: agent)
+            guard paths.count == slides.count else {
+                state.failure = L("Couldn't attach the marked pictures. Nothing was sent.")
+                return
             }
+            send(.sendChat(chat: gallery.chat, agent: agent, text: ImageMarks.chatMessage(for: slides, pictures: pictures.count), files: paths,
+                           group: true, replyTo: gallery.message))
+        } else {
+            guard await deliverMarks(slides, of: record, to: agent, state: state, remember: remember) else { return }
         }
-        if remember { state.oneOff.remove(agent) }
-        else if !connections.contains(where: { $0.other(than: id) == agent }) { state.oneOff.insert(agent) }
-        connect(id, agent)
-        let mention = BoardMention(name: record.name, type: ElementKind.image.rawValue, id: id)
-        let text = pictures.count == 1
-            ? ImageMarks.message(for: slides[0].marks, on: mention, pixelSize: slides[0].pixelSize, marked: slides[0].marked)
-            : ImageMarks.message(for: slides, on: mention, pictures: pictures.count)
-        send(.deliver(from: id, text: text, to: agent))
-        if remember { lastMarkedAgent = agent }
         for index in marked {
             states[index].marks = []
             states[index].selected = nil
@@ -233,6 +225,34 @@ extension AgentStore {
         try? await Task.sleep(for: .seconds(2.5))
         state.sent = nil
         onMediaNote?(record.file)
+    }
+
+    /// Gives a board image's marks to `agent`, connecting it to the image. False when the marked
+    /// copies couldn't reach the host.
+    private func deliverMarks(_ slides: [ImageMarks.Slide], of record: ImageRecord, to agent: UUID, state: ImageMarks, remember: Bool) async -> Bool {
+        let id = record.id, pictures = record.pictures
+        if let host {
+            // The host's core reads the marked copies from its own folder.
+            for slide in slides {
+                do { try await upload(slide.marked) { _ in } } catch {
+                    for slide in slides where !images.contains(where: { $0.pictures.contains { $0.file == slide.marked } }) {
+                        ImageFiles.remove(slide.marked, in: dataFolder)
+                    }
+                    state.failure = L("Couldn't send the picture to \(host.name). Nothing was sent.")
+                    return false
+                }
+            }
+        }
+        if remember { state.oneOff.remove(agent) }
+        else if !connections.contains(where: { $0.other(than: id) == agent }) { state.oneOff.insert(agent) }
+        connect(id, agent)
+        let mention = BoardMention(name: record.name, type: ElementKind.image.rawValue, id: id)
+        let text = pictures.count == 1
+            ? ImageMarks.message(for: slides[0].marks, on: mention, pixelSize: slides[0].pixelSize, marked: slides[0].marked)
+            : ImageMarks.message(for: slides, on: mention, pictures: pictures.count)
+        send(.deliver(from: id, text: text, to: agent))
+        if remember { lastMarkedAgent = agent }
+        return true
     }
 
     /// A sample picture with annotations on it, to look at them (`AGENTBOARD_SHOW=image-marks`,

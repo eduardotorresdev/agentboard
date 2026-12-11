@@ -6,6 +6,7 @@
       "\/tmp\/log.txt"
     ],
     "group" : true,
+    "replyTo" : "00000005-ABCD-4EF0-8A1B-000000000005",
     "text" : "run the tests"
   }
 }

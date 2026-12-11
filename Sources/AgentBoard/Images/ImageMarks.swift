@@ -166,6 +166,25 @@ final class ImageMarks {
         return text
     }
 
+    /// The annotations on pictures an agent sent in a chat, answering it there; the marked copies
+    /// go with the message as its files, in the order of `slides`.
+    nonisolated static func chatMessage(for slides: [Slide], pictures: Int) -> String {
+        let count = slides.reduce(0) { $0 + $1.marks.count }
+        var text = "Annotations on the \(pictures == 1 ? "picture" : "pictures") you sent: \(count) \(count == 1 ? "mark" : "marks")"
+        text += pictures == 1 ? ".\n" : " on \(slides.count) of the \(pictures) pictures.\n"
+        text += "Each area is x, y, width, height in the picture's pixels, from the top left corner. "
+        text += "The attached files are the marked pictures, with the numbered marks drawn on them, in this order.\n"
+        for slide in slides {
+            text += "\n" + (pictures == 1 ? "" : "Picture \(slide.number), ") + "\(Int(slide.pixelSize.width))×\(Int(slide.pixelSize.height)) pixels:\n"
+            for (index, mark) in slide.marks.enumerated() {
+                let area = mark.area.integral
+                let remark = mark.text.replacingOccurrences(of: "\n", with: "\n   ")
+                text += "\(index + 1). Area \(Int(area.minX)), \(Int(area.minY)), \(Int(area.width)), \(Int(area.height))\n   \(remark)\n"
+            }
+        }
+        return text
+    }
+
     /// `image` (the picture, maybe decoded smaller than `pixelSize`) with the numbered areas drawn on it, as PNG.
     nonisolated static func render(_ image: CGImage, marks: [ImageMark], pixelSize: CGSize) -> Data? {
         let width = image.width, height = image.height
@@ -651,6 +670,11 @@ extension AgentStore {
     /// Who an image's annotations can go to: the board's agents, those connected to the image, the
     /// recommended one and the one Send goes to (the user's pick, else the recommended).
     func markTarget(of record: ImageRecord, _ state: ImageMarks) -> (agents: [AgentRecord], connected: [UUID], recommended: UUID?, target: AgentRecord?) {
+        // A chat's pictures go back to the agent that sent them, and only to it.
+        if let gallery = chatGalleries[record.id] {
+            let sender = gallery.sender.flatMap { self.record($0) }
+            return (sender.map { [$0] } ?? [], sender.map { [$0.id] } ?? [], sender?.id, sender)
+        }
         let agents = agents(in: record.worktree).filter { $0.runner == nil }
         let connected = connections.compactMap { $0.other(than: record.id) }.filter { peer in agents.contains { $0.id == peer } }
         let recommended = ImageMarks.recommended(connected: connected, last: lastMarkedAgent, all: agents.map(\.id), oneOff: state.oneOff)

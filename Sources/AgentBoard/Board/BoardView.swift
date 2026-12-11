@@ -3755,7 +3755,9 @@ extension BoardView {
 
             let views = chatViews[record.id] ?? {
                 let host = FileTreeHost()
-                let content = NSHostingView(rootView: Zoomed(host: host) { ChatView(chats: chats, id: record.id) })
+                let content = NSHostingView(rootView: Zoomed(host: host) {
+                    ChatView(chats: chats, id: record.id) { [weak self] gallery in self?.openGallery(gallery) }
+                })
                 let views = (host: host, content: content as NSView)
                 chatViews[record.id] = views
                 return views

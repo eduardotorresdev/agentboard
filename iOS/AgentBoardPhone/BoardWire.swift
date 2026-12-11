@@ -324,6 +324,8 @@ struct BoardSnapshot: Decodable {
     /// The chat cards (a file tree's shape) and their messages; nil from a core that predates them.
     let chats: [FileTreeRecord]?
     let chatMessages: [ChatMessage]?
+    /// Who is writing an answer in a chat; nil from a core that predates it.
+    let chatTyping: [ChatTyping]?
     let eventSources: [EventSourceRecord]?
     let imageGroups: [ImageGroup]?
     let sketches: [SketchItem]?
@@ -356,6 +358,8 @@ enum BoardUpdate: Decodable {
     /// New chat messages, the phone's own too, oldest first.
     case chatMessages([ChatMessage])
     case chatCleared(chat: UUID, agent: UUID)
+    /// Every agent writing an answer in a chat now, whole.
+    case chatTyping([ChatTyping])
     /// How to reach a card's stream; nil while no Mac board serves them.
     case streamTicket(card: UUID, port: Int?, token: String?)
     /// The answer to a createProject or createWorktree: the new folder, or why not.
@@ -413,10 +417,11 @@ enum BoardSay {
     /// The user's message to `agent` in a chat card: the core keeps it and types it into the agent's terminal.
     /// `files` are paths on the host the attachments were copied to. As a group, the core sends
     /// it to the agents it names with `@`, else to every agent joined to the card (`agent` is for
-    /// a core from before groups).
-    static func sendChat(_ chat: UUID, to agent: UUID, _ text: String, files: [String] = []) -> Data {
+    /// a core from before groups). `replyTo`, an agent's message, sends it to that message's author alone.
+    static func sendChat(_ chat: UUID, to agent: UUID, _ text: String, files: [String] = [], replyTo: UUID? = nil) -> Data {
         var said: [String: Any] = ["chat": chat.uuidString, "agent": agent.uuidString, "text": text, "group": true]
         if !files.isEmpty { said["files"] = files }
+        if let replyTo { said["replyTo"] = replyTo.uuidString }
         return json(["sendChat": said])
     }
 

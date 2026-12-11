@@ -61,19 +61,36 @@ extension HostLink {
                 return
             }
             let file = ImageMarks.fileName(for: png)
-            guard await storePicture(png, as: file) else {
-                state.failure = "Couldn't send the picture to \(host.name). Nothing was sent."
-                return
+            // A chat's marked copies go as the answer's attachments; a board image's into the pictures folder.
+            let marked: String
+            if chatGalleries[item.id] != nil {
+                guard let path = try? await uploadAttachment(png, named: file) else {
+                    state.failure = "Couldn't attach the marked picture. Nothing was sent."
+                    return
+                }
+                marked = path
+            } else {
+                guard await storePicture(png, as: file) else {
+                    state.failure = "Couldn't send the picture to \(host.name). Nothing was sent."
+                    return
+                }
+                marked = file
             }
-            slides.append(ImageMarks.Slide(number: index + 1, marks: marks, pixelSize: pixels, marked: file))
+            slides.append(ImageMarks.Slide(number: index + 1, marks: marks, pixelSize: pixels, marked: marked))
         }
-        drawLine(from: item.id, to: agent.id)
-        let mention = BoardMention(name: item.name, type: "image", id: item.id)
-        let text = pictures.count == 1
-            ? ImageMarks.message(for: slides[0].marks, on: mention, pixelSize: slides[0].pixelSize, marked: slides[0].marked)
-            : ImageMarks.message(for: slides, on: mention, pictures: pictures.count)
-        send(BoardSay.deliver(from: item.id, text: text, to: agent.id))
-        lastMarkedAgent = agent.id
+        if let gallery = chatGalleries[item.id] {
+            // Back in the chat, to the agent that sent the pictures.
+            send(BoardSay.sendChat(gallery.chat, to: agent.id, ImageMarks.chatMessage(for: slides, pictures: pictures.count),
+                                   files: slides.map(\.marked), replyTo: gallery.message))
+        } else {
+            drawLine(from: item.id, to: agent.id)
+            let mention = BoardMention(name: item.name, type: "image", id: item.id)
+            let text = pictures.count == 1
+                ? ImageMarks.message(for: slides[0].marks, on: mention, pixelSize: slides[0].pixelSize, marked: slides[0].marked)
+                : ImageMarks.message(for: slides, on: mention, pictures: pictures.count)
+            send(BoardSay.deliver(from: item.id, text: text, to: agent.id))
+            lastMarkedAgent = agent.id
+        }
         for index in marked {
             states[index].marks = []
             states[index].selected = nil

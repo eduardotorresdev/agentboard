@@ -178,7 +178,8 @@ struct GalleryView: View {
                 }
                 .onChange(of: fitted, initial: true) { _, fitted in model.fitted = fitted }
                 if pictures.count > 1 { strip(record, pictures: pictures, index: index) } else { Spacer().frame(height: 70) }
-                bar(record)
+                // The user's own pictures in a chat have no one to mark them for.
+                if store.chatGalleries[record.id].map({ $0.sender != nil }) ?? true { bar(record) }
             }
             .animation(.snappy, value: index)
         }
@@ -356,7 +357,9 @@ struct GalleryView: View {
             } label: { Label(L("Mark"), systemImage: "highlighter") }
                 .buttonStyle(MarkButtonStyle(kind: current.marking ? .on : .plain))
                 .help(L("Drag over the picture to mark an area and say what should change there."))
-            if let target {
+            if store.chatGalleries[record.id] != nil {
+                // A chat's pictures go back to their sender: no one else to pick.
+            } else if let target {
                 Menu {
                     ForEach(agents, id: \.id) { agent in
                         Button { cover.agent = agent.id } label: {
