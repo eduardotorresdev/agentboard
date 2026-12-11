@@ -2,34 +2,55 @@ import AgentRuntime
 import PencilKit
 import SwiftUI
 
-/// A picture opened to mark: drag the marker over an area, say what should change there, send the marks to an agent.
+/// A picture opened large, or a gallery to flip through like slides: pinch or double-tap to zoom, drag to move it, mark
+/// any picture with the marker, then send every picture's marks to an agent in one message.
 struct ImageMarksPage: View {
     let link: HostLink
     let item: Media
     @Environment(\.dismiss) private var dismiss
-    @State private var state: ImageMarks
+    @State private var index = 0
     @State private var stroke: MarkerStroke?
     /// The marker's path while a finger drags, in screen points over the picture.
     @State private var live: [CGPoint]?
     @State private var remark = ""
     @FocusState private var typing: Bool
+    /// How much larger than fitted the picture shows, and how far it is moved from the middle.
+    @State private var zoom: CGFloat = 1
+    @State private var pan: CGSize = .zero
+    /// Where a pinch or a drag started from.
+    @State private var gestureStart: (zoom: CGFloat, pan: CGSize)?
+    /// Two fingers are pinching: the marker doesn't draw meanwhile.
+    @State private var pinching = false
+
+    static let maximumZoom: CGFloat = 8
 
     init(link: HostLink, item: Media) {
         self.link = link
         self.item = item
-        _state = State(initialValue: link.marks(of: item))
     }
 
-    private var picture: UIImage? { link.files[item.file].flatMap { UIImage(data: $0) } }
+    /// The card as it is now: an agent may stack more pictures while it is open.
+    private var current: Media { link.media.first { $0.id == item.id } ?? item }
+    private var pictures: [Media.Picture] { current.pictures }
+    private var shownIndex: Int { min(index, pictures.count - 1) }
+    private var state: ImageMarks { link.marks(of: current, picture: shownIndex) }
+    /// The top picture's state: who gets the marks, and how sending went.
+    private var cover: ImageMarks { link.marks(of: current) }
+    private var picture: UIImage? { link.files[pictures[shownIndex].file].flatMap { UIImage(data: $0) } }
     private var agents: [Card] { link.cards(in: item.worktree).filter { $0.runner == nil } }
     private var connected: [UUID] { link.lines.compactMap { $0.a == item.id ? $0.b : $0.b == item.id ? $0.a : nil }.filter { id in agents.contains { $0.id == id } } }
     private var recommended: UUID? { ImageMarks.recommended(connected: connected, last: link.lastMarkedAgent, all: agents.map(\.id)) }
-    private var target: Card? { agents.first { $0.id == state.agent } ?? agents.first { $0.id == recommended } }
+    private var target: Card? { agents.first { $0.id == cover.agent } ?? agents.first { $0.id == recommended } }
+    /// Marks with a remark on every picture.
+    private var total: Int { pictures.indices.reduce(0) { $0 + link.marks(of: current, picture: $1).kept.count } }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
+            HStack(spacing: 10) {
                 Text(item.name).font(Theme.Font.title).foregroundStyle(Theme.ink).lineLimit(1)
+                if pictures.count > 1 {
+                    Text("\(shownIndex + 1) of \(pictures.count)").font(Theme.Font.label.monospacedDigit()).foregroundStyle(Theme.inkMuted)
+                }
                 Spacer()
                 Button("Done") { dismiss() }
                     .buttonStyle(SolidButton(fill: Theme.surfaceDeep, text: Theme.ink))
@@ -37,13 +58,29 @@ struct ImageMarksPage: View {
             }
             .padding(.horizontal, 16).padding(.vertical, 8)
             canvas
+            if pictures.count > 1 { strip }
             panel
         }
         .background(Theme.window.ignoresSafeArea())
         .animation(.snappy, value: state.selected)
         .animation(.snappy, value: state.footerOpen)
         .animation(.snappy, value: state.marking)
-        .task { link.fetch(item.file) }
+        .task(id: pictures.count) { pictures.forEach { link.fetch($0.file) } }
+    }
+
+    /// Goes to picture `number`: the marker, on or off, goes along; the zoom starts over.
+    private func show(_ number: Int) {
+        guard pictures.indices.contains(number), number != shownIndex else { return }
+        let old = state, new = link.marks(of: current, picture: number)
+        new.marking = old.marking
+        new.size = old.size
+        old.marking = false
+        old.select(nil)
+        withAnimation(.snappy) {
+            index = number
+            zoom = 1
+            pan = .zero
+        }
     }
 
     // MARK: Picture
@@ -51,9 +88,10 @@ struct ImageMarksPage: View {
     private var canvas: some View {
         GeometryReader { geometry in
             if let picture {
-                let pixels = item.pixelSize ?? CGSize(width: picture.size.width * picture.scale, height: picture.size.height * picture.scale)
+                let pixels = pictures[shownIndex].pixelSize ?? CGSize(width: picture.size.width * picture.scale, height: picture.size.height * picture.scale)
                 let fit = min(geometry.size.width / max(pixels.width, 1), geometry.size.height / max(pixels.height, 1))
-                let shown = CGSize(width: pixels.width * fit, height: pixels.height * fit)
+                let fitted = CGSize(width: pixels.width * fit, height: pixels.height * fit)
+                let shown = CGSize(width: fitted.width * zoom, height: fitted.height * zoom)
                 let layout = ImageMarksLayout(picture: shown, pixelSize: pixels)
                 ZStack(alignment: .topLeading) {
                     Image(uiImage: picture).resizable().frame(width: shown.width, height: shown.height)
@@ -63,10 +101,119 @@ struct ImageMarksPage: View {
                 }
                 .frame(width: shown.width, height: shown.height, alignment: .topLeading)
                 .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+                .offset(pan)
                 .frame(width: geometry.size.width, height: geometry.size.height)
+                .contentShape(.rect)
+                .clipped()
+                .id(shownIndex)
+                .simultaneousGesture(pinch(fitted: fitted, area: geometry.size))
+                .simultaneousGesture(move(fitted: fitted, area: geometry.size))
+                .onTapGesture(count: 2) { location in
+                    guard !state.marking else { return }
+                    withAnimation(.snappy) {
+                        let anchor = CGSize(width: location.x - geometry.size.width / 2, height: location.y - geometry.size.height / 2)
+                        let to: CGFloat = zoom > 1 ? 1 : 2.5
+                        pan = Self.clamped(Self.anchoredPan(pan, from: zoom, to: to, at: anchor), fitted: fitted, zoom: to, area: geometry.size)
+                        zoom = to
+                    }
+                }
             } else {
                 Theme.surfaceDeep.clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)).padding(16)
             }
+        }
+    }
+
+    /// Two fingers zoom where they pinch, the marker on or off.
+    private func pinch(fitted: CGSize, area: CGSize) -> some Gesture {
+        MagnifyGesture()
+            .onChanged { value in
+                if gestureStart == nil {
+                    gestureStart = (zoom, pan)
+                    pinching = true
+                    stroke = nil
+                    live = nil
+                }
+                guard let start = gestureStart else { return }
+                let to = min(max(start.zoom * value.magnification, 1), Self.maximumZoom)
+                let anchor = CGSize(width: value.startLocation.x - area.width / 2, height: value.startLocation.y - area.height / 2)
+                zoom = to
+                pan = Self.clamped(Self.anchoredPan(start.pan, from: start.zoom, to: to, at: anchor), fitted: fitted, zoom: to, area: area)
+            }
+            .onEnded { _ in
+                gestureStart = nil
+                pinching = false
+            }
+    }
+
+    /// Without the marker one finger moves a zoomed picture, or swipes to the next picture when it isn't zoomed.
+    private func move(fitted: CGSize, area: CGSize) -> some Gesture {
+        DragGesture(minimumDistance: 8)
+            .onChanged { drag in
+                guard !state.marking, !pinching, zoom > 1 else { return }
+                if gestureStart == nil { gestureStart = (zoom, pan) }
+                guard let start = gestureStart else { return }
+                pan = Self.clamped(CGSize(width: start.pan.width + drag.translation.width, height: start.pan.height + drag.translation.height),
+                                   fitted: fitted, zoom: zoom, area: area)
+            }
+            .onEnded { drag in
+                defer { if !pinching { gestureStart = nil } }
+                guard !state.marking, !pinching, zoom <= 1, abs(drag.translation.width) > 60, abs(drag.translation.width) > abs(drag.translation.height) else { return }
+                show(shownIndex + (drag.translation.width < 0 ? 1 : -1))
+            }
+    }
+
+    /// Where the picture moves so the point `anchor` away from the middle stays under it when the zoom goes `from` → `to`.
+    nonisolated static func anchoredPan(_ pan: CGSize, from: CGFloat, to: CGFloat, at anchor: CGSize) -> CGSize {
+        let ratio = to / max(from, 0.0001)
+        return CGSize(width: anchor.width - (anchor.width - pan.width) * ratio, height: anchor.height - (anchor.height - pan.height) * ratio)
+    }
+
+    /// Never moved past its edges: a zoomed picture always covers the area where it can.
+    nonisolated static func clamped(_ pan: CGSize, fitted: CGSize, zoom: CGFloat, area: CGSize) -> CGSize {
+        let room = CGSize(width: max(0, (fitted.width * zoom - area.width) / 2), height: max(0, (fitted.height * zoom - area.height) / 2))
+        return CGSize(width: min(max(pan.width, -room.width), room.width), height: min(max(pan.height, -room.height), room.height))
+    }
+
+    /// Every picture, small: a tap goes to it; a number says how many marks it has.
+    private var strip: some View {
+        ScrollViewReader { scroller in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(Array(pictures.enumerated()), id: \.offset) { number, picture in
+                        let marks = link.marks(of: current, picture: number).kept.count
+                        Button { show(number) } label: {
+                            ZStack {
+                                Theme.surfaceDeep
+                                if let data = link.files[picture.file], let image = Thumbnails.image(picture.file, data: data, width: 72) {
+                                    Image(uiImage: image).resizable().scaledToFill()
+                                }
+                            }
+                            .frame(width: 64, height: 44)
+                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous))
+                            .padding(3)
+                            .background(number == shownIndex ? Theme.accent : Theme.surface,
+                                        in: RoundedRectangle(cornerRadius: Theme.Radius.thumb + 3, style: .continuous))
+                            .overlay(alignment: .topTrailing) {
+                                if marks > 0 {
+                                    Text(verbatim: "\(marks)")
+                                        .font(Theme.Font.caption.monospacedDigit().weight(.bold))
+                                        .foregroundStyle(Theme.onAccent)
+                                        .padding(.horizontal, 5)
+                                        .frame(minWidth: 18, minHeight: 18)
+                                        .background(Theme.accent, in: Capsule())
+                                        .offset(x: 5, y: -5)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .id(number)
+                        .accessibilityLabel("Picture \(number + 1)")
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+            }
+            .onChange(of: shownIndex) { _, number in withAnimation(.snappy) { scroller.scrollTo(number, anchor: .center) } }
         }
     }
 
@@ -77,6 +224,7 @@ struct ImageMarksPage: View {
                 .contentShape(.rect)
                 .gesture(DragGesture(minimumDistance: 0)
                     .onChanged { drag in
+                        guard !pinching else { return }
                         if stroke == nil { stroke = MarkerStroke(start: drag.startLocation) }
                         let was = stroke?.isDrawing ?? false
                         stroke?.move(to: drag.location, layout)
@@ -85,7 +233,7 @@ struct ImageMarksPage: View {
                     }
                     .onEnded { drag in
                         defer { stroke = nil; live = nil }
-                        guard let stroke else { return }
+                        guard !pinching, let stroke else { return }
                         guard stroke.isDrawing else { return state.select(layout.mark(at: stroke.start, in: state.marks)?.id) }
                         if let mark = stroke.finished(at: drag.location, layout, size: state.size) {
                             state.marks.append(mark)
@@ -178,16 +326,16 @@ struct ImageMarksPage: View {
     }
 
     @ViewBuilder private var footer: some View {
-        if let sent = state.sent {
+        if let sent = cover.sent {
             Text(sent).font(Theme.Font.label).foregroundStyle(Theme.deep)
             Text("The annotations are gone from the picture. The agent has them.").font(Theme.Font.caption).foregroundStyle(Theme.inkMuted)
         } else {
-            if !state.footerOpen {
+            if total == 0 {
                 Text(state.marking ? "Drag over the picture to mark an area." : "Marks areas of the picture for an agent to change.")
                     .font(Theme.Font.caption).foregroundStyle(Theme.inkMuted)
             }
             tools
-            if state.footerOpen { sending }
+            if total > 0 { sending }
         }
     }
 
@@ -226,7 +374,7 @@ struct ImageMarksPage: View {
             if let target {
                 Menu {
                     ForEach(agents) { agent in
-                        Button { state.agent = agent.id } label: {
+                        Button { cover.agent = agent.id } label: {
                             Text(agent.id == recommended ? "\(agent.name) - Recommended" : agent.name)
                             Text(connected.contains(agent.id) ? "Connected to this image"
                                 : agent.id == agents.first?.id ? "First agent on the board - sending connects it to this image"
@@ -237,16 +385,17 @@ struct ImageMarksPage: View {
                     .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                 Button("Send") { send(to: target) }
                     .buttonStyle(SolidButton())
-                    .disabled(state.sending)
+                    .disabled(cover.sending)
             } else {
                 addAgent
             }
         }
-        if let failure = state.failure {
+        if let failure = cover.failure {
             Text(failure).font(Theme.Font.caption).foregroundStyle(Theme.danger)
         } else if let target {
-            let count = state.kept.count
-            Text(count == 1 ? "Send delivers it with the picture to \(target.name), then clears it." : "Send delivers all \(count) with the picture to \(target.name), then clears them.")
+            let count = total
+            Text(pictures.count > 1 ? "Send delivers the \(count) marks of every picture to \(target.name) in one message, then clears them."
+                 : count == 1 ? "Send delivers it with the picture to \(target.name), then clears it." : "Send delivers all \(count) with the picture to \(target.name), then clears them.")
                 .font(Theme.Font.caption).foregroundStyle(Theme.inkMuted)
         } else {
             Text("No agent on this board. Add agent creates one, then Send works.").font(Theme.Font.caption).foregroundStyle(Theme.inkMuted)
@@ -270,9 +419,7 @@ struct ImageMarksPage: View {
     }
 
     private func send(to agent: Card) {
-        guard let picture, let cg = Self.upright(picture) else { return }
-        let pixels = item.pixelSize ?? CGSize(width: cg.width, height: cg.height)
-        Task { await link.sendMarks(state, of: item, picture: cg, pixelSize: pixels, to: agent) }
+        Task { await link.sendMarks(of: current, to: agent) }
     }
 
     /// The picture's pixels the way it is seen: a camera's turned photo drawn upright.

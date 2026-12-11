@@ -54,6 +54,7 @@ extension HostLink {
         } else if media.contains(where: { $0.id == id }) {
             ImageMarks.forget(id)
             imageMarks[id] = nil
+            slideMarks = slideMarks.filter { !$0.key.hasPrefix(id.uuidString) }
             shown(BoardSay.removeImage(id), as: "imageRemoved")
         } else if fileTrees.contains(where: { $0.id == id }) {
             shown(BoardSay.removeFileTree(id), as: "fileTreeRemoved")

@@ -18,40 +18,69 @@ extension HostLink {
         return false
     }
 
-    /// The marks being drawn on `item`: the same state each time it is opened, so a send still going shows when it is reopened.
-    func marks(of item: Media) -> ImageMarks {
-        if let state = imageMarks[item.id], state.file == item.file { return state }
-        let state = ImageMarks(file: item.file, image: item.id)
-        imageMarks[item.id] = state
+    /// The marks being drawn on `item`'s picture at `picture` (0 the top one): the same state each time it is opened, so
+    /// a send still going shows when it is reopened.
+    func marks(of item: Media, picture: Int = 0) -> ImageMarks {
+        let pictures = item.pictures
+        let file = pictures.indices.contains(picture) ? pictures[picture].file : item.file
+        if picture == 0 {
+            if let state = imageMarks[item.id], state.file == file { return state }
+            let state = ImageMarks(file: file, image: item.id)
+            imageMarks[item.id] = state
+            return state
+        }
+        let key = "\(item.id.uuidString)/\(picture)"
+        if let state = slideMarks[key], state.file == file { return state }
+        let state = ImageMarks(file: file, image: item.id, slide: picture)
+        slideMarks[key] = state
         return state
     }
 
-    /// Sends the kept marks of `item` to `agent`, as the Mac does: a copy of the picture with them numbered goes to the
-    /// host, the agent is connected to the picture, and it gets the areas and remarks. The marks are cleared once sent.
-    func sendMarks(_ state: ImageMarks, of item: Media, picture: CGImage, pixelSize: CGSize, to agent: Card) async {
-        let marks = state.kept
-        guard !marks.isEmpty, !state.sending else { return }
+    /// Sends every kept mark on `item` to `agent`, as the Mac does, a gallery's pictures in one message: a copy of each
+    /// marked picture with them numbered goes to the host, the agent is connected to the picture, and it gets the areas
+    /// and remarks. The marks are cleared once sent; the top picture's state says how it went.
+    func sendMarks(of item: Media, to agent: Card) async {
+        let pictures = item.pictures
+        let states = pictures.indices.map { marks(of: item, picture: $0) }
+        guard let state = states.first, !state.sending else { return }
+        let marked = states.indices.filter { !states[$0].kept.isEmpty }
+        guard !marked.isEmpty else { return }
         state.failure = nil
-        guard let png = ImageMarks.render(picture, marks: marks, pixelSize: pixelSize) else {
-            state.failure = "Couldn't draw the marks on the picture. Nothing was sent."
-            return
-        }
         state.sending = true
-        let file = ImageMarks.fileName(for: png)
-        guard await storePicture(png, as: file) else {
-            state.sending = false
-            state.failure = "Couldn't send the picture to \(host.name). Nothing was sent."
-            return
+        defer { state.sending = false }
+        var slides: [ImageMarks.Slide] = []
+        for index in marked {
+            let picture = pictures[index], marks = states[index].kept
+            guard let image = files[picture.file].flatMap({ UIImage(data: $0) }), let cg = ImageMarksPage.upright(image) else {
+                state.failure = "A picture isn't here yet. Nothing was sent."
+                return
+            }
+            let pixels = picture.pixelSize ?? CGSize(width: cg.width, height: cg.height)
+            guard let png = ImageMarks.render(cg, marks: marks, pixelSize: pixels) else {
+                state.failure = "Couldn't draw the marks on the picture. Nothing was sent."
+                return
+            }
+            let file = ImageMarks.fileName(for: png)
+            guard await storePicture(png, as: file) else {
+                state.failure = "Couldn't send the picture to \(host.name). Nothing was sent."
+                return
+            }
+            slides.append(ImageMarks.Slide(number: index + 1, marks: marks, pixelSize: pixels, marked: file))
         }
         drawLine(from: item.id, to: agent.id)
-        send(BoardSay.deliver(from: item.id, text: ImageMarks.message(for: marks, on: BoardMention(name: item.name, type: "image", id: item.id),
-                                                                      pixelSize: pixelSize, marked: file), to: agent.id))
+        let mention = BoardMention(name: item.name, type: "image", id: item.id)
+        let text = pictures.count == 1
+            ? ImageMarks.message(for: slides[0].marks, on: mention, pixelSize: slides[0].pixelSize, marked: slides[0].marked)
+            : ImageMarks.message(for: slides, on: mention, pictures: pictures.count)
+        send(BoardSay.deliver(from: item.id, text: text, to: agent.id))
         lastMarkedAgent = agent.id
-        state.marks = []
-        state.selected = nil
-        state.marking = false
-        state.sent = marks.count == 1 ? "Sent 1 annotation to \(agent.name)" : "Sent \(marks.count) annotations to \(agent.name)"
-        state.sending = false
+        for index in marked {
+            states[index].marks = []
+            states[index].selected = nil
+        }
+        states.forEach { $0.marking = false }
+        let count = slides.reduce(0) { $0 + $1.marks.count }
+        state.sent = count == 1 ? "Sent 1 annotation to \(agent.name)" : "Sent \(count) annotations to \(agent.name)"
         try? await Task.sleep(for: .seconds(2.5))
         state.sent = nil
     }

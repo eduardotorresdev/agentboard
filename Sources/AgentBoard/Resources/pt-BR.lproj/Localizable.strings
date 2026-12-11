@@ -997,3 +997,6 @@
 "Picture %lld" = "Foto %lld";
 "Mark areas on any picture; Send delivers them all at once." = "Marque áreas em qualquer foto; Enviar entrega todas de uma vez.";
 "Send delivers %lld marks on %lld pictures to %@ in one message." = "Enviar entrega %lld marcações em %lld fotos para %@ numa mensagem só.";
+"Zoom out (−)" = "Afastar (−)";
+"Shows the whole picture (0)" = "Mostra a foto inteira (0)";
+"Zoom in (+). Pinch or ⌘-scroll zooms where the pointer is; scroll or drag moves." = "Aproximar (+). Pinça ou ⌘ com a rolagem aproxima onde está o ponteiro; rolar ou arrastar move.";

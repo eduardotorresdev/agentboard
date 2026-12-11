@@ -186,6 +186,17 @@ struct ImageMarksTests {
         #expect(GalleryView.fit(CGSize(width: 300, height: 200), in: CGSize(width: 1000, height: 800)) == CGSize(width: 300, height: 200))
     }
 
+    /// Zooming keeps the point under the pointer in place, and a zoomed picture never moves past its edges.
+    @Test func zoomsWhereThePointerIsAndKeepsThePictureInView() {
+        // From all of it to 2×, at 100 points right of the middle: the picture moves 100 left so that point stays.
+        #expect(GalleryView.anchoredPan(.zero, from: 1, to: 2, at: CGSize(width: 100, height: 0)) == CGSize(width: -100, height: 0))
+        #expect(GalleryView.anchoredPan(.zero, from: 2, to: 2, at: CGSize(width: 50, height: 50)) == .zero)
+        let fitted = CGSize(width: 800, height: 400), area = CGSize(width: 800, height: 600)
+        // At 2× it is 1600×800 in 800×600: 400 points of room each side across, 100 up and down.
+        #expect(GalleryView.clamped(CGSize(width: -900, height: 300), fitted: fitted, zoom: 2, area: area) == CGSize(width: -400, height: 100))
+        #expect(GalleryView.clamped(CGSize(width: 50, height: 50), fitted: fitted, zoom: 1, area: area) == .zero)
+    }
+
     /// Piled cards lean by their file, so they stay put, alternate sides, and fan out further when hovered.
     @Test func pilesTheGalleryCards() {
         let first = ImageCardLayer.lean(of: "a.png", at: 0, fanned: false), again = ImageCardLayer.lean(of: "a.png", at: 0, fanned: false)

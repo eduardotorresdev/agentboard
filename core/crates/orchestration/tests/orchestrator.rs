@@ -1028,7 +1028,8 @@ fn the_tools_are_listed_with_their_instructions() {
     assert_eq!(start["required"], json!(["command"]));
     assert_eq!(start["properties"].as_object().unwrap().keys().collect::<Vec<_>>(), ["command", "directory", "name", "timeout", "wait"]);
     assert_eq!(tools[5]["inputSchema"]["properties"]["runner"]["description"], "Which connected runner, by name or id (as list_peers shows it). Needed only when several are connected.");
-    assert_eq!(tools[19]["inputSchema"]["properties"]["path"]["description"], "The video file: absolute, with `~`, or relative to your worktree. MP4, MOV or M4V, up to 200 MB.");
+    let video = tools.as_array().unwrap().iter().find(|tool| tool["name"] == "video_create").unwrap();
+    assert_eq!(video["inputSchema"]["properties"]["path"]["description"], "The video file: absolute, with `~`, or relative to your worktree. MP4, MOV or M4V, up to 200 MB.");
 }
 
 /// Cards and lines are kept on disk by the core, and a new core loads them; its agents keep
@@ -1567,7 +1568,8 @@ fn agents_stack_pictures_into_a_gallery() {
     assert_eq!((record.pixel_size, record.stack.len(), record.stack[0].pixel_size), (connections::Size::new(800.0, 400.0), 1, connections::Size::new(400.0, 800.0)));
 
     assert_eq!(core.call("image_add", json!({"paths": ["two.png", "one.png"]}), a.id), ("Stacked 2 pictures on “Flow”; it is a gallery of 4.".to_string(), false));
-    assert_eq!(stored(&core).len(), 4);
+    // Files are named by their content: the same picture stacked again is kept once.
+    assert_eq!(stored(&core).len(), 2);
     let read = core.call_result("image_read", json!({"picture": 2}), a.id);
     assert_eq!(read["content"][0]["text"], "Flow, picture 2 of 4, 400×800 pixels.");
     assert_eq!(core.call("image_read", json!({"picture": 5}), a.id), ("“Flow” has 4 pictures; `picture` is 1 to 4.".to_string(), true));

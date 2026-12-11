@@ -13,6 +13,15 @@ final class GalleryModel {
     /// 1 going forward, -1 back: the side the next picture comes in from.
     private(set) var direction: CGFloat = 1
     @ObservationIgnored var close: () -> Void = {}
+    /// How much larger than fitted the picture shows, from 1 (all of it) up to `maximumZoom`.
+    private(set) var zoom: CGFloat = 1
+    /// How far the zoomed picture is moved from the middle, in screen points.
+    private(set) var pan: CGSize = .zero
+    /// The picture fitted, and the area it shows in: their sizes and the area's middle in the host's points.
+    @ObservationIgnored var fitted: CGSize = .zero
+    @ObservationIgnored var area: CGRect = .zero
+
+    static let maximumZoom: CGFloat = 8
 
     init(store: AgentStore, id: UUID) {
         self.store = store
@@ -31,6 +40,30 @@ final class GalleryModel {
         old.select(nil)
         direction = index > self.index ? 1 : -1
         self.index = index
+        zoom = 1
+        pan = .zero
+    }
+
+    /// Zooms by `factor` keeping the picture's point under `anchor` (host points; the middle when nil) in place.
+    func zoom(by factor: CGFloat, at anchor: CGPoint? = nil) {
+        zoom(to: zoom * factor, at: anchor)
+    }
+
+    func zoom(to wanted: CGFloat, at anchor: CGPoint? = nil) {
+        let new = min(max(wanted, 1), Self.maximumZoom)
+        let point = anchor.map { CGSize(width: $0.x - area.midX, height: $0.y - area.midY) } ?? .zero
+        let pan = GalleryView.anchoredPan(pan, from: zoom, to: new, at: point)
+        zoom = new
+        self.pan = GalleryView.clamped(pan, fitted: fitted, zoom: new, area: area.size)
+    }
+
+    func move(by delta: CGSize) {
+        pan = GalleryView.clamped(CGSize(width: pan.width + delta.width, height: pan.height + delta.height), fitted: fitted, zoom: zoom, area: area.size)
+    }
+
+    /// Double-click: in to 2.5× where it was clicked, or back to all of it.
+    func toggleZoom(at anchor: CGPoint?) {
+        if zoom > 1 { zoom(to: 1) } else { zoom(to: 2.5, at: anchor) }
     }
 
     func step(_ by: Int) { show(min(max(index + by, 0), count - 1)) }
@@ -56,11 +89,29 @@ final class GalleryHost: NSHostingView<GalleryView> {
     override var acceptsFirstResponder: Bool { true }
 
     override func keyDown(with event: NSEvent) {
-        switch event.keyCode {
-        case 123: model.step(-1)
-        case 124: model.step(1)
-        case 53: model.escape()
+        switch (event.keyCode, event.charactersIgnoringModifiers) {
+        case (123, _): model.step(-1)
+        case (124, _): model.step(1)
+        case (53, _): model.escape()
+        case (_, "="), (_, "+"): withAnimation(.snappy) { model.zoom(by: 1.5) }
+        case (_, "-"): withAnimation(.snappy) { model.zoom(by: 1 / 1.5) }
+        case (_, "0"): withAnimation(.snappy) { model.zoom(to: 1) }
         default: super.keyDown(with: event)
+        }
+    }
+
+    /// A pinch zooms where the fingers are.
+    override func magnify(with event: NSEvent) {
+        model.zoom(by: 1 + event.magnification, at: convert(event.locationInWindow, from: nil))
+    }
+
+    /// Two fingers or the wheel move a zoomed picture; ⌘ with the wheel zooms.
+    override func scrollWheel(with event: NSEvent) {
+        if event.modifierFlags.contains(.command) {
+            model.zoom(by: 1 + event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 0.01 : 0.1), at: convert(event.locationInWindow, from: nil))
+        } else {
+            let scale: CGFloat = event.hasPreciseScrollingDeltas ? 1 : 10
+            model.move(by: CGSize(width: event.scrollingDeltaX * scale, height: event.scrollingDeltaY * scale))
         }
     }
 }
@@ -72,6 +123,8 @@ struct GalleryView: View {
     let model: GalleryModel
     let addAgent: (any AgentProvider) -> Void
     @State private var appeared = false
+    /// How far the current drag has moved the picture so far.
+    @State private var dragged: CGSize = .zero
 
     private static let side: CGFloat = 76
     private static let top: CGFloat = 56
@@ -103,18 +156,28 @@ struct GalleryView: View {
                 header(record, index: index, count: pictures.count)
                     .frame(height: Self.top)
                 ZStack {
-                    HStack {
-                        arrow(-1, enabled: index > 0)
-                        Spacer()
-                        arrow(1, enabled: index < pictures.count - 1)
+                    if pictures.count > 1 {
+                        HStack {
+                            arrow(-1, enabled: index > 0)
+                            Spacer()
+                            arrow(1, enabled: index < pictures.count - 1)
+                        }
+                        .padding(.horizontal, 18)
+                        .zIndex(1)
                     }
-                    .padding(.horizontal, 18)
-                    slide(record, picture: picture, index: index, size: fitted, room: fitted.width + (geometry.size.width - fitted.width) / 2)
+                    let shown = CGSize(width: fitted.width * model.zoom, height: fitted.height * model.zoom)
+                    slide(record, picture: picture, index: index, size: shown, room: shown.width / 2 + geometry.size.width / 2 - model.pan.width)
+                        .offset(model.pan)
                         .id(index)
                         .transition(.asymmetric(insertion: .offset(x: model.direction * 90).combined(with: .opacity), removal: .opacity))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                strip(record, pictures: pictures, index: index)
+                .clipped()
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                    model.area = CGRect(x: frame.minX + Self.side, y: frame.minY, width: max(0, frame.width - Self.side * 2), height: frame.height)
+                }
+                .onChange(of: fitted, initial: true) { _, fitted in model.fitted = fitted }
+                if pictures.count > 1 { strip(record, pictures: pictures, index: index) } else { Spacer().frame(height: 70) }
                 bar(record)
             }
             .animation(.snappy, value: index)
@@ -130,8 +193,11 @@ struct GalleryView: View {
     private func header(_ record: ImageRecord, index: Int, count: Int) -> some View {
         HStack(spacing: 10) {
             Text(record.name).font(Theme.Font.title).foregroundStyle(Theme.ink).lineLimit(1)
-            Text(L("\(index + 1) of \(count)")).font(Theme.Font.label.monospacedDigit()).foregroundStyle(Theme.inkMuted)
+            if count > 1 {
+                Text(L("\(index + 1) of \(count)")).font(Theme.Font.label.monospacedDigit()).foregroundStyle(Theme.inkMuted)
+            }
             Spacer()
+            zoomControls
             Button { model.close() } label: {
                 Image(systemName: "xmark").font(.system(size: 13, weight: .semibold)).frame(width: 30, height: 30)
                     .background(Theme.surface, in: Circle())
@@ -141,6 +207,36 @@ struct GalleryView: View {
             .help(L("Closes the gallery. Esc does too."))
         }
         .padding(.horizontal, 20)
+    }
+
+    /// Out, how near it is (a click shows all of it again), in.
+    private var zoomControls: some View {
+        HStack(spacing: 4) {
+            Button { withAnimation(.snappy) { model.zoom(by: 1 / 1.5) } } label: { Image(systemName: "minus").frame(width: 14) }
+                .buttonStyle(MarkButtonStyle())
+                .disabled(model.zoom <= 1)
+                .help(L("Zoom out (−)"))
+            Button { withAnimation(.snappy) { model.zoom(to: 1) } } label: { Text(verbatim: "\(Int((model.zoom * 100).rounded()))%").monospacedDigit().frame(minWidth: 40) }
+                .buttonStyle(MarkButtonStyle())
+                .help(L("Shows the whole picture (0)"))
+            Button { withAnimation(.snappy) { model.zoom(by: 1.5) } } label: { Image(systemName: "plus").frame(width: 14) }
+                .buttonStyle(MarkButtonStyle())
+                .disabled(model.zoom >= GalleryModel.maximumZoom)
+                .help(L("Zoom in (+). Pinch or ⌘-scroll zooms where the pointer is; scroll or drag moves."))
+        }
+        .padding(.trailing, 6)
+    }
+
+    /// Where the picture moves so the point `anchor` away from the middle stays under it when the zoom goes `from` → `to`.
+    nonisolated static func anchoredPan(_ pan: CGSize, from: CGFloat, to: CGFloat, at anchor: CGSize) -> CGSize {
+        let ratio = to / max(from, 0.0001)
+        return CGSize(width: anchor.width - (anchor.width - pan.width) * ratio, height: anchor.height - (anchor.height - pan.height) * ratio)
+    }
+
+    /// Kept so the zoomed picture always covers the area where it can: never moved past its edges.
+    nonisolated static func clamped(_ pan: CGSize, fitted: CGSize, zoom: CGFloat, area: CGSize) -> CGSize {
+        let room = CGSize(width: max(0, (fitted.width * zoom - area.width) / 2), height: max(0, (fitted.height * zoom - area.height) / 2))
+        return CGSize(width: min(max(pan.width, -room.width), room.width), height: min(max(pan.height, -room.height), room.height))
     }
 
     private func arrow(_ step: Int, enabled: Bool) -> some View {
@@ -162,6 +258,15 @@ struct GalleryView: View {
         return GalleryPicture(file: picture.file, dataFolder: store.dataFolder)
             .frame(width: size.width, height: size.height)
             .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+            // Without the marker: double-click zooms, a drag moves the zoomed picture.
+            .gesture(DragGesture(minimumDistance: 2).onChanged { drag in
+                model.move(by: CGSize(width: drag.translation.width - dragged.width, height: drag.translation.height - dragged.height))
+                dragged = drag.translation
+            }.onEnded { _ in dragged = .zero }, isEnabled: !state.marking && model.zoom > 1)
+            .onTapGesture(count: 2, coordinateSpace: .global) { point in
+                guard !state.marking else { return }
+                withAnimation(.snappy) { model.toggleZoom(at: point) }
+            }
             .overlay(alignment: .topLeading) {
                 ImageMarksView(store: store, state: state, id: record.id, addAgent: addAgent, shown: size, pixels: picture.pixelSize, space: room)
                     .frame(width: size.width, height: size.height, alignment: .topLeading)

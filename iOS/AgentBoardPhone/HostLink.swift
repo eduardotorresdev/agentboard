@@ -83,6 +83,8 @@ import UIKit
     var lastMarkedAgent: UUID?
     /// The marks being drawn on each picture, kept while the board is open so a reopened picture is the same state.
     @ObservationIgnored var imageMarks: [UUID: ImageMarks] = [:]
+    /// The same for a gallery's pictures under the top one, by image and place.
+    @ObservationIgnored var slideMarks: [String: ImageMarks] = [:]
 
     init(host: Host) {
         self.host = host

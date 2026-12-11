@@ -146,7 +146,20 @@ struct Media: Codable, Identifiable, Equatable {
     var pixelSize: CGSize? = nil
     /// Seconds of video.
     var duration: Double? = nil
+    /// A gallery's pictures under the top one, in the order it shows them.
+    var stack: [Picture]? = nil
     var isVideo: Bool { ["mp4", "mov", "m4v"].contains((file as NSString).pathExtension.lowercased()) }
+}
+
+extension Media {
+    /// One picture of a gallery.
+    struct Picture: Codable, Equatable {
+        var file: String
+        var pixelSize: CGSize?
+    }
+
+    /// Every picture, the top one first: the gallery's slides in order.
+    var pictures: [Picture] { [Picture(file: file, pixelSize: pixelSize)] + (stack ?? []) }
 }
 
 struct Attention: Decodable, Identifiable, Equatable {

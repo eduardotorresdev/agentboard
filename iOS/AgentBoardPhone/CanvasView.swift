@@ -983,26 +983,57 @@ struct MediaView: View {
     let link: HostLink
     let item: Media
 
-    /// As the Mac's image card: a solid title bar, the picture filling the rest.
+    /// As the Mac's image card: a video keeps its title bar; a picture has no frame, only its name over it, and a
+    /// gallery's other pictures lie piled behind it, turned a little, like cards.
     var body: some View {
-        VStack(spacing: 0) {
-            CardHeader(name: item.name) { Image(systemName: item.isVideo ? "film" : "photo").font(Theme.Font.label).foregroundStyle(Theme.inkMuted) }
-            ZStack {
-                Theme.surfaceDeep
-                if let data = link.files[item.file] {
-                    if item.isVideo {
-                        VideoCard(data: data, name: item.file)
-                    } else if let image = Thumbnails.image(item.file, data: data, width: item.frame.width) {
-                        // The card keeps the picture's proportions, so filling it doesn't crop.
-                        Image(uiImage: image).resizable()
+        if item.isVideo {
+            VStack(spacing: 0) {
+                CardHeader(name: item.name) { Image(systemName: "film").font(Theme.Font.label).foregroundStyle(Theme.inkMuted) }
+                content(item.file)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+            .task { link.fetch(item.file) }
+        } else {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 6) {
+                    Text(item.name).font(Theme.Font.label).foregroundStyle(Theme.inkMuted).lineLimit(1)
+                    if let stack = item.stack, !stack.isEmpty {
+                        Text("\(stack.count + 1) pictures").font(Theme.Font.caption).foregroundStyle(Theme.inkMuted.opacity(0.8))
                     }
                 }
-                // Until it arrives the card stays a plain fill: a spinner per card would keep a
-                // still board busy.
+                .padding(.horizontal, 4)
+                .frame(height: 32, alignment: .center)
+                ZStack {
+                    ForEach(Array((item.stack ?? []).prefix(3).enumerated().reversed()), id: \.offset) { depth, picture in
+                        let side: CGFloat = depth % 2 == 0 ? 1 : -1
+                        content(picture.file)
+                            .opacity(0.85)
+                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+                            .rotationEffect(.degrees(side * (2.5 + Double(depth))))
+                            .offset(x: side * CGFloat(depth + 1) * 3, y: CGFloat(depth + 1) * 5)
+                    }
+                    content(item.file)
+                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+                }
+            }
+            .task { item.pictures.prefix(4).forEach { link.fetch($0.file) } }
+        }
+    }
+
+    /// One file shown: the picture or the clip, a plain fill until it arrives (a spinner per card would keep a still board busy).
+    private func content(_ file: String) -> some View {
+        ZStack {
+            Theme.surfaceDeep
+            if let data = link.files[file] {
+                if item.isVideo {
+                    VideoCard(data: data, name: file)
+                } else if let image = Thumbnails.image(file, data: data, width: item.frame.width) {
+                    // The card keeps the top picture's proportions; a piled one of another shape fills it, cropped.
+                    Image(uiImage: image).resizable().scaledToFill()
+                }
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
-        .task { link.fetch(item.file) }
+        .clipped()
     }
 }
 

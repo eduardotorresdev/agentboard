@@ -3909,6 +3909,10 @@ extension BoardView {
         } else if event.clickCount == 2, point.y < ImageRecord.titleHeight {
             // Double-clicking the title renames the image.
             beginCardRename(record.id)
+        } else if event.clickCount == 2, !record.isVideo {
+            // Double-clicking a picture opens it large, to zoom into and move around.
+            endCardRename()
+            openGallery(record.id)
         } else {
             endCardRename()
             interaction = Interaction(id: record.id, kind: .move, start: start, frame: frame)

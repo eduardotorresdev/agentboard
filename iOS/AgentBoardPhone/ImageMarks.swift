@@ -168,9 +168,10 @@ final class ImageMarks {
     }
 
     /// With `image`, the annotations outlive the app: read back here, written as they change.
-    init(file: String, image: UUID? = nil, defaults: UserDefaults = .standard) {
+    /// A gallery's picture under the top one keeps its own, by its place (`slide`, from 1).
+    init(file: String, image: UUID? = nil, slide: Int = 0, defaults: UserDefaults = .standard) {
         self.file = file
-        self.key = image.map(Self.key)
+        self.key = image.map { Self.key($0) + (slide > 0 ? ".\(slide)" : "") }
         self.defaults = defaults
         // A picture replaced since starts over.
         if let key, let saved = defaults.data(forKey: key).flatMap({ try? JSONDecoder().decode(Saved.self, from: $0) }), saved.file == file {
@@ -189,6 +190,9 @@ final class ImageMarks {
     /// The image left the board.
     nonisolated static func forget(_ image: UUID, in defaults: UserDefaults = .standard) {
         defaults.removeObject(forKey: key(image))
+        for slide in defaults.dictionaryRepresentation().keys where slide.hasPrefix(key(image) + ".") {
+            defaults.removeObject(forKey: slide)
+        }
     }
 
     /// Marks with a remark: the ones that count and get sent.
@@ -223,6 +227,33 @@ final class ImageMarks {
         }
         text += "\nSee the picture with the numbered marks drawn on it: image_read with image \"\(id)\" and marks \"\(file)\".\n"
         text += "See it without marks: image_read with image \"\(id)\"."
+        return text
+    }
+
+    /// One picture of a gallery with marks to send: its place from 1, the marks and their marked copy.
+    struct Slide {
+        var number: Int
+        var marks: [ImageMark]
+        var pixelSize: CGSize
+        var marked: String
+    }
+
+    /// The annotations on several pictures of a gallery of `pictures`, in one message (as the Mac writes it).
+    nonisolated static func message(for slides: [Slide], on image: BoardMention, pictures: Int) -> String {
+        let id = image.id.uuidString
+        let count = slides.reduce(0) { $0 + $1.marks.count }
+        var text = "Annotations from the user on the gallery \(image.serialized): \(count) \(count == 1 ? "mark" : "marks") on \(slides.count) of its \(pictures) pictures.\n"
+        text += "Each area is x, y, width, height in that picture's pixels, from the top left corner.\n"
+        for slide in slides {
+            text += "\nPicture \(slide.number), \(Int(slide.pixelSize.width))×\(Int(slide.pixelSize.height)) pixels:\n"
+            for (index, mark) in slide.marks.enumerated() {
+                let area = mark.area.integral
+                let remark = mark.text.replacingOccurrences(of: "\n", with: "\n   ")
+                text += "\(index + 1). Area \(Int(area.minX)), \(Int(area.minY)), \(Int(area.width)), \(Int(area.height))\n   \(remark)\n"
+            }
+            text += "With its numbered marks drawn on it: image_read with image \"\(id)\" and marks \"\(slide.marked)\".\n"
+        }
+        text += "\nSee a picture without marks: image_read with image \"\(id)\" and its number as picture."
         return text
     }
 
