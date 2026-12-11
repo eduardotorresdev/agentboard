@@ -317,8 +317,14 @@ struct ChatPage: View {
         VStack(alignment: .leading, spacing: 6) {
             if let quoted = replying {
                 HStack(spacing: 8) {
-                    Text(ChatQuote.split(quoted.text).body).font(Theme.Font.caption).foregroundStyle(Theme.inkMuted).lineLimit(2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 2) {
+                        // In a group the reply goes to its author alone.
+                        if group, let name = agents.first(where: { $0.id == quoted.agent })?.name {
+                            Text("To \(name) only").font(Theme.Font.caption.weight(.semibold)).foregroundStyle(Theme.accentText).lineLimit(1)
+                        }
+                        Text(ChatQuote.split(quoted.text).body).font(Theme.Font.caption).foregroundStyle(Theme.inkMuted).lineLimit(2)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     Button { withAnimation(.snappy) { replying = nil } } label: {
                         Image(systemName: "xmark").font(Theme.Font.label).foregroundStyle(Theme.ink)
                             .frame(width: 32, height: 32)
@@ -450,6 +456,8 @@ struct ChatPage: View {
         guard !typed.isEmpty || !attachments.isEmpty, !sending else { return }
         link.composerNotices[element.id] = nil
         let quoted = replying.map { ChatQuote.split($0.text).body }
+        // A reply goes to the agent that wrote the message alone, not to the whole group.
+        let answered = replying.flatMap { $0.mine ? nil : $0 }
         let files = attachments
         sending = true
         Task {
@@ -463,7 +471,8 @@ struct ChatPage: View {
                 }
             }
             // The core keeps it and sends it back to every board, this one too.
-            link.send(BoardSay.sendChat(element.id, to: agent.id, quoted.map { ChatQuote.compose(typed, quoting: $0) } ?? typed, files: paths))
+            link.send(BoardSay.sendChat(element.id, to: answered?.agent ?? agent.id, quoted.map { ChatQuote.compose(typed, quoting: $0) } ?? typed,
+                                        files: paths, replyTo: answered?.id))
             draft = ""
             attachments = []
             replying = nil
