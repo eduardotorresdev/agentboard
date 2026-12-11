@@ -72,18 +72,23 @@ final class ChatStore {
     static let limit = ChatMessage.limit
 
     /// Sends the user's text and files (paths on the card's host) as a message from the card: the
-    /// core gives it to the agents it names with `@`, else to every agent joined to the card. Why
-    /// not, when it can't go.
-    func send(_ text: String, files: [String] = [], from chat: UUID) -> String? {
+    /// core gives it to the agents it names with `@`, else to every agent joined to the card.
+    /// `replyingTo`, an agent's message, sends it to that message's author alone. Why not, when it
+    /// can't go.
+    func send(_ text: String, files: [String] = [], from chat: UUID, replyingTo answered: ChatMessage? = nil) -> String? {
         guard let store = agentStore(of: chat), record(chat) != nil else { return L("The chat isn't on the board.") }
         guard store.chats?.contains(where: { $0.id == chat }) == true else {
             return L("The running core is older than this board; reopen the app to send from here.")
         }
         let agents = connectedAgents(of: chat)
         guard let first = agents.first else { return L("Connect agents to this card to talk to them here.") }
-        let blockers = agents.compactMap { store.promptBlocker($0.id) }
-        if blockers.count == agents.count, let blocker = blockers.first { return blocker }
-        store.send(.sendChat(chat: chat, agent: first.id, text: text, files: files.isEmpty ? nil : files, group: true))
+        let answered = answered.flatMap { $0.mine ? nil : $0 }
+        let to = answered.map { message in agents.filter { $0.id == message.agent } } ?? agents
+        guard !to.isEmpty else { return L("The agent you're answering isn't connected to this card anymore.") }
+        let blockers = to.compactMap { store.promptBlocker($0.id) }
+        if blockers.count == to.count, let blocker = blockers.first { return blocker }
+        store.send(.sendChat(chat: chat, agent: answered?.agent ?? first.id, text: text, files: files.isEmpty ? nil : files, group: true,
+                             replyTo: answered?.id))
         return nil
     }
 

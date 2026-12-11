@@ -48,14 +48,14 @@ struct ChatView: View {
 
     /// The core says the agent is writing an answer (an older core: it hasn't answered yet), and
     /// nothing of the user's waits behind its terminal.
-    private func typing(_ agent: UUID) -> Bool {
+    private func isTyping(_ agent: UUID) -> Bool {
         guard let store = chats.agentStore(of: id), store.heldMessages[agent] == nil else { return false }
         return store.chatTyping.map { $0.contains(ChatTyping(chat: id, agent: agent)) } ?? chats.waiting.contains([id, agent])
     }
 
     /// Who the conversation is with: the agent, or the group's name and its agents.
     private func header(_ agents: [AgentRecord]) -> some View {
-        let typing = agents.filter { typing($0.id) }.map(\.name)
+        let typing = agents.filter { isTyping($0.id) }.map(\.name)
         let group = agents.count > 1
         return HStack(spacing: 8) {
             HStack(spacing: 4) { ForEach(agents.prefix(4)) { Avatar(provider: $0.providerID) } }
@@ -91,7 +91,7 @@ struct ChatView: View {
 
     private func conversation(_ agents: [AgentRecord]) -> some View {
         let messages = chats.messages[id] ?? []
-        let typing = agents.contains { typing($0.id) }
+        let typing = agents.contains { isTyping($0.id) }
         let group = agents.count > 1
         // The core holds the newest ones while the user has text typed in an agent's terminal.
         let holding = agents.filter { (chats.agentStore(of: id)?.heldMessages[$0.id] ?? 0) > 0 }.map(\.id)
@@ -153,7 +153,7 @@ struct ChatView: View {
         let names = group ? query.map { ChatMention.matches($0, in: agents.map(\.name)) } ?? [] : []
         return VStack(alignment: .leading, spacing: 4) {
             if !names.isEmpty { mentions(names) }
-            if let quoted = replying { replyBar(quoted) }
+            if let quoted = replying { replyBar(quoted, to: group ? agents.first(where: { $0.id == quoted.agent })?.name : nil) }
             if !attached.isEmpty { chips }
             if let notice = notice ?? chats.agentStore(of: id)?.composerNotices[agent] {
                 Text(notice).font(Theme.Font.caption).foregroundStyle(Theme.danger).lineLimit(2)
@@ -203,19 +203,25 @@ struct ChatView: View {
         }
     }
 
-    /// The message being answered, above the field, with a button to drop it.
-    private func replyBar(_ quoted: ChatMessage) -> some View {
+    /// The message being answered, above the field, with a button to drop it. `name`, in a group:
+    /// its author, the only agent the reply goes to.
+    private func replyBar(_ quoted: ChatMessage, to name: String?) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "arrowshape.turn.up.left").font(Theme.Font.caption).foregroundStyle(Theme.accentText)
-            Text(ChatQuote.split(quoted.text).body).font(Theme.Font.caption).foregroundStyle(Theme.inkMuted).lineLimit(2)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: 2) {
+                if let name {
+                    Text(L("To \(name) only")).font(Theme.Font.caption.weight(.semibold)).foregroundStyle(Theme.accentText).lineLimit(1)
+                }
+                Text(ChatQuote.split(quoted.text).body).font(Theme.Font.caption).foregroundStyle(Theme.inkMuted).lineLimit(2)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
             Button { replying = nil } label: {
                 Image(systemName: "xmark").font(Theme.Font.label).foregroundStyle(Theme.ink)
                     .frame(width: 24, height: 24)
                     .background(Theme.surface, in: Circle())
             }
             .buttonStyle(.plain)
-            .help(L("Sends the next message without the quote."))
+            .help(L("Sends the next message without the quote, to everyone in the chat."))
             .accessibilityLabel(L("Cancel reply"))
         }
         .padding(.leading, 10).padding(.trailing, 6).padding(.vertical, 6)
@@ -250,7 +256,7 @@ struct ChatView: View {
         let typed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !typed.isEmpty || !attached.isEmpty else { return }
         let quoted = replying.map { ChatQuote.split($0.text).body }
-        if let reason = chats.send(quoted.map { ChatQuote.compose(typed, quoting: $0) } ?? typed, files: attached, from: id) {
+        if let reason = chats.send(quoted.map { ChatQuote.compose(typed, quoting: $0) } ?? typed, files: attached, from: id, replyingTo: replying) {
             return notice = reason
         }
         draft = ""

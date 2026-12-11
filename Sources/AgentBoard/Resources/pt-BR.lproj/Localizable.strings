@@ -834,7 +834,9 @@
 "Reply" = "Responder";
 "Answers this message; it goes with yours as a quote." = "Responde esta mensagem; ela vai junto com a sua como citação.";
 "Cancel reply" = "Cancelar resposta";
-"Sends the next message without the quote." = "Envia a próxima mensagem sem a citação.";
+"Sends the next message without the quote, to everyone in the chat." = "Envia a próxima mensagem sem a citação, para todos no chat.";
+"To %@ only" = "Só para %@";
+"The agent you're answering isn't connected to this card anymore." = "O agente que você está respondendo não está mais conectado a este card.";
 "Remove %@" = "Remover %@";
 "Sending" = "Enviando";
 "Force send" = "Forçar envio";
