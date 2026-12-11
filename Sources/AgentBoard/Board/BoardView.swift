@@ -165,6 +165,9 @@ struct Board: NSViewRepresentable {
     let worktree: String
     var place = ProjectStore.Place(worktree: "")
     let controller: BoardController
+    /// False for another host's board kept built behind the shown one (see `WorktreeCanvas`):
+    /// it keeps the worktree it last showed.
+    var isActive = true
 
     func makeNSView(context: Context) -> BoardView {
         let view = BoardView(store: store, browsers: browsers, simulators: simulators, fileTrees: fileTrees, chats: chats)
@@ -174,6 +177,8 @@ struct Board: NSViewRepresentable {
     }
 
     func updateNSView(_ view: BoardView, context: Context) {
+        view.isActive = isActive
+        guard isActive else { return }
         controller.view = view
         view.controller = controller
         view.place = place
@@ -328,6 +333,34 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
     private var pacer = FramePacer<UUID>()
     private var pace = FramePacer<UUID>.Pace.background
 
+    /// Whether this is the board on show. Another host's stays built behind it, hidden, as a
+    /// window out of view does: no terminals, no input.
+    var isActive = true {
+        didSet {
+            guard isActive != oldValue else { return }
+            isHidden = !isActive
+            if isActive {
+                claimSharedStores()
+                DispatchQueue.main.async { [weak self] in self?.publishZoom() }
+                syncLayers()
+            } else {
+                endAddressEditing()
+                endPostItEditing()
+                focusedID = nil
+                cameraAnimation = nil
+                // Keys must not keep going to a board nobody sees.
+                if let responder = window?.firstResponder as? NSView, responder.isDescendant(of: self) { window?.makeFirstResponder(nil) }
+                releaseTerminals()
+            }
+        }
+    }
+
+    /// The stores every host's board shares hold one listener each: the board on show takes them.
+    private func claimSharedStores() {
+        browsers.onPageChange = { [weak self] _ in self?.syncLayers() }
+        simulators.onScreenChange = { [weak self] _ in self?.syncLayers() }
+    }
+
     var worktree = "" {
         didSet {
             guard worktree != oldValue else { return }
@@ -450,8 +483,7 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
             self?.syncLayers()
             self?.closeStaleForwards()
         }
-        browsers.onPageChange = { [weak self] _ in self?.syncLayers() }
-        simulators.onScreenChange = { [weak self] _ in self?.syncLayers() }
+        claimSharedStores()
         store.onMediaChange = { [weak self] file in self?.mediaChanged(file) }
         store.onMediaNote = { [weak self] _ in self?.syncLayers() }
         store.onDecisionsChange = { [weak self] in self?.syncLayers() }
@@ -519,7 +551,7 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
         #if BENCH
         if BenchScenario.background { return window != nil }
         #endif
-        return window?.occlusionState.contains(.visible) ?? false
+        return isActive && window?.occlusionState.contains(.visible) ?? false
     }
 
     override func updateTrackingAreas() {

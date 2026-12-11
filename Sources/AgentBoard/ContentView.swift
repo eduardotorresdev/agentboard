@@ -360,8 +360,6 @@ struct ContentView: View {
                            // A loose workspace keeps its templates under its own folder.
                            project: store.projects.first { $0.id == selection.projectID }?.path ?? selection.worktree.path,
                            place: store.place(ofPath: selection.worktree.path))
-                // Another host's cards are another store's: the board is built again for it.
-                .id(selection.worktree.host)
         } else if selection != nil {
             SkyCanvas()
         } else {

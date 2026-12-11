@@ -20,11 +20,22 @@ struct WorktreeCanvas: View {
     var place = ProjectStore.Place(worktree: "")
     /// The project's templates, read again when the project changes and when they are opened or changed.
     @State private var templates: [CanvasTemplate] = []
+    /// The stores of the hosts opened here: each keeps its board built, for `hiddenBoardsTTL`
+    /// after the last switch between hosts.
+    @State private var opened: [AgentStore] = []
+    private static let hiddenBoardsTTL: Duration = .seconds(30 * 60)
+
+    /// One board per host opened, only `agents`' on show: going back to a host doesn't build
+    /// its cards again.
+    private var boards: [AgentStore] { opened.contains { $0 === agents } ? opened : opened + [agents] }
 
     var body: some View {
         ZStack(alignment: .bottom) {
             SkyCanvas()
-            Board(store: agents, browsers: browsers, simulators: simulators, fileTrees: fileTrees, chats: chats, worktree: worktree.path, place: place, controller: board)
+            ForEach(boards, id: \.host?.id) { store in
+                Board(store: store, browsers: browsers, simulators: simulators, fileTrees: fileTrees, chats: chats, worktree: worktree.path, place: place, controller: board,
+                      isActive: store === agents)
+            }
             if let notice {
                 EmptyCanvas(symbol: "exclamationmark.triangle", title: L("Your agents can't be shown"), message: notice) { EmptyView() }
                     .padding(.leading, board.leadingInset)
@@ -111,6 +122,13 @@ struct WorktreeCanvas: View {
         .animation(.snappy(duration: 0.32), value: board.leadingInset)
         .clipped()
         .task(id: project) { reloadTemplates() }
+        // Starts again at every switch between hosts; left alone, the hidden boards go and
+        // their hosts' are built again when opened.
+        .task(id: ObjectIdentifier(agents)) {
+            if !opened.contains(where: { $0 === agents }) { opened.append(agents) }
+            guard (try? await Task.sleep(for: Self.hiddenBoardsTTL)) != nil else { return }
+            opened.removeAll { $0 !== agents }
+        }
         .sheet(item: Binding(get: { board.deviceRequest }, set: { board.deviceRequest = $0 })) { request in
             let current: BrowserDevice? = if case .browser(let id) = request.target { browsers.record(id)?.device } else { nil }
             BrowserDeviceDialog(browsers: browsers, initial: current ?? .desktop, isNew: request.target == .new) { device in

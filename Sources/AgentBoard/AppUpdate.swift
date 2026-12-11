@@ -24,7 +24,7 @@ final class AppUpdate {
 
     // The site's redirect to the newest release, not api.github.com: that one allows 60
     // requests an hour per address, which a shared network (office, VPN) uses up.
-    private static let repository = "https://github.com/eduardotorresdev/agentboard"
+    nonisolated private static let repository = "https://github.com/eduardotorresdev/agentboard"
     private static let latest = URL(string: repository + "/releases/latest")!
     private static let interval: TimeInterval = 6 * 60 * 60
 
