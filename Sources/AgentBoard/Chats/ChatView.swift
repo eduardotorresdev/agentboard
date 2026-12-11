@@ -48,14 +48,14 @@ struct ChatView: View {
 
     /// The core says the agent is writing an answer (an older core: it hasn't answered yet), and
     /// nothing of the user's waits behind its terminal.
-    private func typing(_ agent: UUID) -> Bool {
+    private func isTyping(_ agent: UUID) -> Bool {
         guard let store = chats.agentStore(of: id), store.heldMessages[agent] == nil else { return false }
         return store.chatTyping.map { $0.contains(ChatTyping(chat: id, agent: agent)) } ?? chats.waiting.contains([id, agent])
     }
 
     /// Who the conversation is with: the agent, or the group's name and its agents.
     private func header(_ agents: [AgentRecord]) -> some View {
-        let typing = agents.filter { typing($0.id) }.map(\.name)
+        let typing = agents.filter { isTyping($0.id) }.map(\.name)
         let group = agents.count > 1
         return HStack(spacing: 8) {
             HStack(spacing: 4) { ForEach(agents.prefix(4)) { Avatar(provider: $0.providerID) } }
@@ -91,7 +91,7 @@ struct ChatView: View {
 
     private func conversation(_ agents: [AgentRecord]) -> some View {
         let messages = chats.messages[id] ?? []
-        let typing = agents.contains { typing($0.id) }
+        let typing = agents.contains { isTyping($0.id) }
         let group = agents.count > 1
         // The core holds the newest ones while the user has text typed in an agent's terminal.
         let holding = agents.filter { (chats.agentStore(of: id)?.heldMessages[$0.id] ?? 0) > 0 }.map(\.id)
