@@ -22,7 +22,10 @@ final class AppUpdate {
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var last: (version: String, dmg: URL)?
 
-    private static let latest = URL(string: "https://api.github.com/repos/eduardotorresdev/agentboard/releases/latest")!
+    // The site's redirect to the newest release, not api.github.com: that one allows 60
+    // requests an hour per address, which a shared network (office, VPN) uses up.
+    private static let repository = "https://github.com/eduardotorresdev/agentboard"
+    private static let latest = URL(string: repository + "/releases/latest")!
     private static let interval: TimeInterval = 6 * 60 * 60
 
     private static let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
@@ -48,43 +51,42 @@ final class AppUpdate {
         }
     }
 
-    func check() async {
+    /// False when the newest release couldn't be read.
+    @discardableResult
+    func check() async -> Bool {
+        var request = URLRequest(url: Self.latest)
+        request.httpMethod = "HEAD"
         guard let version = Self.version, state != .installing,
-              let (data, response) = try? await URLSession.shared.data(from: Self.latest),
-              (response as? HTTPURLResponse)?.statusCode == 200,
-              let release = Self.release(in: data, newerThan: version) else { return }
+              let (_, response) = try? await URLSession.shared.data(for: request),
+              let page = response as? HTTPURLResponse, page.statusCode == 200, let url = page.url else { return false }
+        guard let release = Self.release(at: url, newerThan: version) else { return true }
         last = release
         // A failure stays on show; its button tries again with the newest release.
-        if case .failed = state { return }
+        if case .failed = state { return true }
         state = .available(version: release.version, dmg: release.dmg)
+        return true
     }
 
-    /// The release in GitHub's answer, if it is newer than `version`: its tag is `v` and the
-    /// version (x.y.z) of the app in its AgentBoard.dmg.
-    nonisolated static func release(in data: Data, newerThan version: String) -> (version: String, dmg: URL)? {
-        struct Release: Decodable {
-            struct Asset: Decodable { let name: String; let browser_download_url: URL }
-            let tag_name: String
-            let assets: [Asset]
-        }
-        guard let release = try? JSONDecoder().decode(Release.self, from: data),
-              case let tagged = String(release.tag_name.drop { $0 == "v" }),
-              tagged.first?.isNumber == true,
+    /// The release whose page (…/releases/tag/v1.2.3) the redirect led to, if it is newer than
+    /// `version`: its tag is `v` and the version (x.y.z) of the app in its AgentBoard.dmg.
+    nonisolated static func release(at page: URL, newerThan version: String) -> (version: String, dmg: URL)? {
+        let tag = page.lastPathComponent, tagged = String(tag.drop { $0 == "v" })
+        guard page.path.hasSuffix("/releases/tag/" + tag), tagged.first?.isNumber == true,
               // Numeric: 0.0.10 is newer than 0.0.9.
               tagged.compare(version, options: .numeric) == .orderedDescending,
-              let dmg = release.assets.first(where: { $0.name == "AgentBoard.dmg" })?.browser_download_url
+              let dmg = URL(string: repository + "/releases/download/" + tag + "/AgentBoard.dmg")
         else { return nil }
         return (tagged, dmg)
     }
 
     /// The app menu's "Check for Updates…": installs a newer release straight away, or says
-    /// this one is the newest.
+    /// this one is the newest, or that it couldn't find out.
     func checkFromMenu() async {
-        await check()
+        let reached = await check()
         if case .available = state { install(); return }
         let alert = NSAlert()
-        alert.messageText = L("You're up to date")
-        alert.informativeText = L("Version \(Self.current) is the newest.")
+        alert.messageText = reached ? L("You're up to date") : L("Couldn't check for updates")
+        alert.informativeText = reached ? L("Version \(Self.current) is the newest.") : L("The release page didn't answer. Try again in a moment.")
         alert.runModal()
     }
 

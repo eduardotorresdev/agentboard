@@ -921,6 +921,8 @@
 "Check for Updates…" = "Procurar Atualizações…";
 "You're up to date" = "Você está na versão mais nova";
 "Version %@ is the newest." = "A versão %@ é a mais recente.";
+"Couldn't check for updates" = "Não foi possível procurar atualizações";
+"The release page didn't answer. Try again in a moment." = "A página de versões não respondeu. Tente de novo em instantes.";
 "Cloning…" = "Clonando…";
 "Fetching…" = "Buscando…";
 "New Loose Workspace" = "Novo workspace avulso";
