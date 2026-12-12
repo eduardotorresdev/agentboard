@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Once;
 
-use orchestration::projects::{self, check_clone_url, check_name, create_project, create_worktree, inside, Start};
+use orchestration::projects::{self, check_clone_url, check_name, create_project, create_project_with, create_worktree, inside, Start};
 
 /// A fresh folder; git (for the whole test process) reads only a config made here, never the
 /// user's, and rewrites `https://repos.invalid/` to local bare repositories.
@@ -111,6 +111,17 @@ fn a_new_project_is_a_repository_on_main_with_a_first_commit() {
 }
 
 #[test]
+fn a_clone_tells_its_progress_line_by_line() {
+    let projects = scratch().join("projects");
+    let url = remote(&format!("shop-{}", uuid()));
+    let lines = std::sync::Mutex::new(Vec::new());
+    create_project_with(&projects, None, Some(&url), &|line| lines.lock().unwrap().push(line.to_string())).unwrap();
+    let lines = lines.into_inner().unwrap();
+    // Several lines (git words them in the machine's language), carriage-return rewrites split apart.
+    assert!(lines.len() > 1 && lines.iter().all(|line| !line.contains('\r')), "{lines:?}");
+}
+
+#[test]
 fn a_clone_takes_its_name_from_the_url_and_a_failed_one_leaves_nothing() {
     let projects = scratch().join("projects");
     let url = remote(&format!("shop-{}", uuid()));
@@ -121,6 +132,8 @@ fn a_clone_takes_its_name_from_the_url_and_a_failed_one_leaves_nothing() {
     let failed = create_project(&projects, Some("gone"), Some("https://repos.invalid/missing.git"));
     assert!(failed.is_err());
     assert!(!projects.join("gone").exists(), "the failed clone's folder stays");
+    let left: Vec<_> = std::fs::read_dir(&projects).unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).filter(|name| name.contains(".partial-")).collect();
+    assert!(left.is_empty(), "{left:?}");
     assert!(create_project(&projects, Some("x"), Some("file:///etc")).unwrap_err().contains("https or ssh"));
     assert!(!projects.join("x").exists());
 }
@@ -178,13 +191,22 @@ fn a_failed_worktree_undoes_its_branch_and_folder_only() {
     assert!(!projects.join("app-worktrees").exists(), "the folder it made stays");
     assert_eq!(git(&repository, &["branch", "--list", "main"]), "* main");
 
-    // The worktree can't be written: the branch it made goes again.
+    // An empty folder an earlier failed first worktree left goes with the next failure.
+    std::fs::create_dir_all(projects.join("app-worktrees")).unwrap();
+    assert!(create_worktree(&projects, &repository, "main").is_err());
+    assert!(!projects.join("app-worktrees").exists());
+    // The worktree can't be written: the branch it made goes again. (Root writes anywhere.)
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
     let parent = projects.join("app-worktrees");
     std::fs::create_dir_all(&parent).unwrap();
     std::fs::set_permissions(&parent, std::os::unix::fs::PermissionsExt::from_mode(0o555)).unwrap();
     let failed = create_worktree(&projects, &repository, "fix");
-    std::fs::set_permissions(&parent, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    // Gone already when the failure took the empty folder with it.
+    let _ = std::fs::set_permissions(&parent, std::os::unix::fs::PermissionsExt::from_mode(0o755));
     assert!(failed.is_err());
     assert_eq!(git(&repository, &["branch", "--list", "fix"]), "", "the branch it made stays");
-    assert!(parent.exists(), "a folder that was there goes");
+    assert!(!parent.exists(), "an empty folder a failed first worktree left goes");
 }

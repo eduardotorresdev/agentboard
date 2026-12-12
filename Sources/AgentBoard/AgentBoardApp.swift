@@ -17,7 +17,7 @@ struct AgentBoardApp: App {
         _store = State(initialValue: store)
         let browsers = BrowserStore(database: store.database)
         // A core in this process keeps the cards in the same file as the projects (a bench run's own).
-        let agents = AgentStore(database: try? Database.defaultURL())
+        let agents = AgentStore()
         browsers.attach(to: agents)
         let simulators = SimulatorStore(database: store.database)
         simulators.attach(to: agents)
@@ -35,6 +35,7 @@ struct AgentBoardApp: App {
         hosts.prepare = { [unowned hosts] in
             $0.projectTools = ProjectTools(projects: store, agents: $0, hosts: hosts)
             links.attach(to: $0)
+            $0.macBuildTools = MacBuildTools(agents: $0, local: agents)
             // Another host's store gets the board's browsers and file trees as this Mac's did above.
             if $0.host != nil {
                 browsers.attach(to: $0)
@@ -57,6 +58,7 @@ struct AgentBoardApp: App {
         _hosts = State(initialValue: hosts)
         _browsers = State(initialValue: browsers)
         StreamServer.launch(sources: [simulators, browsers], agents: agents)
+        PhoneRequests.running = PhoneRequests(browsers: browsers, simulators: simulators)
     }
 
     var body: some Scene {
@@ -65,6 +67,7 @@ struct AgentBoardApp: App {
                 .preferredColorScheme(.dark)
                 .tint(Theme.accent)
         }
+        Settings { MacBuildSettingsView(hosts: hosts) }
         // ⌘N makes a worktree (see ContentView's shortcuts), not a second window.
         .commands {
             CommandGroup(replacing: .newItem) {}
@@ -126,13 +129,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let folder = URL(fileURLWithPath: folder)
                 try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 try? FileManager.default.removeItem(at: folder.appendingPathComponent("done"))
-                for (index, window) in NSApp.windows.filter(\.isVisible).enumerated() {
+                for (index, window) in NSApp.windows.filter({ $0.isVisible && !($0 is BrowserPageWindow) }).enumerated() {
                     guard let image = Self.shot(of: window) else { continue }
                     let name = "\(index)-\(String(describing: type(of: window))).png"
                     try? NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])?.write(to: folder.appendingPathComponent(name))
                 }
                 // All of them as the screen shows them together: a menu's glass over what is behind it.
-                if let image = Self.shot(of: NSApp.windows.filter(\.isVisible)) {
+                if let image = Self.shot(of: NSApp.windows.filter({ $0.isVisible && !($0 is BrowserPageWindow) })) {
                     try? NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])?.write(to: folder.appendingPathComponent("together.png"))
                 }
                 FileManager.default.createFile(atPath: folder.appendingPathComponent("done").path, contents: nil)

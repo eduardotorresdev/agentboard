@@ -209,8 +209,12 @@ public struct ClaudeCode: AgentProvider {
     /// Drops markers inherited when the app itself was launched from Claude Code, so the child
     /// behaves like a top-level session (child sessions don't save transcripts, which would
     /// make them impossible to resume).
+    /// Fullscreen is forced here too: `tui` in the settings yields to Claude's crash canary,
+    /// which turns fullscreen (and with it the mouse, so wheel scrolling) off for good on a
+    /// machine where a launch was killed before it settled; this variable outranks the canary.
     public func environment(_ base: [String: String]) -> [String: String] {
         base.filter { !$0.key.hasPrefix("CLAUDE_CODE") && $0.key != "CLAUDECODE" }
+            .merging(["CLAUDE_CODE_NO_FLICKER": "1"]) { $1 }
     }
 
     /// Claude Code writes each conversation to ~/.claude/projects/<escaped cwd>/<session>.jsonl
@@ -503,7 +507,7 @@ You are a card on a shared canvas. The user links elements with lines; you only 
 
 ## Notes and media
 - Post-its are shared markdown. Connected ones reach your context on their own. Edit only your part with `postit_edit`, append with `postit_write` + `append`, and `postit_create` for a new note. Keep them current.
-- Images and videos: `image_create` / `video_create` from a file path (screenshots, charts, recordings), `image_read` / `video_read` to see them. Pass `width` (board points) to make a card bigger; `image_resize` / `video_resize` change one already on the board.
+- Images and videos: `image_create` / `video_create` from a file path (screenshots, charts, recordings), `image_read` / `video_read` to see them. Pass `width` (board points) to make a card bigger; `image_resize` / `video_resize` change one already on the board. Pictures that belong together (a flow's screens, variants) make one gallery the user flips through like slides and marks in one go: `image_create` with `paths`, or `image_add` onto a connected image; `image_read`'s `picture` picks one.
 - Layout: `element_layout` lists every element of your board with its place and size (board points; x grows right, y grows down) and the organizational groups; `board_screenshot` shows the board as a PNG (cards as frames with name and kind, pictures, post-its' text, lines and sketches); `element_move` moves and resizes one. `group_create` keeps images and videos (nothing else) in one column (`vertical`) or one row (`horizontal`), snapped to the group's grid on a light panel of a palette color; `group_edit` changes its direction, color or members, `group_remove` dissolves it.
 
 ## Browsers
@@ -515,7 +519,7 @@ You are a card on a shared canvas. The user links elements with lines; you only 
 - Android: `adb -s <serial>` with the serial from `simulator_list`: `install app.apk`, `shell am start -n <package>/<activity>`, `logcat`.
 
 ## Agents
-- `agent_start` adds a helper next to you, connected to you; brief it with `send_message`. `agent_close` when it is done. `agent_clear` and `agent_compact` wipe or compact the conversation of a connected agent, or your own when `agent` is left out. A message from a chat card comes as “Message from chat <name>”: answer it with `chat_send`, in markdown, not in your terminal; keep it brief (2000 characters at most).
+- `agent_start` adds a helper next to you, connected to you; brief it with `send_message`. `agent_close` when it is done. `agent_clear` and `agent_compact` wipe or compact the conversation of a connected agent, or your own when `agent` is left out. A message from a chat card comes as “Message from chat <name>”: answer it with `chat_send`, in markdown, not in your terminal (its `files` sends pictures, PDFs or any file; the user's attached files come as paths; in a chat joined to more agents, write @Name to reach one of them too, only when they must act); keep it brief (2000 characters at most).
 
 ## Tidying the board
 - `element_remove` takes a list of elements off your board, connected or not: agents, runners, post-its, images, videos, browsers, simulators, file trees. The single tools (`agent_close`, `runner_close`, `postit_remove`, `image_remove`, `video_remove`, `browser_close`, `simulator_close`) remove one connected element under the same rule.

@@ -22,6 +22,8 @@ struct Sidebar: View {
     @State private var pendingRemoval: PendingRemoval?
     /// The project a worktree is being added to.
     @State private var addingWorktreeTo: Project?
+    /// The project whose network is being chosen.
+    @State private var networkOf: Project?
     @Namespace private var selectionSpace
     /// The project or worktree being dragged to another place, if any.
     @State private var drag: ReorderDrag?
@@ -134,6 +136,14 @@ struct Sidebar: View {
                 }
             }
         }
+        .sheet(item: $networkOf) { project in
+            ProjectNetworkDialog(store: store, project: project)
+        }
+        .sheet(isPresented: Binding(get: { store.networks.editingOrganization != nil }, set: { if !$0 { store.networks.editingOrganization = nil } })) {
+            if let organization = store.networks.editingOrganization {
+                VpnProfilesDialog(store: store, organization: organization) { store.networks.editingOrganization = nil }
+            }
+        }
     }
 
     /// Removes right away when nothing would be lost; otherwise asks first.
@@ -164,6 +174,7 @@ struct Sidebar: View {
         let keys = worktrees?.map(\.id) ?? []
         return VStack(alignment: .leading, spacing: 6) {
             ProjectHeader(name: project.name, count: worktrees?.count, isCollapsed: isCollapsed,
+                          network: store.networks.chips(for: project),
                           onAddWorktree: worktrees == nil ? nil : { addingWorktreeTo = project }) {
                 // The release of a hold or drag isn't a click.
                 guard drag == nil else { return }
@@ -177,6 +188,8 @@ struct Sidebar: View {
                     Button(L("New Workspace…")) { addingWorktreeTo = project }
                     Divider()
                 }
+                Button(L("Network…")) { networkOf = project }
+                Divider()
                 Button(L("Remove Project"), role: .destructive) { store.removeProject(project) }
             }
             if !isCollapsed {
@@ -565,6 +578,8 @@ private struct ProjectHeader: View {
     /// Workspaces in the project, nil when it isn't a git repository.
     let count: Int?
     let isCollapsed: Bool
+    /// Where its network stands on each Linux host, when it has one of its own.
+    let network: [NetworkStore.Chip]
     /// Adds a workspace; nil when the project can't have one.
     let onAddWorktree: (() -> Void)?
     let onToggle: () -> Void
@@ -581,6 +596,7 @@ private struct ProjectHeader: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer(minLength: 4)
+                    if !network.isEmpty { NetworkChips(chips: network) }
                     if !isHovered, let count {
                         Text(count, format: .number)
                             .font(Theme.Font.caption.monospacedDigit())

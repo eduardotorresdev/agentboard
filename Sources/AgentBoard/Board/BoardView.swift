@@ -165,6 +165,9 @@ struct Board: NSViewRepresentable {
     let worktree: String
     var place = ProjectStore.Place(worktree: "")
     let controller: BoardController
+    /// False for another host's board kept built behind the shown one (see `WorktreeCanvas`):
+    /// it keeps the worktree it last showed.
+    var isActive = true
 
     func makeNSView(context: Context) -> BoardView {
         let view = BoardView(store: store, browsers: browsers, simulators: simulators, fileTrees: fileTrees, chats: chats)
@@ -174,6 +177,8 @@ struct Board: NSViewRepresentable {
     }
 
     func updateNSView(_ view: BoardView, context: Context) {
+        view.isActive = isActive
+        guard isActive else { return }
         controller.view = view
         view.controller = controller
         view.place = place
@@ -279,6 +284,8 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
     private var balloons: [UUID: (view: ZoomedView, model: DecisionBalloonModel)] = [:]
     /// The annotation chrome over each picture.
     private var markHosts: [UUID: ImageMarksHost] = [:]
+    /// A gallery open in its lightbox, over the window.
+    private var galleryHost: GalleryHost?
     /// The runner control under the pointer.
     private var hoveredRunnerControl: (card: UUID, control: RunnerControl)?
     private var browserCards: [UUID: BrowserCardLayer] = [:]
@@ -331,6 +338,34 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
     /// How often the board draws, and which changed cards go into each frame.
     private var pacer = FramePacer<UUID>()
     private var pace = FramePacer<UUID>.Pace.background
+
+    /// Whether this is the board on show. Another host's stays built behind it, hidden, as a
+    /// window out of view does: no terminals, no input.
+    var isActive = true {
+        didSet {
+            guard isActive != oldValue else { return }
+            isHidden = !isActive
+            if isActive {
+                claimSharedStores()
+                DispatchQueue.main.async { [weak self] in self?.publishZoom() }
+                syncLayers()
+            } else {
+                endAddressEditing()
+                endPostItEditing()
+                focusedID = nil
+                cameraAnimation = nil
+                // Keys must not keep going to a board nobody sees.
+                if let responder = window?.firstResponder as? NSView, responder.isDescendant(of: self) { window?.makeFirstResponder(nil) }
+                releaseTerminals()
+            }
+        }
+    }
+
+    /// The stores every host's board shares hold one listener each: the board on show takes them.
+    private func claimSharedStores() {
+        browsers.onPageChange = { [weak self] _ in self?.syncLayers() }
+        simulators.onScreenChange = { [weak self] _ in self?.syncLayers() }
+    }
 
     var worktree = "" {
         didSet {
@@ -454,8 +489,7 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
             self?.syncLayers()
             self?.closeStaleForwards()
         }
-        browsers.onPageChange = { [weak self] _ in self?.syncLayers() }
-        simulators.onScreenChange = { [weak self] _ in self?.syncLayers() }
+        claimSharedStores()
         store.onMediaChange = { [weak self] file in self?.mediaChanged(file) }
         store.onMediaNote = { [weak self] _ in self?.syncLayers() }
         store.onDecisionsChange = { [weak self] in self?.syncLayers() }
@@ -523,7 +557,7 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
         #if BENCH
         if BenchScenario.background { return window != nil }
         #endif
-        return window?.occlusionState.contains(.visible) ?? false
+        return isActive && window?.occlusionState.contains(.visible) ?? false
     }
 
     override func updateTrackingAreas() {
@@ -1857,6 +1891,11 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
         }
         setFrame(frame, for: interaction.id, persist: true)
         self.interaction = nil
+        // A click on a gallery's picture, not a drag: the gallery opens.
+        if interaction.kind == .move, frame == interaction.frame, let record = store.image(interaction.id), record.pictures.count > 1,
+           local(world(convert(event.locationInWindow, from: nil)), in: frame).y > ImageRecord.titleHeight {
+            openGallery(record.id)
+        }
     }
 
     /// The middle button pans from anywhere, over cards too.
@@ -1915,7 +1954,12 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
         if let relay, CardMetrics.close(of: relay.frame).target(zoom: zoom).contains(point) {
             hovered = relay.id
         }
-        let image = image(at: point)
+        // The pen under a hovered picture keeps it hovered on the way down to it.
+        let image = image(at: point) ?? store.images(in: worktree).first { record in
+            record.id == hoveredCard && !record.isVideo
+                && CGRect(x: record.frame.minX, y: record.frame.maxY, width: record.frame.width,
+                          height: ImageMarksLayout.footerGap + ImageMarksLayout.footerHeight).contains(point)
+        }
         if let image, ImageCardLayout(size: image.frame.size).close.target(zoom: zoom).contains(local(point, in: image.frame)) {
             hovered = image.id
         }
@@ -2709,7 +2753,7 @@ extension BoardView {
         let custom = NSMenuItem(title: L("Custom…"), action: #selector(chooseDevice(_:)), keyEquivalent: "")
         custom.target = self
         custom.representedObject = DeviceChoice(browser: record.id, device: nil)
-        if #available(macOS 14.4, *) { custom.subtitle = L("Choose the size, density, touch, and user agent.") }
+        if #available(macOS 14.4, *) { custom.subtitle = L("Choose the size and user agent.") }
         custom.state = BrowserDevice.presets.contains(record.device) ? .off : .on
         menu.addItem(custom)
 
@@ -3102,7 +3146,7 @@ extension BoardView {
                 interaction = Interaction(id: record.id, kind: .move, start: start, frame: frame)
             }
         case nil:
-            // The title bar and the paper around the text move the card.
+            // The paper around the text moves the card.
             endPostItEditing()
             interaction = Interaction(id: record.id, kind: .move, start: start, frame: frame)
         }
@@ -3751,7 +3795,9 @@ extension BoardView {
 
             let views = chatViews[record.id] ?? {
                 let host = FileTreeHost()
-                let content = NSHostingView(rootView: Zoomed(host: host) { ChatView(chats: chats, id: record.id) })
+                let content = NSHostingView(rootView: Zoomed(host: host) {
+                    ChatView(chats: chats, id: record.id) { [weak self] gallery in self?.openGallery(gallery) }
+                })
                 content.sizingOptions = []
                 let views = (host: host, content: content as NSView)
                 chatViews[record.id] = views
@@ -3771,11 +3817,33 @@ extension BoardView {
 extension BoardView {
     /// A host's picture arrived, or couldn't: its cards are made again, to load it from the start.
     fileprivate func mediaChanged(_ file: String) {
-        for record in store.images where record.file == file {
+        for record in store.images where record.pictures.contains(where: { $0.file == file }) {
             imageCards[record.id]?.forget()
             imageCards[record.id]?.removeFromSuperlayer()
             imageCards[record.id] = nil
         }
+        syncLayers()
+    }
+
+    /// Opens a gallery's lightbox over the whole window, at its top picture.
+    fileprivate func openGallery(_ id: UUID) {
+        closeGallery()
+        guard let content = window?.contentView else { return }
+        let model = GalleryModel(store: store, id: id)
+        let host = GalleryHost(model: model) { [weak self] in self?.addAgent($0) }
+        model.close = { [weak self] in self?.closeGallery() }
+        host.frame = content.bounds
+        host.autoresizingMask = [.width, .height]
+        content.addSubview(host)
+        galleryHost = host
+        window?.makeFirstResponder(host)
+    }
+
+    fileprivate func closeGallery() {
+        guard let host = galleryHost else { return }
+        galleryHost = nil
+        host.removeFromSuperview()
+        window?.makeFirstResponder(self)
         syncLayers()
     }
 
@@ -3842,12 +3910,13 @@ extension BoardView {
                     let rect = layout.frame.offsetBy(dx: record.frame.minX, dy: record.frame.minY)
                     host.place(screen(rect), size: rect.size, zoom: zoom)
                 }
-                // The marker's footer is always under the picture.
-                card.footed = true
+                let pointed = record.id == hoveredCard || highlighted(record.id)
+                if state.hovered != pointed { state.hovered = pointed }
             }
             card.update(frame: record.frame, record: record, dataFolder: store.dataFolder, focused: highlighted(record.id),
                         closeHovered: hoveredClose == record.id, renaming: renamingCard == record.id, scale: scale,
-                        visible: visible, note: store.mediaNotes[record.file], sending: store.sendingMedia.contains(record.file))
+                        visible: visible, note: store.mediaNotes[record.file], sending: store.sendingMedia.contains(record.file),
+                        hovered: record.id == hoveredCard)
             let showsHandles = linkDrag != nil || record.id == hoveredCard
             let lit: Int? = if let linkDrag {
                 linkDrag.from == record.id ? linkDrag.side.rawValue : linkDrag.target == record.id ? linkDrag.targetSide?.rawValue : nil
@@ -3883,6 +3952,10 @@ extension BoardView {
         } else if event.clickCount == 2, point.y < ImageRecord.titleHeight {
             // Double-clicking the title renames the image.
             beginCardRename(record.id)
+        } else if event.clickCount == 2, !record.isVideo {
+            // Double-clicking a picture opens it large, to zoom into and move around.
+            endCardRename()
+            openGallery(record.id)
         } else {
             endCardRename()
             interaction = Interaction(id: record.id, kind: .move, start: start, frame: frame)

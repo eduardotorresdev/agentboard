@@ -16,10 +16,13 @@ use runtime::Data;
 use crate::attention::AttentionRequest;
 use crate::cards::{AgentRecord, ElementInfo};
 use crate::decision::{Answer, Decision};
+use crate::event_source::{EventRule, EventSourceRecord};
+use crate::chat::{ChatMessage, ChatRecord};
 use crate::file_tree::FileTreeRecord;
 use crate::image_card::ImageRecord;
 use crate::image_group::ImageGroup;
 use crate::post_it::PostItRecord;
+use crate::project_network::{NetworkStatus, ProjectNetwork, VpnProfile, VpnSecret};
 use crate::process_inspector::RunnerStats;
 use crate::sketch::SketchItem;
 
@@ -73,6 +76,42 @@ pub enum BoardRequest {
     /// Its name or frame changed.
     UpdateFileTree(Unlabelled<FileTreeRecord>),
     RemoveFileTree(Unlabelled<Uuid>),
+    AddChat(Unlabelled<ChatRecord>),
+    /// Its name or frame changed.
+    UpdateChat(Unlabelled<ChatRecord>),
+    /// Forgets it and its messages.
+    RemoveChat(Unlabelled<Uuid>),
+    /// The user wrote `text` to `agent` in chat card `chat`: the core keeps it and types it into
+    /// the agent's terminal. One the agent can't take comes back as `promptReturned` with the chat's id.
+    /// `files` are paths on the core's machine the board copied the user's attachments to.
+    SendChat {
+        chat: Uuid,
+        agent: Uuid,
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<String>,
+        /// The board shows the card as a group: the core picks the agents (see `chat::send_chat`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        group: bool,
+        /// The agent's message it answers: it goes to that message's author alone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<Uuid>,
+    },
+    /// Forgets the chat's messages with `agent`.
+    ClearChat { chat: Uuid, agent: Uuid },
+    /// Chats and messages a board kept before the core did: the core keeps those it lacks (by id)
+    /// and tells every board, the sender too, which then drops its own copy.
+    ImportChats { chats: Vec<ChatRecord>, messages: Vec<ChatMessage> },
+    /// A new event source; the core makes its secret and sends it back with `eventSourceAdded`.
+    AddEventSource(Unlabelled<EventSourceRecord>),
+    /// Its name or frame changed.
+    UpdateEventSource(Unlabelled<EventSourceRecord>),
+    /// Deletes it: its URL answers 410 from then on.
+    RemoveEventSource(Unlabelled<Uuid>),
+    /// A new secret; the old one stops working at once.
+    RegenerateEventSecret(Unlabelled<Uuid>),
+    /// The rule of the line from a source's channel (or the source itself) to an agent.
+    SetEventRule { source: Uuid, channel: Uuid, agent: Uuid, rule: EventRule },
     /// The developer dealt with the agent's attention request.
     DismissAttention(Unlabelled<Uuid>),
     /// The developer answered the questions the agent asked, keyed by question text; none
@@ -154,6 +193,20 @@ pub enum BoardEvent {
     FileTreeAdded(Unlabelled<FileTreeRecord>),
     FileTreeUpdated(Unlabelled<FileTreeRecord>),
     FileTreeRemoved(Unlabelled<Uuid>),
+    ChatAdded(Unlabelled<ChatRecord>),
+    ChatUpdated(Unlabelled<ChatRecord>),
+    ChatRemoved(Unlabelled<Uuid>),
+    /// New chat messages, to every board, the one that sent them too; oldest first.
+    ChatMessages(Unlabelled<Vec<ChatMessage>>),
+    /// The chat's messages with `agent` are gone.
+    ChatCleared { chat: Uuid, agent: Uuid },
+    /// Every agent writing an answer in a chat now, whole (see `chat::Typing`).
+    ChatTyping(Unlabelled<Vec<crate::chat::Typing>>),
+    /// Sent to every board, the one that added it too: only the core knows its secret.
+    EventSourceAdded(Unlabelled<EventSourceRecord>),
+    /// Its name, frame, channels, rules, history or secret changed.
+    EventSourceUpdated(Unlabelled<EventSourceRecord>),
+    EventSourceRemoved(Unlabelled<Uuid>),
     /// Every attention request, oldest first, after any change.
     Attention(Unlabelled<Vec<AttentionRequest>>),
     /// How many messages wait for the user to finish the line they typed in agent `id`'s terminal.
@@ -217,7 +270,10 @@ pub enum BoardEvent {
 }
 
 /// The arguments of an intent: each intent reads the ones it needs.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+///
+/// `Debug` is written by hand: it redacts the secrets (`vpn_secret`, `appStoreKey`), so no log,
+/// panic message or failed assertion carries them.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IntentArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -257,6 +313,102 @@ pub struct IntentArgs {
     /// `git.status`: also each changed file's state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<bool>,
+    // Mac build (docs/mac-build.md). `build.run` reads `project` as the Xcode project path in the repo.
+    /// `build.*`: the run's id (also `build.cancel`'s target).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
+    /// `git diff --binary` of the caller's worktree against `base`, untracked files included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch: Option<Data>,
+    /// sha256 of base + patch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// `build`, `test` or `archive`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    /// `device` or `macos`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration: Option<String>,
+    /// `build.sign`: an archive id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<String>,
+    /// `development`, `ad-hoc` or `app-store`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// `release.upload`: an ipa id or a path in the worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipa: Option<String>,
+    /// `release.submit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// `release.submit`: the build number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+    /// `build.run`: the queue's slot (mirror worktree, DerivedData, simulator).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<i64>,
+    /// `build.sign` on the Mac: the App Store Connect key the app read from its Keychain; only the
+    /// app reads the Keychain, so the core never runs a tool an agent could also run to read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_store_key: Option<AppStoreKey>,
+    // Project network (docs/project-network.md). Their keys are snake_case on the wire, unlike the camelCase ones above.
+    /// The project's network, sent with every `worktree.*` and `git.*` intent about it; `network.set`'s payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<ProjectNetwork>,
+    /// `network.profile.set`: the profile, without its secret.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "vpn_profile")]
+    pub vpn_profile: Option<VpnProfile>,
+    /// `network.profile.set`: its secret, kept in the host's secret store and never echoed or logged.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "vpn_secret")]
+    pub vpn_secret: Option<VpnSecret>,
+    /// `network.profile.remove`: the profile's id.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "profile_id")]
+    pub profile_id: Option<String>,
+}
+
+/// Every field, as the derive would, except the secrets: a key or password shows as `(redacted)`.
+impl std::fmt::Debug for IntentArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut fields = match serde_json::to_value(self) {
+            Ok(serde_json::Value::Object(fields)) => fields,
+            _ => serde_json::Map::new(),
+        };
+        for secret in ["vpn_secret", "appStoreKey"] {
+            if let Some(value) = fields.get_mut(secret) {
+                *value = serde_json::Value::String("(redacted)".into());
+            }
+        }
+        let mut shown = f.debug_struct("IntentArgs");
+        for (name, value) in &fields {
+            shown.field(name, &format_args!("{value}"));
+        }
+        shown.finish()
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppStoreKey {
+    pub key_id: String,
+    pub issuer_id: String,
+    pub team_id: String,
+    /// The `.p8` contents.
+    pub p8: String,
+}
+
+/// Redacted: the key never reaches a log, a panic message or a failed assertion.
+impl std::fmt::Debug for AppStoreKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AppStoreKey(redacted)")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -270,6 +422,9 @@ pub struct IntentProgress {
     pub step: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<f64>,
+    /// `build.*`: one output line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<String>,
 }
 
 /// `invalid` (bad arguments), `failed` (git or the disk said no), `unknown` (no such intent).
@@ -284,6 +439,9 @@ pub struct IntentWorktree {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// Made by the app (locked with `LOCK_REASON`), so a workspace; agents' own worktrees aren't.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workspace: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -299,6 +457,9 @@ pub struct IntentEntry {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IntentResult {
+    /// `network.status`: every project network on this host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub networks: Option<Vec<NetworkStatus>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -341,6 +502,63 @@ pub struct IntentResult {
     /// `fs.write` in pieces: the bytes in so far.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<Vec<BuildDiagnostic>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests: Option<Vec<BuildTest>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifacts: Option<Vec<BuildArtifact>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xcode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profiles: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processing: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BuildDiagnostic {
+    /// Relative to the repo root.
+    pub file: String,
+    pub line: i64,
+    pub column: i64,
+    /// `error`, `warning` or `note`.
+    pub severity: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BuildTest {
+    pub name: String,
+    pub file: String,
+    pub line: i64,
+    pub message: String,
+    /// An artifact id: the UI test's screenshot at the failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BuildArtifact {
+    pub id: String,
+    /// `xcresult`, `archive`, `ipa`, `app`, `screenshot`, `log`.
+    pub kind: String,
+    pub path: String,
+    pub size: i64,
 }
 
 /// The one unlabelled value of a Swift enum case: `{"_0": value}`.
@@ -380,10 +598,18 @@ pub struct BoardState {
     /// The file tree cards; none from a core that predates them (the board then keeps its own).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_trees: Option<Vec<FileTreeRecord>>,
-    /// The event sources (local webhooks); none from a core that predates them.
-    /// shortcut: kept as raw JSON because this core doesn't run event sources yet; type it when it does.
+    /// The chat cards; none from a core that predates them (the board then keeps its own).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub event_sources: Option<Vec<serde_json::Value>>,
+    pub chats: Option<Vec<ChatRecord>>,
+    /// Every chat's messages, oldest first; none from a core that predates them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_messages: Option<Vec<ChatMessage>>,
+    /// The agents writing an answer in a chat now; none from a core that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_typing: Option<Vec<crate::chat::Typing>>,
+    /// The event sources (local webhooks), deleted ones left out; none from a core that predates them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_sources: Option<Vec<EventSourceRecord>>,
     /// The organizational groups of images; none when there are none or from a core that predates them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_groups: Option<Vec<ImageGroup>>,
@@ -481,6 +707,11 @@ impl BoardRequest {
             Self::UpdateImage(record) => named(&mut record.value.name, ""),
             Self::AddFileTree(record) => named(&mut record.value.name, "Files"),
             Self::UpdateFileTree(record) => named(&mut record.value.name, ""),
+            Self::AddChat(record) => named(&mut record.value.name, "Chat"),
+            Self::UpdateChat(record) => named(&mut record.value.name, ""),
+            Self::ImportChats { chats, .. } => chats.iter_mut().for_each(|chat| named(&mut chat.name, "Chat")),
+            Self::AddEventSource(record) => named(&mut record.value.name, "Events"),
+            Self::UpdateEventSource(record) => named(&mut record.value.name, ""),
             Self::Elements(list) => list.value.iter_mut().for_each(|info| info.name = BoardName::named(&info.name, &info.kind)),
             _ => {}
         }
@@ -553,7 +784,7 @@ pub(crate) mod size {
 }
 
 /// A Swift dictionary keyed by `UUID`: an array alternating key and value.
-mod uuid_keyed {
+pub(crate) mod uuid_keyed {
     use std::collections::HashMap;
 
     use connections::Uuid;

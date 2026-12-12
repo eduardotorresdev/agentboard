@@ -52,7 +52,7 @@ final class EditingTests: XCTestCase {
 
     /// Changes show at once: the core tells only the other boards.
     @MainActor func testEditsShowOnThePhoneAtOnce() throws {
-        let link = HostLink(host: Host(id: UUID().uuidString, name: "h", platform: nil, public_key: "", online: true, addresses: nil))
+        let link = HostLink(host: Host(id: UUID().uuidString, name: "h", platform: nil, public_key: "", online: true, paths: nil))
         link.serviced(try fixture("event_cardUpdated"))
         link.serviced(try fixture("event_postItAdded"))
         let card = try XCTUnwrap(link.cards.first), note = try XCTUnwrap(link.postIts.first)

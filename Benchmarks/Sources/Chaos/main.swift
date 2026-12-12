@@ -23,7 +23,7 @@ import TerminalCore
 //   swift run -c release Chaos --latency 500    (a keystroke's echo, PTY in the board vs on the core)
 //
 // The core is the app package's debug build unless --core says otherwise: build it first
-// (`swift build --product AgentBoardCore` at the top).
+// (`cargo build -p agentboard` in `core/`).
 
 // A core that hangs up on what it was sent must not end the run.
 signal(SIGPIPE, SIG_IGN)
@@ -38,7 +38,7 @@ var random = SystemRandomNumberGenerator()
 let seed = UInt64(options["seed"] ?? "") ?? UInt64.random(in: 1...999_999, using: &random)
 let repository = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
     .deletingLastPathComponent().deletingLastPathComponent()
-let coreBinary = URL(fileURLWithPath: options["core"] ?? repository.appendingPathComponent(".build/debug/AgentBoardCore").path)
+let coreBinary = URL(fileURLWithPath: options["core"] ?? repository.appendingPathComponent("core/target/debug/agentboard").path)
 let fakeAgent = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("FakeAgent")
 
 func say(_ text: String) {
@@ -62,7 +62,7 @@ struct Dice {
 @MainActor
 func run() async -> Bool {
     guard FileManager.default.isExecutableFile(atPath: coreBinary.path) else {
-        say("No core at \(coreBinary.path): build it with `swift build --product AgentBoardCore`.")
+        say("No core at \(coreBinary.path): build it with `cargo build -p agentboard` in core/.")
         return false
     }
     guard FileManager.default.isExecutableFile(atPath: fakeAgent.path) else {

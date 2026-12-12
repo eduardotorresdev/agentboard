@@ -4,13 +4,16 @@ import SwiftUI
 
 /// Asks only for a new event source's name; its URL and secret show on its card, masked.
 struct EventSourceDialog: View {
+    /// On a host's worktree its webhook listens on the host, so programs there post to it.
+    var onHost = false
+    var hostName: String?
     let onDone: (String) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
 
     var body: some View {
         AppDialog(title: L("New event source")) {
-            FormRow(label: L("Name"), message: L("Programs on this Mac post events to it; each event names a channel.")) {
+            FormRow(label: L("Name"), message: message) {
                 TextField("", text: $name, prompt: Text(L("Events")))
             }
         } footer: {
@@ -24,6 +27,12 @@ struct EventSourceDialog: View {
             .buttonStyle(DialogButtonStyle(prominent: true))
             .keyboardShortcut(.defaultAction)
         }
+    }
+
+    private var message: String {
+        guard onHost else { return L("Programs on this Mac post events to it; each event names a channel.") }
+        guard let hostName else { return L("Programs running on the host post events to it; each event names a channel.") }
+        return String(format: L("Programs running on %@ post events to it; each event names a channel."), hostName)
     }
 }
 

@@ -13,16 +13,105 @@ use std::sync::OnceLock;
 
 use runtime::LaunchSpec;
 
+use crate::project_network::{self, Namespace, NetworkMode};
+
+/// How long a command a board runs (git, from its own thread) waits for its project's network
+/// (a VPN signing in) before it is told why not.
+const NETWORK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The namespace of the network `folder`'s project asked for; `Ok(None)` for the host's own.
+/// An error says why the network isn't there: the program must then not run at all, not on the
+/// host's network instead. With `block`, waits for a VPN to be up (only from a thread of its
+/// own); without, only starts it, and the `bool` says the program must wait for it itself
+/// (`agentboard network-wait`) before it runs.
+fn project_namespace(folder: &Path, block: bool) -> Result<Option<(Namespace, bool)>, String> {
+    if !cfg!(target_os = "linux") {
+        return Ok(None);
+    }
+    let networks = project_network::shared();
+    match networks.for_folder(folder) {
+        Some((key, network)) if network.mode != NetworkMode::Host => {
+            if block {
+                Ok(networks.ensure(&key, NETWORK_PATIENCE)?.map(|namespace| (namespace, false)))
+            } else {
+                Ok(networks.start(&key)?.map(|namespace| (namespace, network.mode == NetworkMode::Vpn)))
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+/// A program that says `reason` and fails, in place of one that can't run safely.
+fn refusal(reason: &str) -> (String, Vec<String>) {
+    ("/bin/sh".to_string(), ["-c", "printf '%s\n' \"$1\"; exit 1", "sh", reason].map(String::from).to_vec())
+}
+
+const NEEDS_SANDBOX: &str = "This project has a network of its own, which needs the sandbox (bubblewrap), and the sandbox isn't available.";
+
+/// `bwrap`'s own arguments run in `namespace` as the user: one bwrap, the nested one inside the
+/// namespace's user, is the sandbox. With `wait`, `agentboard network-wait` sits between the
+/// `nsenter` and the `bwrap`: the program starts only once the project's VPN is up.
+fn in_namespace(namespace: &Namespace, bwrap: &str, arguments: Vec<String>, wait: Option<&Path>) -> (String, Vec<String>) {
+    let mut list = match wait {
+        Some(executable) => namespace.enter_when_up(executable),
+        None => namespace.enter(),
+    };
+    list.extend(namespace.user_arguments(bwrap));
+    list.extend(arguments);
+    (list.remove(0), list)
+}
+
 /// `spec` as it runs for `worktree`: inside a sandbox where one can be made, as it is otherwise
-/// (not Linux, no working `bwrap`, or `AGENTBOARD_SANDBOX=0`).
+/// (not Linux, no working `bwrap`, or `AGENTBOARD_SANDBOX=0`). In the project's network when it
+/// has one of its own.
+/// Never waits for a VPN here (this runs when a card's program starts, on the core's service
+/// thread): the network is started, and the program's own launch waits for it.
 pub fn wrap(spec: LaunchSpec, worktree: &str, data_folder: &Path) -> LaunchSpec {
-    let (Some(bwrap), Some(home)) = (bwrap(), std::env::var_os("HOME").map(PathBuf::from)) else { return spec };
+    let (namespace, wait) = match project_namespace(Path::new(worktree), false) {
+        Ok(Some((namespace, wait))) => (Some(namespace), wait),
+        Ok(None) => (None, false),
+        Err(reason) => {
+            let (executable, arguments) = refusal(&reason);
+            return LaunchSpec { executable, arguments, ..spec };
+        }
+    };
+    // The board's tools listen on the host's loopback, which the namespace's own hides.
+    let spec = match namespace.as_ref().and_then(Namespace::host_address) {
+        Some(host) => to_host(spec, &host),
+        None => spec,
+    };
+    let (Some(bwrap), Some(home)) = (bwrap(), std::env::var_os("HOME").map(PathBuf::from)) else {
+        if namespace.is_some() {
+            let (executable, arguments) = refusal(NEEDS_SANDBOX);
+            return LaunchSpec { executable, arguments, ..spec };
+        }
+        return spec;
+    };
     let worktree = Path::new(worktree);
     let visible: Vec<PathBuf> = repository(worktree, &home, data_folder).into_iter().chain([worktree.to_path_buf()]).collect();
-    let mut arguments = arguments(&home, &visible, data_folder, Some(&spec.directory));
+    let etc = namespace.as_ref().map(Namespace::etc_binds).unwrap_or_default();
+    let mut arguments = arguments(&home, &visible, data_folder, Some(&spec.directory), &etc);
     arguments.push(spec.executable);
     arguments.extend(spec.arguments);
-    LaunchSpec { executable: bwrap.to_string(), arguments, environment: spec.environment, directory: spec.directory }
+    let waiter = if wait { project_network::helper_executable().ok() } else { None };
+    let (executable, arguments) = match &namespace {
+        Some(namespace) => in_namespace(namespace, bwrap, arguments, waiter.as_deref()),
+        None => (bwrap.to_string(), arguments),
+    };
+    LaunchSpec { executable, arguments, environment: spec.environment, directory: spec.directory }
+}
+
+/// `spec` with its links to the host's loopback (the board's tools, in arguments and environment)
+/// pointed at `host`, the address that reaches it from a project's namespace.
+/// shortcut: rewrites any `http://127.0.0.1:` the launch names, not only the tools'; fine while
+/// agents are launched with no other loopback link.
+fn to_host(spec: LaunchSpec, host: &str) -> LaunchSpec {
+    let point = |text: String| text.replace("http://127.0.0.1:", &format!("http://{host}:"));
+    LaunchSpec {
+        arguments: spec.arguments.into_iter().map(point).collect(),
+        environment: spec.environment.into_iter().map(|(key, value)| (key, point(value))).collect(),
+        ..spec
+    }
 }
 
 /// Where `bwrap` is, if it can make a sandbox here: Ubuntu forbids it until `agentboard setup`
@@ -45,18 +134,35 @@ fn probe() -> Option<String> {
 /// what the worktrees' programs left there (git hooks, settings) then runs with no more reach
 /// than they had. As it is when `folder` is no project's, or no sandbox can be made.
 pub fn wrap_command(folder: &str, executable: String, arguments: Vec<String>, directory: Option<&str>, data_folder: &Path) -> (String, Vec<String>) {
-    let (Some(bwrap), Some(home)) = (bwrap(), std::env::var_os("HOME").map(PathBuf::from)) else { return (executable, arguments) };
+    let namespace = match project_namespace(Path::new(folder), true) {
+        Ok(namespace) => namespace.map(|(namespace, _)| namespace),
+        Err(reason) => return refusal(&reason),
+    };
+    let (Some(bwrap), Some(home)) = (bwrap(), std::env::var_os("HOME").map(PathBuf::from)) else {
+        return if namespace.is_some() { refusal(NEEDS_SANDBOX) } else { (executable, arguments) };
+    };
     let projects = home.join("agentboard/projects");
-    let Some(entry) = Path::new(folder).strip_prefix(&projects).ok().and_then(|inside| inside.components().next()) else { return (executable, arguments) };
-    let name = entry.as_os_str().to_string_lossy();
-    let name = name.strip_suffix("-worktrees").unwrap_or(&name);
-    let visible = [projects.join(name), projects.join(format!("{name}-worktrees"))];
-    // Made here: one made inside, under the hidden `~/agentboard`, would vanish with the sandbox.
-    let _ = std::fs::create_dir_all(&visible[1]);
-    let mut list = self::arguments(&home, &visible, data_folder, directory);
+    let visible = match Path::new(folder).strip_prefix(&projects).ok().and_then(|inside| inside.components().next()) {
+        Some(entry) => {
+            let name = entry.as_os_str().to_string_lossy();
+            let name = name.strip_suffix("-worktrees").unwrap_or(&name);
+            let visible = [projects.join(name), projects.join(format!("{name}-worktrees"))];
+            // Made here: one made inside, under the hidden `~/agentboard`, would vanish with the sandbox.
+            let _ = std::fs::create_dir_all(&visible[1]);
+            visible.to_vec()
+        }
+        // A project elsewhere on a network of its own: its folder alone.
+        None if namespace.is_some() => vec![PathBuf::from(folder)],
+        None => return (executable, arguments),
+    };
+    let etc = namespace.as_ref().map(Namespace::etc_binds).unwrap_or_default();
+    let mut list = self::arguments(&home, &visible, data_folder, directory, &etc);
     list.push(executable);
     list.extend(arguments);
-    (bwrap.to_string(), list)
+    match &namespace {
+        Some(namespace) => in_namespace(namespace, bwrap, list, None),
+        None => (bwrap.to_string(), list),
+    }
 }
 
 fn bwrap() -> Option<&'static str> {
@@ -92,9 +198,12 @@ const KEPT_FOLDERS: [&str; 5] = [".config/systemd", ".local/share/systemd", ".co
 const KEPT_FILES: [&str; 10] = [".local/bin/agentboard", ".gitconfig", ".profile", ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".zshrc", ".zprofile", ".zshenv"];
 
 /// `visible`: what of `~/agentboard` the programs see and write, the rest of it hidden.
-fn arguments(home: &Path, visible: &[PathBuf], data_folder: &Path, directory: Option<&str>) -> Vec<String> {
+/// `extra`: arguments that must come right after the system's own bind (a project network's
+/// `/etc` files, read from the data folder that a later `--tmpfs` hides).
+fn arguments(home: &Path, visible: &[PathBuf], data_folder: &Path, directory: Option<&str>, extra: &[String]) -> Vec<String> {
     let text = |path: &Path| path.to_string_lossy().into_owned();
     let mut list: Vec<String> = ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"].map(String::from).to_vec();
+    list.extend(extra.iter().cloned());
     let bind = |list: &mut Vec<String>, flag: &str, from: &Path, to: &Path| list.extend([flag.to_string(), text(from), text(to)]);
     bind(&mut list, "--bind", home, home);
     bind(&mut list, "--bind", Path::new("/tmp"), Path::new("/tmp"));
@@ -146,7 +255,10 @@ fn arguments(home: &Path, visible: &[PathBuf], data_folder: &Path, directory: Op
     // Processes of their own: the core and the other worktrees' programs can't be signalled or
     // read. Not a session of their own, though: the program would lose its terminal (no Ctrl+C,
     // no job control), and what it could type into that terminal only reaches itself.
-    list.extend(["--unshare-pid".to_string(), "--die-with-parent".to_string()]);
+    // No `--die-with-parent`: its PDEATHSIG fires when the core's thread that forked the program
+    // ends, as every thread does when the core execs a newer binary in place, killing them all.
+    // The program still ends with the core: its terminal hangs up.
+    list.push("--unshare-pid".to_string());
     if let Some(directory) = directory {
         list.extend(["--chdir".to_string(), directory.to_string()]);
     }
@@ -157,6 +269,21 @@ fn arguments(home: &Path, visible: &[PathBuf], data_folder: &Path, directory: Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_namespaced_agent_reaches_the_board_tools_through_the_gateway() {
+        let spec = LaunchSpec {
+            executable: "claude".into(),
+            arguments: vec!["--mcp-config".into(), r#"{"url":"http://127.0.0.1:40605/mcp"}"#.into(), "--other".into()],
+            environment: [("BOARD_TOOLS_URL".to_string(), "http://127.0.0.1:40605/mcp".to_string()), ("HOME".to_string(), "/home/me".to_string())].into(),
+            directory: "/w".into(),
+        };
+        let moved = to_host(spec, "192.168.100.1");
+        assert_eq!(moved.arguments[1], r#"{"url":"http://192.168.100.1:40605/mcp"}"#);
+        assert_eq!(moved.environment["BOARD_TOOLS_URL"], "http://192.168.100.1:40605/mcp");
+        assert_eq!(moved.environment["HOME"], "/home/me");
+        assert_eq!((moved.executable.as_str(), moved.directory.as_str()), ("claude", "/w"));
+    }
 
     #[test]
     fn a_worktree_sees_itself_and_its_repository_only() {
@@ -172,7 +299,7 @@ mod tests {
 
         let visible = [repository.clone(), worktree.clone()];
         std::fs::create_dir_all(&repository).unwrap();
-        let list = arguments(&home, &visible, &data, Some(&worktree.to_string_lossy()));
+        let list = arguments(&home, &visible, &data, Some(&worktree.to_string_lossy()), &[]);
         let at = |flag: &str, path: &Path| list.windows(2).position(|pair| pair[0] == flag && pair[1] == path.to_string_lossy()).unwrap_or_else(|| panic!("{flag} {path:?} in {list:?}"));
         // Hidden first, then what is let back in over it.
         assert!(at("--bind", &home) < at("--tmpfs", &home.join("agentboard")));
@@ -183,9 +310,27 @@ mod tests {
         assert!(at("--tmpfs", &data) < at("--ro-bind", &data.join("attachments")));
         assert_eq!(&list[..3], ["--ro-bind", "/", "/"]);
         assert_eq!(list.last().unwrap(), "--");
+        // A program must outlive the core's threads: an exec in place ends them all.
+        assert!(list.contains(&"--unshare-pid".to_string()) && !list.contains(&"--die-with-parent".to_string()));
         // Git's settings and the kept folders are there, read-only; no shell file is made up.
         assert!(at("--ro-bind", &home.join(".gitconfig")) > 0 && at("--ro-bind", &home.join(".ssh")) > 0);
         assert!(!home.join(".bash_profile").exists() && !list.contains(&home.join(".bash_profile").to_string_lossy().into_owned()));
+
+        // A project network's `/etc` files go in right after the root bind, before the data folder is hidden.
+        let namespace = Namespace { holder: 7, folder: data.join("networks/abc") };
+        let etc = namespace.etc_binds();
+        let with = arguments(&home, &visible, &data, None, &etc);
+        let (executable, merged) = in_namespace(&namespace, "/usr/bin/bwrap", with.clone(), None);
+        assert!(executable.ends_with("nsenter"));
+        let word = |text: &str| merged.iter().position(|word| word == text).unwrap();
+        assert!(word("--unshare-user") < word("--ro-bind") && word("/etc/resolv.conf") < word("--tmpfs"));
+        assert_eq!(merged.iter().filter(|word| word.ends_with("bwrap")).count(), 1, "one bwrap, not two");
+        assert_eq!(&merged[merged.len() - with.len()..], &with[..]);
+        // A VPN project's program waits for the tunnel between the nsenter and the bwrap.
+        let (_, waiting) = in_namespace(&namespace, "/usr/bin/bwrap", with.clone(), Some(Path::new("/opt/agentboard")));
+        let at = |text: &str| waiting.iter().position(|word| word == text).unwrap();
+        assert!(at("network-wait") < at("--unshare-user") && waiting[at("network-wait") + 1].ends_with("networks/abc") && waiting[at("network-wait") + 2] == "--");
+        assert_eq!(refusal("no VPN").1.last().unwrap(), "no VPN");
 
         // The worktree's own `.git` file doesn't choose what is bound.
         assert_eq!(super::repository(&worktree, &home, &data), Some(repository.clone()));
@@ -202,6 +347,45 @@ mod tests {
         std::fs::create_dir_all(&real).unwrap();
         std::fs::write(outside.join(".git"), format!("gitdir: {}\n", real.display())).unwrap();
         assert_eq!(super::repository(&outside, &home, &data), Some(std::fs::canonicalize(root.join("repo/.git")).unwrap()));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A launched program of a project on an `isolated` network, as `wrap` makes it. Run by hand
+    /// as a regular user on a Linux host with the network tools (`/dev/net/tun` usable):
+    /// `cargo test -p orchestration --lib smoke_wrap -- --ignored`.
+    #[test]
+    #[ignore]
+    fn smoke_wrap_runs_a_program_in_its_projects_isolated_network() {
+        let root = std::env::temp_dir().join(format!("sandbox-smoke-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("data");
+        let worktree = root.join("work");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        // The core's shared networks live in the data folder of this environment.
+        std::env::set_var("AGENTBOARD_HOME", &data);
+        let key = worktree.to_string_lossy().into_owned();
+        let networks = project_network::shared();
+        networks.set_project(&key, None, project_network::ProjectNetwork { mode: NetworkMode::Isolated, profile: None }).unwrap();
+
+        let script = format!("id -u; cat /etc/resolv.conf; ip -o link show | cut -d: -f2; echo LISTING $(ls -A {data}); test -e {data}/networks && echo SEES_DATA || echo NO_DATA; touch /usr/x 2>/dev/null && echo WRITES_SYSTEM || echo READONLY_SYSTEM; pwd", data = data.display());
+        let spec = LaunchSpec { executable: "/bin/sh".into(), arguments: vec!["-c".into(), script], environment: Default::default(), directory: key.clone() };
+        let started = std::time::Instant::now();
+        let wrapped = wrap(spec, &key, &data);
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        assert!(wrapped.executable.ends_with("nsenter"), "{wrapped:?}");
+        assert!(!wrapped.arguments.iter().any(|word| word == "network-wait"), "isolated has nothing to wait for");
+        let output = std::process::Command::new(&wrapped.executable).args(&wrapped.arguments).current_dir(&wrapped.directory).stdin(std::process::Stdio::null()).output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        networks.shutdown();
+        assert!(output.status.success(), "{text}\n{}", String::from_utf8_lossy(&output.stderr));
+        // SAFETY: getuid only reads.
+        assert!(text.starts_with(&format!("{}\n", unsafe { libc::getuid() })), "runs as the user, not as the namespace's root: {text}");
+        assert!(text.contains("nameserver 169.254.0.53"), "{text}");
+        assert!(text.lines().any(|line| line.trim() == "eth0"), "{text}");
+        assert!(text.contains("NO_DATA") && text.contains("LISTING attachments\n"), "the data folder is hidden (only what is let back in): {text}");
+        assert!(text.contains("READONLY_SYSTEM"), "the sandbox's own restrictions still apply: {text}");
+        assert!(text.trim_end().ends_with(&key), "{text}");
         let _ = std::fs::remove_dir_all(root);
     }
 }

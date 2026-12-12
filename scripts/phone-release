@@ -1,0 +1,55 @@
+#!/bin/zsh
+# Builds the phone app signed for the App Store and uploads it to TestFlight.
+# Usage: scripts/phone-release [--install]   (--install also puts this build on the paired iPhone)
+# Signs with the Xcode account's team; the build number is the current UTC time, so every upload is new.
+# Exports with the local Apple Distribution identity, by hash: Xcode's cloud signing writes a designated
+# requirement App Store Connect refuses when the certificate's name has an accent (José).
+# CI (.github/workflows/phone-release.yml) signs in with an App Store Connect API key instead of
+# the Xcode account: ASC_KEY (path to the .p8), ASC_KEY_ID and ASC_ISSUER_ID.
+set -euo pipefail
+
+auth=()
+[[ -n ${ASC_KEY:-} ]] && auth=(-authenticationKeyPath $ASC_KEY -authenticationKeyID $ASC_KEY_ID -authenticationKeyIssuerID $ASC_ISSUER_ID)
+
+root=${0:A:h:h}
+team=${PHONE_TEAM:-K3HGB23928}
+build=$(date -u +%Y%m%d%H%M)
+out=$root/iOS/build/release
+log=$out/xcodebuild.log
+rm -rf $out && mkdir -p $out
+
+cd $root/iOS
+xcodegen generate --quiet
+
+echo "Archiving build $build"
+xcodebuild -project AgentBoardPhone.xcodeproj -scheme AgentBoardPhone -configuration Release \
+  -destination 'generic/platform=iOS' -archivePath $out/Phone.xcarchive \
+  -allowProvisioningUpdates $auth CODE_SIGN_STYLE=Automatic DEVELOPMENT_TEAM=$team CODE_SIGN_IDENTITY="Apple Development" \
+  CURRENT_PROJECT_VERSION=$build archive >$log 2>&1 || { grep -E "error:" $log | head -20; echo "Archive failed; see $log"; exit 1; }
+
+distribution=$(security find-identity -v -p codesigning | grep '"Apple Distribution: ' | head -1 | awk '{print $2}')
+[[ -n $distribution ]] || { echo "No Apple Distribution identity in the keychain"; exit 1; }
+
+cat >$out/export.plist <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>method</key><string>app-store-connect</string>
+  <key>destination</key><string>upload</string>
+  <key>teamID</key><string>$team</string>
+  <key>signingStyle</key><string>automatic</string>
+  <key>signingCertificate</key><string>$distribution</string>
+  <key>manageAppVersionAndBuildNumber</key><false/>
+</dict></plist>
+EOF
+
+echo "Uploading to TestFlight"
+xcodebuild -exportArchive -archivePath $out/Phone.xcarchive -exportOptionsPlist $out/export.plist \
+  -exportPath $out/export -allowProvisioningUpdates $auth >>$log 2>&1 || { grep -E "error:" $log | tail -20; echo "Upload failed; see $log"; exit 1; }
+echo "Uploaded build $build; TestFlight shows it after Apple finishes processing"
+
+if [[ ${1:-} == --install ]]; then
+  device=$(xcrun devicectl list devices 2>/dev/null | awk '/physical/ && /available/ {for (i=1;i<=NF;i++) if ($i ~ /^[0-9A-F]{8}-[0-9A-F]{16}$/) print $i; exit}')
+  [[ -n $device ]] || { echo "No paired iPhone available"; exit 1; }
+  xcrun devicectl device install app --device $device $out/Phone.xcarchive/Products/Applications/AgentBoardPhone.app
+fi

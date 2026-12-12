@@ -49,7 +49,9 @@ impl ProcessInspector {
         }
         let children = system::children_by_parent();
         let now = Instant::now();
-        let trees: HashMap<Uuid, Vec<i32>> = roots.iter().map(|(id, root)| (*id, Self::descendants(*root, &children))).collect();
+        // A card started under another card counts only toward its own root, never twice.
+        let root_set: HashSet<i32> = roots.values().copied().collect();
+        let trees: HashMap<Uuid, Vec<i32>> = roots.iter().map(|(id, root)| (*id, Self::descendants(*root, &children, &root_set))).collect();
         let all: Vec<i32> = trees.values().flatten().copied().collect();
         let listening = system::listening_ports(&all);
         trees
@@ -75,14 +77,14 @@ impl ProcessInspector {
             .collect()
     }
 
-    /// `root` and every process below it.
-    fn descendants(root: i32, children: &HashMap<i32, Vec<i32>>) -> Vec<i32> {
+    /// `root` and every process below it, leaving out the subtrees of `stopping_at`'s other roots.
+    fn descendants(root: i32, children: &HashMap<i32, Vec<i32>>, stopping_at: &HashSet<i32>) -> Vec<i32> {
         let mut result = vec![root];
         let mut seen: HashSet<i32> = HashSet::from([root]);
         let mut index = 0;
         while index < result.len() {
             for child in children.get(&result[index]).into_iter().flatten() {
-                if seen.insert(*child) {
+                if !stopping_at.contains(child) && seen.insert(*child) {
                     result.push(*child);
                 }
             }
@@ -231,22 +233,25 @@ mod system {
 
     use super::ListeningPort;
 
-    /// The user's processes by parent.
+    /// The user's processes by parent, from one sysctl call (as Swift does).
     pub fn children_by_parent() -> HashMap<i32, Vec<i32>> {
         let mut children: HashMap<i32, Vec<i32>> = HashMap::new();
-        // SAFETY: every call is given a buffer of the size it is told, and reads no more than it filled.
+        // SAFETY: sysctl is given a buffer of the size it is told and reads no more than it filled.
         unsafe {
-            let user = libc::getuid();
+            let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_UID, libc::getuid() as i32];
+            let mut size = 0usize;
+            if libc::sysctl(mib.as_mut_ptr(), 4, std::ptr::null_mut(), &mut size, std::ptr::null_mut(), 0) != 0 || size == 0 {
+                return children;
+            }
             // Processes may start between the two calls.
-            let capacity = libc::proc_listallpids(std::ptr::null_mut(), 0).max(0) as usize + 64;
-            let mut pids = vec![0i32; capacity];
-            let count = libc::proc_listallpids(pids.as_mut_ptr().cast(), (capacity * 4) as i32).max(0) as usize;
-            for pid in pids.into_iter().take(count) {
-                let mut info: libc::proc_bsdinfo = std::mem::zeroed();
-                let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
-                if libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&mut info as *mut libc::proc_bsdinfo).cast(), size) == size && info.pbi_uid == user {
-                    children.entry(info.pbi_ppid as i32).or_default().push(pid);
-                }
+            size += size / 4;
+            let mut buffer = vec![0u8; size];
+            if libc::sysctl(mib.as_mut_ptr(), 4, buffer.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0) != 0 {
+                return children;
+            }
+            for proc in buffer[..size].chunks_exact(KINFO_PROC_SIZE) {
+                let field = |offset: usize| i32::from_ne_bytes(proc[offset..offset + 4].try_into().unwrap());
+                children.entry(field(KP_EPROC_E_PPID)).or_default().push(field(KP_PROC_P_PID));
             }
         }
         children
@@ -269,25 +274,95 @@ mod system {
         }
     }
 
-    /// The TCP ports each of `pids` listens on.
-    // shortcut: asks `lsof` (the libc crate lacks the socket structs libproc fills, which the
-    // Swift core reads), off the main loop; Linux, the target, reads /proc. Port to
-    // `proc_pidfdinfo` if the Rust core is ever shipped on macOS.
+    /// The TCP ports each of `pids` listens on, from each process's socket descriptors.
     pub fn listening_ports(pids: &[i32]) -> HashMap<i32, Vec<ListeningPort>> {
         let mut result: HashMap<i32, Vec<ListeningPort>> = HashMap::new();
-        let list = pids.iter().map(i32::to_string).collect::<Vec<_>>().join(",");
-        let Ok(output) = std::process::Command::new("/usr/sbin/lsof").args(["-nP", "-iTCP", "-sTCP:LISTEN", "-a", "-p", &list, "-Fpn"]).stderr(std::process::Stdio::null()).output() else { return result };
-        let mut pid = 0;
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            if let Some(owner) = line.strip_prefix('p') {
-                pid = owner.parse().unwrap_or(0);
-            } else if let Some((host, port)) = line.strip_prefix('n').and_then(|name| name.rsplit_once(':')) {
-                if let Ok(port) = port.parse::<i64>() {
-                    result.entry(pid).or_default().push(ListeningPort { port, exposed: !(host.starts_with("127.") || host == "[::1]") });
-                }
+        for pid in pids {
+            let ports = ports_of(*pid);
+            if !ports.is_empty() {
+                result.insert(*pid, ports);
             }
         }
         result
+    }
+
+    // <sys/proc_info.h> and <sys/sysctl.h> layouts, which the libc crate lacks. The structs are
+    // read as bytes at the offsets the headers give (64-bit macOS), not mirrored field by field.
+    /// sizeof(struct kinfo_proc): `kp_proc` (extern_proc, 296 bytes) then `kp_eproc`.
+    const KINFO_PROC_SIZE: usize = 648;
+    /// offsetof(kinfo_proc, kp_proc.p_pid).
+    const KP_PROC_P_PID: usize = 40;
+    /// offsetof(kinfo_proc, kp_eproc.e_ppid): 296 + 264.
+    const KP_EPROC_E_PPID: usize = 560;
+    const PROC_PIDFDSOCKETINFO: i32 = 3;
+    const SOCKINFO_TCP: i32 = 2;
+    const TSI_S_LISTEN: i32 = 1;
+    const INI_IPV4: u8 = 0x1;
+    /// sizeof(struct socket_fdinfo): proc_fileinfo (24) + socket_info (768).
+    const SOCKET_FDINFO_SIZE: usize = 792;
+    // Offsets in socket_fdinfo: `psi` starts at 24; soi_kind at psi + 232; the soi_proto union at
+    // psi + 240, where `pri_tcp.tcpsi_ini` (in_sockinfo) has insi_lport at +4, insi_vflag at +24,
+    // insi_laddr at +48 (an in4in6_addr, so the IPv4 address at +12), and `tcpsi_state` follows at +80.
+    const SOI_KIND: usize = 24 + 232;
+    const TCP: usize = 24 + 240;
+    const INSI_LPORT: usize = TCP + 4;
+    const INSI_VFLAG: usize = TCP + 24;
+    const INSI_LADDR: usize = TCP + 48;
+    const TCPSI_STATE: usize = TCP + 80;
+
+    /// The TCP ports `pid` listens on.
+    fn ports_of(pid: i32) -> Vec<ListeningPort> {
+        let mut ports = Vec::new();
+        // SAFETY: each call is given a buffer of the size it is told; the socket info is read
+        // from the bytes it filled, at the offsets above.
+        unsafe {
+            let bytes = libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0);
+            if bytes <= 0 {
+                return ports;
+            }
+            let stride = std::mem::size_of::<libc::proc_fdinfo>();
+            let mut fds: Vec<libc::proc_fdinfo> = vec![std::mem::zeroed(); bytes as usize / stride];
+            let filled = libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(), bytes);
+            if filled <= 0 {
+                return ports;
+            }
+            for fd in fds.iter().take(filled as usize / stride).filter(|fd| fd.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32) {
+                let mut info = [0u8; SOCKET_FDINFO_SIZE];
+                let size = libc::proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDSOCKETINFO, info.as_mut_ptr().cast(), SOCKET_FDINFO_SIZE as i32);
+                let i32_at = |offset: usize| i32::from_ne_bytes(info[offset..offset + 4].try_into().unwrap());
+                if size != SOCKET_FDINFO_SIZE as i32 || i32_at(SOI_KIND) != SOCKINFO_TCP || i32_at(TCPSI_STATE) != TSI_S_LISTEN {
+                    continue;
+                }
+                // The port is in network order in the low 16 bits.
+                let port = u16::from_be(i32_at(INSI_LPORT) as u16) as i64;
+                if port == 0 {
+                    continue;
+                }
+                let exposed = if info[INSI_VFLAG] & INI_IPV4 != 0 {
+                    // The first byte 127 is loopback.
+                    info[INSI_LADDR + 12] != 127
+                } else {
+                    info[INSI_LADDR..INSI_LADDR + 16] != std::net::Ipv6Addr::LOCALHOST.octets()
+                };
+                ports.push(ListeningPort { port, exposed });
+            }
+        }
+        ports
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_listener_of_this_process_is_reported_not_exposed() {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port() as i64;
+            let pid = std::process::id() as i32;
+            let found = listening_ports(&[pid]);
+            assert!(found[&pid].contains(&ListeningPort { port, exposed: false }), "{found:?}");
+            assert!(children_by_parent().values().flatten().any(|child| *child == pid));
+        }
     }
 }
 
@@ -305,5 +380,20 @@ mod system {
     }
     pub fn listening_ports(_pids: &[i32]) -> HashMap<i32, Vec<ListeningPort>> {
         HashMap::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_runner_under_another_runner_is_counted_once() {
+        // 1 -> 2 -> 3 -> 4, and 1 -> 5. Roots 1 and 3: 3's subtree belongs to 3 alone.
+        let children = HashMap::from([(1, vec![2, 5]), (2, vec![3]), (3, vec![4])]);
+        let roots = HashSet::from([1, 3]);
+        assert_eq!(ProcessInspector::descendants(1, &children, &roots), vec![1, 2, 5]);
+        assert_eq!(ProcessInspector::descendants(3, &children, &roots), vec![3, 4]);
+        assert_eq!(ProcessInspector::descendants(1, &children, &HashSet::new()), vec![1, 2, 5, 3, 4]);
     }
 }

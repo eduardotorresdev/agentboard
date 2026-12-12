@@ -45,6 +45,9 @@ struct NewWorktreeDialog: View {
                 // The full path, where the short form above leaves some out.
                 .help(draft.check?.fullPath ?? "")
                 if !remoteHosts.isEmpty { hostRow }
+                if needsLinuxHost {
+                    DialogError(message: L("This project has a network of its own, which needs a Linux host."))
+                }
                 if let created {
                     DialogError(message: L("The workspace was created, but git reported a problem: \(created.warning)"))
                 } else if let error = draft.error {
@@ -71,11 +74,15 @@ struct NewWorktreeDialog: View {
                 }
                 .buttonStyle(DialogButtonStyle(prominent: true))
                 .keyboardShortcut(.defaultAction)
-                .disabled(draft.trimmedName.isEmpty || draft.problem != nil || draft.isCreating || (hostID != nil && draft.core == nil))
+                .disabled(draft.trimmedName.isEmpty || draft.problem != nil || draft.isCreating || (hostID != nil && draft.core == nil) || needsLinuxHost)
             }
         }
         .animation(.smooth, value: draft.step)
         .task(id: hostID) { await reach(hostID) }
+        // A project with a network of its own can't be made here: its host is the first Linux one.
+        .onAppear {
+            if project.network.isOwn, hostID == nil, let linux = remoteHosts.first(where: { $0.online && isLinux($0) }) { hostID = linux.id }
+        }
         // Restarts on each keystroke and after a failure, so only the latest state is checked.
         .task(id: draft.revision) { await draft.validate() }
         .onAppear {
@@ -109,11 +116,20 @@ struct NewWorktreeDialog: View {
         switch draft.step {
         case "cloning": return L("Cloning…")
         case "fetching": return L("Fetching…")
+        case "network": return L("Connecting the project's VPN…")
         default: return nil
         }
     }
 
     private var remoteHosts: [Host] { hosts?.account.account == nil ? [] : hosts?.account.hosts ?? [] }
+
+    private func isLinux(_ host: Host) -> Bool { HostSystem(platform: host.platform) == .linux }
+
+    /// The project has a network of its own and the place picked (this Mac, or a host that isn't Linux) can't give it one.
+    private var needsLinuxHost: Bool {
+        guard project.network.isOwn else { return false }
+        return !(remoteHosts.first { $0.id == hostID }.map(isLinux) ?? false)
+    }
 
     /// Where the worktree goes: this Mac, or one of the account's hosts that is online.
     private var hostRow: some View {
@@ -122,9 +138,10 @@ struct NewWorktreeDialog: View {
             : L("This project has no origin remote, so its workspaces can only be on this Mac.")) {
             Menu {
                 Button(L("This Mac")) { hostID = nil }
+                    .disabled(project.network.isOwn)
                 ForEach(remoteHosts) { host in
                     Button(host.online ? host.name : L("\(host.name) (offline)")) { hostID = host.id }
-                        .disabled(!host.online || !hasOrigin)
+                        .disabled(!host.online || !hasOrigin || (project.network.isOwn && !isLinux(host)))
                 }
             } label: {
                 HStack(spacing: 8) {
@@ -224,7 +241,7 @@ final class WorktreeDraft {
     }
 
     let repository: String
-    /// What a core creating the worktree said it is doing (`cloning`, `fetching`), while it does.
+    /// What a core creating the worktree said it is doing (`network`, `cloning`, `fetching`), while it does.
     var step: String?
     /// The core that checks names and makes the worktree, this Mac's or a host's, when it takes
     /// intents (docs/bus.md); `args` find the project there.
@@ -304,7 +321,7 @@ final class WorktreeDraft {
         step = nil
         let work = Task.detached { [weak self] in
             if let core {
-                let made = try await core.ask("worktree.create", args, patience: 600) { self?.step = $0.step }
+                let made = try await core.ask("worktree.create", args, patience: 180) { self?.step = $0.step }
                 return Git.CreatedWorktree(path: made.path ?? "", warning: made.warning)
             }
             return try await Git.blocking { try Git.createWorktree(branch: branch, in: repository) }
@@ -375,7 +392,7 @@ final class WorktreeDraft {
     /// "Fix the Login redirect!" → "fix-the-login-redirect"; other scripts are transliterated
     /// ("Исправить вход" → "ispravit-vhod"). Empty when nothing usable is left (emoji only).
     /// Sent with `worktree.check`, so every core numbers the same slug.
-    nonisolated static func slug(_ name: String) -> String { Intents.slug(name) }
+    nonisolated static func slug(_ name: String) -> String { Git.slug(name) }
 
     /// The repository a worktree folder is made beside: `<repository>-worktrees/<branch>`.
     nonisolated static func home(of check: Check) -> String {

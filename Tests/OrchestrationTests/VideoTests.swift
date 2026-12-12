@@ -42,24 +42,6 @@ private func folder() throws -> URL {
     return url
 }
 
-/// `call`, counting the images in the result.
-private func callCounting(_ tool: String, _ arguments: [String: Any], as caller: UUID, on core: Core) async throws -> (text: String, isError: Bool, images: Int) {
-    let (url, token) = await MainActor.run { (core.orchestrator.toolsEndpoint, core.orchestrator.toolToken(for: caller)) }
-    var request = URLRequest(url: try #require(url))
-    request.httpMethod = "POST"
-    request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    request.httpBody = try JSONSerialization.data(withJSONObject: [
-        "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": ["name": tool, "arguments": arguments],
-    ])
-    let (data, _) = try await URLSession.shared.data(for: request)
-    let answer = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
-    let result = try #require(answer["result"] as? [String: Any])
-    let content = result["content"] as? [[String: Any]] ?? []
-    return (content.compactMap { $0["text"] as? String }.joined(separator: "\n"), result["isError"] as? Bool ?? false,
-            content.filter { $0["type"] as? String == "image" }.count)
-}
-
 @Suite(.serialized)
 struct VideoTests {
     @Test func videosAreValidatedAndStored() async throws {
@@ -148,36 +130,4 @@ struct VideoTests {
         #expect(decoded == record && !decoded.isVideo)
     }
 
-    @Test func agentsChooseBetweenImageAndVideoTools() async throws {
-        let core = try await MainActor.run { try Core() }
-        let folder = await MainActor.run { core.folder }
-        let a = agent("Ada", in: folder)
-        await MainActor.run { core.orchestrator.insert(a) }
-        try await makeVideo(at: folder.appendingPathComponent("demo.mov"), width: 80, height: 60, seconds: 1)
-
-        let wrong = try await callCounting("image_create", ["path": "demo.mov"], as: a.id, on: core)
-        #expect(wrong.isError && wrong.text.contains("video_create"), "\(wrong.text)")
-        let created = try await callCounting("video_create", ["path": "demo.mov", "name": "Demo"], as: a.id, on: core)
-        #expect(!created.isError, "\(created.text)")
-        let record = try #require(await core.orchestrator.images.first)
-        #expect(record.isVideo && record.pixelSize == CGSize(width: 80, height: 60))
-        #expect(await MainActor.run { core.orchestrator.bus.peers(of: a.id, kind: .video).map(\.id) } == [record.id])
-
-        let peers = try await call("list_peers", as: a.id, on: core)
-        #expect(peers.text.contains("(video, id: \(record.id.uuidString)"), "\(peers.text)")
-        let noImage = try await callCounting("image_read", [:], as: a.id, on: core)
-        #expect(noImage.isError && noImage.text.contains("No image"), "\(noImage.text)")
-
-        let read = try await callCounting("video_read", ["video": "Demo"], as: a.id, on: core)
-        #expect(!read.isError && read.images == ImageFiles.readFrames && read.text.contains("80×60"), "\(read.text)")
-
-        let notVideo = folder.appendingPathComponent("a.txt")
-        try Data("x".utf8).write(to: notVideo)
-        let refused = try await callCounting("video_replace", ["path": "a.txt"], as: a.id, on: core)
-        #expect(refused.isError && refused.text.contains("image_create"), "\(refused.text)")
-
-        let removed = try await callCounting("video_remove", [:], as: a.id, on: core)
-        #expect(!removed.isError, "\(removed.text)")
-        #expect(await core.orchestrator.images.isEmpty)
-    }
 }

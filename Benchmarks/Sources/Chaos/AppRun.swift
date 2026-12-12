@@ -361,7 +361,7 @@ func sideBySide(agentCount: Int) async -> Bool {
     // The stable build: this one's app and core, copied away from the checkout.
     let copy = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("abstable-\(UUID().uuidString.prefix(8))")
     let built = repository.appendingPathComponent(".build/debug")
-    for name in ["AgentBoard", "AgentBoardCore", "AgentBoard_AgentBoard.bundle", "AgentBoard_Orchestration.bundle"] {
+    for name in ["AgentBoard", "AgentBoard_AgentBoard.bundle", "AgentBoard_Orchestration.bundle"] {
         guard (try? FileManager.default.createDirectory(at: copy, withIntermediateDirectories: true)) != nil,
               (try? FileManager.default.copyItem(at: built.appendingPathComponent(name), to: copy.appendingPathComponent(name))) != nil else {
             say("Couldn't copy \(name) of the build; build it first.")
@@ -369,9 +369,14 @@ func sideBySide(agentCount: Int) async -> Bool {
         }
     }
     defer { try? FileManager.default.removeItem(at: copy) }
+    let stableCore = copy.appendingPathComponent("agentboard")
+    guard (try? FileManager.default.copyItem(at: coreBinary, to: stableCore)) != nil else {
+        say("Couldn't copy the core at \(coreBinary.path); build it first.")
+        return false
+    }
     let stableBench: AppBench, devBench: AppBench
     do {
-        stableBench = try AppBench(core: copy.appendingPathComponent("AgentBoardCore"), agentCount: agentCount, seed: seed)
+        stableBench = try AppBench(core: stableCore, agentCount: agentCount, seed: seed)
         devBench = try AppBench(core: coreBinary, agentCount: 2, seed: seed + 100)
     } catch {
         say("Couldn't make the data folders: \(error)")
@@ -426,7 +431,7 @@ func sideBySide(agentCount: Int) async -> Bool {
     try? await Task.sleep(for: .seconds(2))
     // Dev's core dies: kill -9. Its board launches another (dev's agents end with it).
     let devCores = shellOutput("lsof -t -- '\(devBench.instance.socket)'").split(separator: "\n").compactMap { Int32($0) }
-    for pid in devCores where shellOutput("ps -o command= -p \(pid)").contains("AgentBoardCore") { kill(pid, SIGKILL) }
+    for pid in devCores where shellOutput("ps -o command= -p \(pid)").contains("agentboard") { kill(pid, SIGKILL) }
     say("dev: killed its core (\(devCores.map(String.init).joined(separator: ", ")))")
     try? await Task.sleep(for: .seconds(5))
     stop(watching)

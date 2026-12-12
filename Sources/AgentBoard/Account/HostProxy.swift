@@ -9,8 +9,8 @@ import Foundation
 /// a loopback address goes to that port on the host, through a channel of its own (see "The
 /// channel" in docs/hosts.md); every other address is connected to from here, as without it.
 /// WebKit doesn't reliably send `localhost` or 127.0.0.1 to a proxy, and always sends a name
-/// under `.localhost`: the browser sidecar asks for loopback addresses under `alias(for:)`
-/// instead (see `onHost` in browser-host.mjs), which is why the card's address reads
+/// under `.localhost`: browser cards ask for loopback addresses under `alias(for:)` instead
+/// (see `BrowserTab.onHost`), which is why the card's address reads
 /// `builder.localhost:5173`.
 /// The proxy's user name says which host and its password is `token`, so no other program on
 /// this Mac can use it. Bytes are copied as they come, never a whole answer at once.
@@ -42,7 +42,7 @@ final class HostProxy: @unchecked Sendable {
 
     deinit { ([listener].compactMap { $0 } + forwards.values).forEach { $0.stop(waiting: false) } }
 
-    /// What a page's context is opened with (Playwright's `proxy`) to browse as on `host`.
+    /// The proxy's address and credentials for pages that browse as on `host`.
     func settings(for host: UUID) -> [String: String] {
         ["server": "http://127.0.0.1:\(port)", "username": host.uuidString, "password": token]
     }

@@ -1,0 +1,62 @@
+{
+  "updateEventSource" : {
+    "_0" : {
+      "channels" : [
+        {
+          "id" : "00000005-ABCD-4EF0-8A1B-000000000005",
+          "key" : "general",
+          "rules" : [
+            "00000001-ABCD-4EF0-8A1B-000000000001",
+            {
+              "action" : "notify",
+              "instruction" : "Note “urgent” ones",
+              "perHour" : 3,
+              "windowEnd" : 1080,
+              "windowStart" : 540
+            }
+          ],
+          "title" : "General"
+        }
+      ],
+      "countDay" : "2025-11-07",
+      "frame" : [
+        [
+          20,
+          -300.5
+        ],
+        [
+          380,
+          340
+        ]
+      ],
+      "history" : [
+        {
+          "channel" : "General",
+          "date" : 784111222.5,
+          "deliveredTo" : [
+            "Ada"
+          ],
+          "error" : "Bob isn't running; it gets the event once it is.",
+          "summary" : "lunch at noon?"
+        }
+      ],
+      "id" : "00000004-ABCD-4EF0-8A1B-000000000004",
+      "lastError" : "The signature doesn't match.",
+      "lastEvent" : 784111222.5,
+      "name" : "Inbox",
+      "organization" : "00000008-ABCD-4EF0-8A1B-000000000008",
+      "rules" : [
+        "00000003-ABCD-4EF0-8A1B-000000000003",
+        {
+          "action" : "organize",
+          "instruction" : "",
+          "perHour" : 6
+        }
+      ],
+      "secret" : "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw",
+      "todayCount" : 4,
+      "url" : "http:\/\/127.0.0.1:4242\/hooks\/00000004-abcd-4ef0-8a1b-000000000004",
+      "worktree" : "\/work\/tree"
+    }
+  }
+}

@@ -1,8 +1,8 @@
 import Foundation
 
-/// A profile's saved logins on disk, in Playwright's `storageState` shape: cookies and, per
-/// origin, its local storage. Used to read an exported cookie file, merge it with what a profile
-/// already has, and write it back for the sidecar to load.
+/// Logins in a file, in Playwright's `storageState` shape: cookies and, per origin, its local
+/// storage. Read from an exported cookie file (or a profile's file from before pages ran in
+/// this process) and handed to WebKit's cookie store.
 struct CookieFile {
     var cookies: [[String: Any]]
     var origins: [[String: Any]]
@@ -71,29 +71,18 @@ struct CookieFile {
         }
     }
 
-    /// `other`'s cookies and origins laid over these: a cookie or origin in both is replaced by
-    /// `other`'s. Cookies are keyed by name, domain, and path, the way browsers identify them.
-    func merging(_ other: CookieFile) -> CookieFile {
-        func cookieKey(_ c: [String: Any]) -> String {
-            "\(c["name"] as? String ?? "")\u{1}\(c["domain"] as? String ?? "")\u{1}\(c["path"] as? String ?? "/")"
+    /// The cookies as WebKit takes them.
+    var httpCookies: [HTTPCookie] {
+        cookies.compactMap { cookie in
+            var properties: [HTTPCookiePropertyKey: Any] = [
+                .name: cookie["name"] as? String ?? "", .value: cookie["value"] as? String ?? "",
+                .domain: cookie["domain"] as? String ?? "", .path: cookie["path"] as? String ?? "/",
+            ]
+            if let expires = cookie["expires"] as? Double { properties[.expires] = Date(timeIntervalSince1970: expires) }
+            if cookie["secure"] as? Bool == true { properties[.secure] = "TRUE" }
+            if cookie["httpOnly"] as? Bool == true { properties[HTTPCookiePropertyKey("HttpOnly")] = "TRUE" }
+            if let sameSite = cookie["sameSite"] as? String, sameSite != "None" { properties[.sameSitePolicy] = sameSite.lowercased() }
+            return HTTPCookie(properties: properties)
         }
-        var cookiesByKey = Dictionary(cookies.map { (cookieKey($0), $0) }, uniquingKeysWith: { _, last in last })
-        for cookie in other.cookies { cookiesByKey[cookieKey(cookie)] = cookie }
-        var originsByKey = Dictionary(origins.compactMap { origin -> (String, [String: Any])? in
-            (origin["origin"] as? String).map { ($0, origin) }
-        }, uniquingKeysWith: { _, last in last })
-        for origin in other.origins where origin["origin"] is String {
-            originsByKey[origin["origin"] as! String] = origin
-        }
-        return CookieFile(cookies: Array(cookiesByKey.values), origins: Array(originsByKey.values))
-    }
-
-    func write(to url: URL) throws {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let state: [String: Any] = ["cookies": cookies, "origins": origins]
-        let data = try JSONSerialization.data(withJSONObject: state)
-        try data.write(to: url, options: .atomic)
-        // The file holds the profile's logins: keep it to this user.
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 }

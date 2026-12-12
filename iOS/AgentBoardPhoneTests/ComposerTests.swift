@@ -21,7 +21,7 @@ final class ComposerTests: XCTestCase {
     /// The returned prompt goes back in front of what was typed since, with the Mac's notice;
     /// the held count shows until it drops to zero.
     @MainActor func testAReturnedPromptComesBackToItsComposer() throws {
-        let link = HostLink(host: Host(id: UUID().uuidString, name: "h", platform: nil, public_key: "", online: true, addresses: nil))
+        let link = HostLink(host: Host(id: UUID().uuidString, name: "h", platform: nil, public_key: "", online: true, paths: nil))
         link.drafts[agent] = ComposerDraft(text: "also lint")
         link.serviced(try fixture("event_promptReturned"))
         XCTAssertEqual(link.drafts[agent]?.text, "run the tests also lint")
@@ -70,7 +70,7 @@ final class ComposerTests: XCTestCase {
 
     /// The list offers the agent's board but the agent: cards, post-its, pictures, elements.
     @MainActor func testMentionablesAreTheAgentsBoard() {
-        let link = HostLink(host: Host(id: UUID().uuidString, name: "h", platform: nil, public_key: "", online: true, addresses: nil))
+        let link = HostLink(host: Host(id: UUID().uuidString, name: "h", platform: nil, public_key: "", online: true, paths: nil))
         let runner = UUID(), note = UUID()
         for event in [#"{"cardAdded":{"_0":{"id":"\#(agent.uuidString)","worktree":"/w","providerID":"claude","name":"A","frame":[[0,0],[1,1]]}}}"#,
                       #"{"cardAdded":{"_0":{"id":"\#(runner.uuidString)","worktree":"/w","providerID":"runner","name":"dev","frame":[[0,0],[1,1]],"runner":{"command":"npm run dev"}}}}"#,

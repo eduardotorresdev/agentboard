@@ -12,8 +12,6 @@ let package = Package(
         .library(name: "AgentRuntime", targets: ["AgentRuntime"]),
         .library(name: "Connections", targets: ["Connections"]),
         .library(name: "Orchestration", targets: ["Orchestration"]),
-        // Loaded into Playwright's WebKit process, not linked by the app; see BrowserStore.
-        .library(name: "BrowserInjection", type: .dynamic, targets: ["BrowserInjection"]),
     ],
     dependencies: [
         // zstd for the bus lanes (docs/bus.md): Apple's Compression framework has none.
@@ -31,28 +29,24 @@ let package = Package(
         // Lines between board elements and the messages that travel along them: the graph, the
         // bus that delivers, the router that lays the lines out, and the MCP server agents use.
         .target(name: "Connections"),
-        // Reports, from inside Playwright's WebKit process, which Core Animation context draws
-        // each page, so browser cards can host the page's layers directly.
-        .target(name: "BrowserInjection", linkerSettings: [.linkedFramework("Cocoa"), .linkedFramework("WebKit")]),
-        // What the core keeps while no board runs: the cards, the lines between elements, the
-        // agents' tools and the runners (see Orchestrator).
+        // What boards share with the core (core/, in Rust): the cards and their records, the
+        // board's requests and events, and the app's own git and process helpers.
         .target(name: "Orchestration", dependencies: ["AgentRuntime", "Connections"], resources: [.process("Resources")]),
-        // The process that owns the agents' PTYs, cards and tools, so they outlive the board
-        // (see CoreServer and Orchestrator).
         // Runs every simulator card's device: the only code that loads Apple's private simulator
         // frameworks, so the app links nothing private (see SimulatorHost).
-        .executableTarget(name: "simulator-host", linkerSettings: [.linkedFramework("Cocoa"), .linkedFramework("QuartzCore")]),
-        .executableTarget(name: "AgentBoardCore", dependencies: ["AgentRuntime", "Orchestration"]),
+        .executableTarget(name: "simulator-host", dependencies: ["AgentRuntime"], linkerSettings: [.linkedFramework("Cocoa"), .linkedFramework("QuartzCore")]),
         .executableTarget(
             name: "AgentBoard",
             dependencies: ["TerminalCore", "TerminalRenderer", "AgentRuntime", "Connections", "Orchestration"],
             resources: [.process("Resources")]
         ),
+        // Gives a test run without AGENTBOARD_HOME (xcodebuild) a temporary data folder, before any test.
+        .target(name: "TestEnvironment", path: "Tests/TestEnvironment"),
         .testTarget(name: "TerminalCoreTests", dependencies: ["TerminalCore"]),
-        .testTarget(name: "AgentRuntimeTests", dependencies: ["AgentRuntime", "TerminalCore"]),
+        .testTarget(name: "AgentRuntimeTests", dependencies: ["AgentRuntime", "TerminalCore", "TestEnvironment"]),
         .testTarget(name: "ConnectionsTests", dependencies: ["Connections"]),
-        .testTarget(name: "OrchestrationTests", dependencies: ["Orchestration", "AgentRuntime", "Connections"]),
+        .testTarget(name: "OrchestrationTests", dependencies: ["Orchestration", "AgentRuntime", "Connections", "TestEnvironment"]),
         .testTarget(name: "TerminalRendererTests", dependencies: ["TerminalRenderer", "TerminalCore"]),
-        .testTarget(name: "AgentBoardTests", dependencies: ["AgentBoard", "AgentRuntime", "Orchestration", "simulator-host"]),
+        .testTarget(name: "AgentBoardTests", dependencies: ["AgentBoard", "AgentRuntime", "Orchestration", "simulator-host", "TestEnvironment"]),
     ]
 )

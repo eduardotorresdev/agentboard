@@ -48,7 +48,7 @@ private func write(_ text: String, to url: URL) throws {
 
 // MARK: Files
 
-@MainActor @Test func aHostsFilesAreListedAndReadThroughItsCore() async throws {
+@MainActor @Test(.enabled(if: RustCore.binary != nil)) func aHostsFilesAreListedAndReadThroughItsCore() async throws {
     let rig = try await Rig()
     defer { rig.cleanUp() }
     let root = rig.home.appendingPathComponent("work")
@@ -71,7 +71,7 @@ private func write(_ text: String, to url: URL) throws {
 }
 
 /// The file card's model reads a worktree the same on this Mac (its disk) and on a host (its core).
-@MainActor @Test(arguments: CoreMode.allCases) func theFileCardReadsItsWorktreeOnEitherCore(_ mode: CoreMode) async throws {
+@MainActor @Test(.enabled(if: RustCore.binary != nil), arguments: CoreMode.allCases) func theFileCardReadsItsWorktreeOnEitherCore(_ mode: CoreMode) async throws {
     let rig = try await Rig(mode)
     defer { rig.cleanUp() }
     let root = rig.home.appendingPathComponent("work")
@@ -112,7 +112,7 @@ private func write(_ text: String, to url: URL) throws {
     #expect(model.rows.contains { $0.entry.name == "later.txt" })
 }
 
-@MainActor @Test func aFileLargerThanTheCardShowsIsNotBroughtWhole() async throws {
+@MainActor @Test(.enabled(if: RustCore.binary != nil)) func aFileLargerThanTheCardShowsIsNotBroughtWhole() async throws {
     let rig = try await Rig()
     defer { rig.cleanUp() }
     let home = rig.home, store = rig.hosts.store(for: rig.host)
@@ -123,7 +123,7 @@ private func write(_ text: String, to url: URL) throws {
     #expect(model.content == .tooLarge)
 }
 
-@MainActor @Test func cardsOfAWorktreeOnAHostGoToThatHostsStoreOnly() async throws {
+@MainActor @Test(.enabled(if: RustCore.binary != nil)) func cardsOfAWorktreeOnAHostGoToThatHostsStoreOnly() async throws {
     let rig = try await Rig()
     defer { rig.cleanUp() }
     let url = rig.folder.appendingPathComponent("cards.sqlite")
@@ -142,8 +142,8 @@ private func write(_ text: String, to url: URL) throws {
     #expect(browsers.browsers(in: "/w").map(\.id) == [onMac.id])
     #expect(fileTrees.trees(in: "/w").isEmpty && fileTrees.trees(in: "/w", on: rig.host).map(\.id) == [tree.id])
     #expect(there.elements().map(\.id) == [onHost.id])
-    try await waitUntil { rig.orchestrator.fileTrees.map(\.id) == [tree.id] }
-    #expect(rig.orchestrator.fileTrees.map(\.id) == [tree.id])
+    try await waitUntil { (rig.observer.fileTrees ?? []).map(\.id) == [tree.id] }
+    #expect((rig.observer.fileTrees ?? []).map(\.id) == [tree.id])
     #expect(here.elements().map(\.id) == [onMac.id])
     // The browser tools of the host's store are its own, so an agent there drives its cards.
     #expect(there.browserTools != nil && there.browserTools !== here.browserTools)
@@ -164,7 +164,7 @@ private func write(_ text: String, to url: URL) throws {
 
 /// A file tree added through a worktree's store is kept by that store's core, and its card reads
 /// the worktree's files wherever they are.
-@MainActor @Test(arguments: CoreMode.allCases) func aFileTreeIsKeptByItsWorktreesCore(_ mode: CoreMode) async throws {
+@MainActor @Test(.enabled(if: RustCore.binary != nil), arguments: CoreMode.allCases) func aFileTreeIsKeptByItsWorktreesCore(_ mode: CoreMode) async throws {
     let rig = try await Rig(mode)
     defer { rig.cleanUp() }
     let root = rig.home.appendingPathComponent("tree")
@@ -175,8 +175,8 @@ private func write(_ text: String, to url: URL) throws {
     try await waitUntil { store.fileTrees != nil }
     let tree = fileTrees.add(to: root.path, on: rig.host(mode), at: .zero)
     #expect(fileTrees.trees(in: root.path, on: rig.host(mode)).map(\.id) == [tree.id])
-    try await waitUntil { rig.orchestrator.fileTrees.map(\.id) == [tree.id] }
-    #expect(rig.orchestrator.fileTrees.map(\.id) == [tree.id])
+    try await waitUntil { (rig.observer.fileTrees ?? []).map(\.id) == [tree.id] }
+    #expect((rig.observer.fileTrees ?? []).map(\.id) == [tree.id])
 
     let model = fileTrees.browser(for: tree)
     try await waitUntil { model.rows.contains { $0.entry.name == "a.txt" } }
@@ -189,7 +189,7 @@ private let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfF
 
 /// A picture added through a worktree's store lands in its core's folder before its card is
 /// made, and removing the card takes it off the core.
-@MainActor @Test(arguments: CoreMode.allCases) func aPictureReachesItsWorktreesCore(_ mode: CoreMode) async throws {
+@MainActor @Test(.enabled(if: RustCore.binary != nil), arguments: CoreMode.allCases) func aPictureReachesItsWorktreesCore(_ mode: CoreMode) async throws {
     let rig = try await Rig(mode)
     defer { rig.cleanUp() }
     let store = rig.store(mode)
@@ -204,15 +204,15 @@ private let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfF
     let record = try await store.addImage(.data(png), named: "Shot", to: "/w", at: .zero)
     #expect(try Data(contentsOf: ImageFiles.url(of: record.file, in: rig.coreData)) == png)
     #expect(FileManager.default.fileExists(atPath: ImageFiles.url(of: record.file, in: store.dataFolder).path))
-    try await waitUntil { rig.orchestrator.images.contains { $0.id == record.id } }
-    #expect(rig.orchestrator.images.contains { $0.id == record.id }, "the core found the file and kept the card")
+    try await waitUntil { rig.observer.images.contains { $0.id == record.id } }
+    #expect(rig.observer.images.contains { $0.id == record.id }, "the core found the file and kept the card")
 
     store.removeImage(record.id)
-    try await waitUntil { !rig.orchestrator.images.contains { $0.id == record.id } }
-    #expect(!rig.orchestrator.images.contains { $0.id == record.id })
+    try await waitUntil { !rig.observer.images.contains { $0.id == record.id } }
+    #expect(!rig.observer.images.contains { $0.id == record.id })
 }
 
-@MainActor @Test func aPictureMadeOnTheHostComesBackWhenItsCardShows() async throws {
+@MainActor @Test(.enabled(if: RustCore.binary != nil)) func aPictureMadeOnTheHostComesBackWhenItsCardShows() async throws {
     let rig = try await Rig()
     defer { rig.cleanUp() }
     let hostData = rig.coreData
@@ -225,8 +225,8 @@ private let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfF
     let record = try await store.addImage(.data(png), named: "Shot", to: "/w", at: .zero)
     #expect(try Data(contentsOf: ImageFiles.url(of: record.file, in: hostData)) == png)
     #expect(FileManager.default.fileExists(atPath: ImageFiles.url(of: record.file, in: store.dataFolder).path))
-    try await waitUntil { rig.orchestrator.images.contains { $0.id == record.id } }
-    #expect(rig.orchestrator.images.contains { $0.id == record.id }, "the host's core found the file and kept the card")
+    try await waitUntil { rig.observer.images.contains { $0.id == record.id } }
+    #expect(rig.observer.images.contains { $0.id == record.id }, "the host's core found the file and kept the card")
 
     // Made on the host (an agent's screenshot): its core pushes it once asked, preview first.
     let made = "chart.png"
@@ -234,7 +234,6 @@ private let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfF
     let theirs = ImageRecord(id: UUID(), worktree: "/w", name: "Chart", frame: .zero, file: made, pixelSize: CGSize(width: 1, height: 1))
     store.images.append(theirs)
     store.wantMedia([theirs])
-    #expect(store.mediaNotes[made]?.contains("builder") == true, "the card says where its picture is coming from")
     store.wantMedia([theirs])
     let copy = ImageFiles.url(of: made, in: store.dataFolder)
     try await waitUntil { store.mediaNotes[made] == nil && FileManager.default.fileExists(atPath: copy.path) }
@@ -254,7 +253,7 @@ private let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfF
     #expect(!FileManager.default.fileExists(atPath: copy.path))
 }
 
-@MainActor @Test func aPictureThatCantReachTheHostAddsNoCard() async throws {
+@MainActor @Test(.enabled(if: RustCore.binary != nil)) func aPictureThatCantReachTheHostAddsNoCard() async throws {
     let rig = try await Rig()
     defer { rig.cleanUp() }
     let store = rig.hosts.store(for: rig.host)
@@ -269,7 +268,7 @@ private let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfF
 
 // MARK: Runner dialog
 
-@MainActor @Test func theRunnerDialogChecksTheFolderAndReadsItsScriptsOnTheHost() async throws {
+@MainActor @Test(.enabled(if: RustCore.binary != nil)) func theRunnerDialogChecksTheFolderAndReadsItsScriptsOnTheHost() async throws {
     let rig = try await Rig()
     defer { rig.cleanUp() }
     let root = rig.home.appendingPathComponent("mono")
@@ -290,7 +289,7 @@ private let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfF
 
 /// A runner made from a worktree's scripts is a card of that worktree's core, and its store is
 /// the one that owns it.
-@MainActor @Test(arguments: CoreMode.allCases) func aRunnerIsACardOfItsWorktreesCore(_ mode: CoreMode) async throws {
+@MainActor @Test(.enabled(if: RustCore.binary != nil), arguments: CoreMode.allCases) func aRunnerIsACardOfItsWorktreesCore(_ mode: CoreMode) async throws {
     let rig = try await Rig(mode)
     defer { rig.cleanUp() }
     let folder = rig.home.appendingPathComponent("plain")
@@ -303,14 +302,14 @@ private let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfF
     #expect(scripts.map(\.command) == ["npm run start"])
 
     let record = store.addRunner(command: "true", name: "probe", directory: folder.path, to: folder.path, at: .zero)
-    try await waitUntil { rig.orchestrator.cards.contains { $0.id == record.id } }
-    #expect(rig.orchestrator.cards.contains { $0.id == record.id })
+    try await waitUntil { rig.observer.agents.contains { $0.id == record.id } }
+    #expect(rig.observer.agents.contains { $0.id == record.id })
     #expect(rig.hosts.store(of: record.id) === store)
 }
 
 // MARK: Pull and the tools
 
-@MainActor @Test func pullRunsWhereTheWorktreeIsAndSaysWhyInGitsWords() async throws {
+@MainActor @Test(.enabled(if: RustCore.binary != nil)) func pullRunsWhereTheWorktreeIsAndSaysWhyInGitsWords() async throws {
     let rig = try await Rig()
     defer { rig.cleanUp() }
     let caller = AgentRecord(id: UUID(), worktree: rig.repo.path, providerID: "claude", name: "Agent", frame: .zero,
@@ -355,7 +354,7 @@ private let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfF
     #expect(rig.projects.errorMessage?.contains("fast-forward") == true, "\(rig.projects.errorMessage ?? "no error")")
 }
 
-@MainActor @Test func anAgentOnAHostTitlesItsWorktreeWhateverOrganizationShows() async throws {
+@MainActor @Test(.enabled(if: RustCore.binary != nil)) func anAgentOnAHostTitlesItsWorktreeWhateverOrganizationShows() async throws {
     let rig = try await Rig()
     defer { rig.cleanUp() }
     let home = rig.projects.organizationID
@@ -680,57 +679,6 @@ private func pass(_ proxy: HostProxy, host: UUID = builder) -> String {
     #expect(answer(anew)?.body == "port 3000: GET / HTTP/1.1")
 }
 
-/// A real page in the browser cards' WebKit, through the proxy: run with
-/// `AGENTBOARD_WEBKIT_PROBE=<folder holding node_modules/playwright-core>` and
-/// `AGENTBOARD_NODE=<node>` (and `PLAYWRIGHT_BROWSERS_PATH` when the home isn't the user's).
-@Test(.enabled(if: ProcessInfo.processInfo.environment["AGENTBOARD_WEBKIT_PROBE"] != nil))
-func aRealPageReachesWhatOnlyTheHostServes() throws {
-    let environment = ProcessInfo.processInfo.environment
-    let host = Loopback()
-    let proxy = HostProxy(open: host.open)
-    let folder = try temporaryFolder("webkit")
-    defer { try? FileManager.default.removeItem(at: folder) }
-    // Nothing listens on these ports on this Mac: only the stand-in host answers them.
-    try write("""
-        import { createRequire } from 'node:module';
-        const { webkit } = createRequire(process.argv[2] + '/')('playwright-core');
-        const browser = await webkit.launch();
-        const out = [];
-        // Many pages, each in a context of its own as a card is: WebKit's first request in a
-        // context is the one that strays when it does.
-        for (let i = 0; i < 12; i++) {
-          const context = await browser.newContext({ proxy: JSON.parse(process.argv[3]) });
-          const page = await context.newPage();
-          // What the sidecar navigates to for `localhost:45173` on a host called builder (`onHost`).
-          await page.goto('http://builder.localhost:45173/index.html');
-          out.push(await page.textContent('body') + ' at ' + page.url());
-          out.push(await page.evaluate(() => fetch('/api', { method: 'POST', body: 'from the page' }).then(r => r.text())));
-          await page.goto('http://builder.localhost:43000/');
-          out.push(await page.textContent('body'));
-          await context.close();
-        }
-        const direct = await browser.newContext();
-        const lost = await (await direct.newPage()).goto('http://builder.localhost:45173/', { timeout: 5000 }).then(() => 'reached', () => 'unreachable');
-        console.log(JSON.stringify({ out, lost }));
-        await browser.close();
-        """, to: folder.appendingPathComponent("probe.mjs"))
-    let node = Process()
-    node.executableURL = URL(fileURLWithPath: try #require(environment["AGENTBOARD_NODE"]))
-    node.arguments = [folder.appendingPathComponent("probe.mjs").path, try #require(environment["AGENTBOARD_WEBKIT_PROBE"]),
-                      String(decoding: try JSONSerialization.data(withJSONObject: proxy.settings(for: builder)), as: UTF8.self)]
-    let output = Pipe()
-    node.standardOutput = output
-    try node.run()
-    let printed = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-    node.waitUntilExit()
-    for text in ["port 45173: GET /index.html HTTP/1.1 at http://builder.localhost:45173/index.html", "port 45173: POST /api HTTP/1.1 [from the page]",
-                 "port 43000: GET / HTTP/1.1"] {
-        #expect(printed.components(separatedBy: text).count - 1 == 12, "\(text): \(printed) \(host.opened)")
-    }
-    #expect(host.requests.contains { $0.contains("Host: builder.localhost:45173") }, "the server sees a localhost name")
-    #expect(printed.contains("\"lost\":\"unreachable\""), "a page without the proxy doesn't reach the host: \(printed)")
-}
-
 @Test func aCallToAHostIsWaitedForByWhatItSendsAndNoLonger() async {
     #expect(AgentStore.patience(sending: 0) == 30 && AgentStore.patience(sending: 5_000_000) == 130)
     #expect(AgentStore.patience(sending: 1 << 40) == 16 * 60)
@@ -741,7 +689,7 @@ func aRealPageReachesWhatOnlyTheHostServes() throws {
     #expect(AgentStore.unanswered.status != 0 && !AgentStore.unanswered.error.isEmpty)
 }
 
-@MainActor @Test func aLargeFileReachesTheHostInPiecesAndShowsOnlyWhole() async throws {
+@MainActor @Test(.enabled(if: RustCore.binary != nil)) func aLargeFileReachesTheHostInPiecesAndShowsOnlyWhole() async throws {
     let rig = try await Rig()
     defer { rig.cleanUp() }
     let store = rig.hosts.store(for: rig.host)

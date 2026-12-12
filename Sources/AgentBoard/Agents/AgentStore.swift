@@ -28,6 +28,14 @@ final class AgentStore {
     @ObservationIgnored var sketchHistory = SketchHistory()
     /// File tree cards (see FileTreeStore); nil while the core hasn't answered or predates them.
     var fileTrees: [FileTreeRecord]?
+    /// Chat cards (see ChatStore); nil while the core hasn't answered or predates them.
+    var chats: [ChatRecord]?
+    /// Every chat's messages, oldest first, as the core keeps them.
+    var chatMessages: [ChatMessage] = []
+    /// Who is writing an answer in a chat, as the core tells; nil from a core that predates it.
+    var chatTyping: Set<ChatTyping>?
+    /// Called when the core answers and after each chat change it sends (see `ChatStore.migrate`).
+    @ObservationIgnored var onChats: (() -> Void)?
     /// Event sources (see AgentStore+EventSources.swift).
     var eventSources: [EventSourceRecord] = []
     /// Where pictures are stored: the folder the core shares. For another host, this Mac's copy
@@ -44,6 +52,10 @@ final class AgentStore {
     @ObservationIgnored var sendingMedia: Set<String> = []
     /// The user's unsent annotations, by image.
     @ObservationIgnored var imageMarks: [UUID: ImageMarks] = [:]
+    /// The same for a gallery's pictures under the top one, by image and place.
+    @ObservationIgnored var slideMarks: [String: ImageMarks] = [:]
+    /// Chat messages' pictures opened in the gallery, by message: not on the board.
+    @ObservationIgnored var chatGalleries: [UUID: ChatGallery] = [:]
     /// The agent annotations were last sent to: the one offered next time.
     var lastMarkedAgent: UUID?
     /// A card's note or waiting changed; its picture didn't.
@@ -113,7 +125,6 @@ final class AgentStore {
     @ObservationIgnored var onGitStatus: ((String, IntentResult) -> Void)?
     /// A core in this process, when the real one couldn't be reached: programs then end with
     /// the board.
-    @ObservationIgnored private var local: InProcessCore?
     /// Sessions that mirror the core's, on the connection they were last attached on.
     /// By the number of the connection (`connection`): a client's address can be reused by the
     /// next one, so it can't tell connections apart.
@@ -126,10 +137,9 @@ final class AgentStore {
     @ObservationIgnored private var replacedCore = false
     /// Runs the browser tools agents call through the core.
     @ObservationIgnored var browserTools: BrowserTools?
-    /// Runs `chat_` tools: chat cards live on this Mac's board.
-    @ObservationIgnored var chatTools: ((String, [String: Any], UUID) -> ToolResult)?
     /// Runs the simulator tools agents call through the core.
     @ObservationIgnored var simulatorTools: SimulatorTools?
+    @ObservationIgnored var macBuildTools: MacBuildTools?
     @ObservationIgnored var projectTools: ProjectTools?
     /// Where the board's other elements come from (browsers, file trees), by family; the core
     /// keeps lines to them.
@@ -211,9 +221,8 @@ final class AgentStore {
     /// Why the host can't be reached, when it is more than being offline (see `HostStores`).
     @ObservationIgnored var downReason: (() -> String?)?
 
-    /// `database`: where a core in this process keeps the cards (the data folder's by default).
-    /// `connect` finds the core (the one next to this executable by default; another in tests).
-    init(database: URL? = nil, connect: (@Sendable () -> Result<CoreClient, CoreClient.Failure>)? = nil,
+    /// `connect` finds the core (the app's own by default; another in tests).
+    init(connect: (@Sendable () -> Result<CoreClient, CoreClient.Failure>)? = nil,
          host: (id: UUID, name: String)? = nil) {
         self.host = host
         if let host { dataFolder = DataFolder.url.appendingPathComponent("hosts/\(host.id.uuidString)", isDirectory: true) }
@@ -221,6 +230,9 @@ final class AgentStore {
         if host != nil {
             // Over the network: quicker to say the host can't be reached.
             link.patience = 2
+            // A host keeps an away board's events this long (the core's Journal::AGE): a line
+            // that won't open meanwhile is the network or a busy host, not a lost session.
+            link.resumeWindow = 300
         }
         link.onConnect = { [weak self] client, state, waiting in self?.connected(client, state.applying(waiting)) }
         link.onEvent = { [weak self] event in self?.received(event) }
@@ -229,10 +241,7 @@ final class AgentStore {
         link.onResumed = { [weak self] _ in self?.resendIntents() }
         link.onIncompatible = { [weak self] core in self?.incompatible(core) }
         Task { [self] in
-            let started = host != nil ? await link.start(retrying: true) : await link.start { [weak self] in
-                self?.local = try? InProcessCore(database: database)
-                return self?.local?.socketPath
-            }
+            let started = await link.start(retrying: host != nil)
             if !started { unavailable() }
         }
     }
@@ -289,22 +298,69 @@ final class AgentStore {
         }
     }
 
-    /// The core next to this executable, launched if it isn't running. `AGENTBOARD_LOCAL=1`
+    /// The core in the app's Helpers/ (`agentboard core`), launched if it isn't running. `AGENTBOARD_LOCAL=1`
     /// skips it, as bench builds do: programs then run in this process and end with it.
     nonisolated private static func connectCore() -> Result<CoreClient, CoreClient.Failure> {
         #if BENCH
         return .failure(.noCore)
         #else
         guard ProcessInfo.processInfo.environment["AGENTBOARD_LOCAL"] != "1", let executable = coreExecutable else { return .failure(.noCore) }
-        let result = CoreClient.open(launching: executable)
+        replaceOlderCore(with: executable)
+        let result = CoreClient.open(launching: executable, arguments: ["core"])
         if case .failure(let failure) = result { NSLog("AgentBoard: no core at \(CoreProtocol.socketPath): \(failure)") }
         return result
         #endif
     }
 
+    /// Hands the running core's agents to this app's core when that one was installed after it
+    /// started: a drag from the dmg or an older app's update.sh replaces the files but leaves the
+    /// old core (Rust or Swift) running. `core --take-over` restarts a Rust one in place.
+    nonisolated private static func replaceOlderCore(with executable: URL) {
+        var file = stat()
+        // ctime, not mtime: a copy keeps the build's mtime but is changed when it lands here.
+        guard stat(executable.path, &file) == 0, let pid = corePeer(), let started = startTime(of: pid),
+              started < file.st_ctimespec.tv_sec else { return }
+        NSLog("AgentBoard: the running core (pid \(pid)) predates this app's; it takes over")
+        let replace = Process()
+        replace.executableURL = executable
+        replace.arguments = ["core", "--take-over"]
+        if (try? replace.run()) != nil { replace.waitUntilExit() }
+    }
+
+    /// The process serving the core's socket, if one answers.
+    nonisolated private static func corePeer() -> pid_t? {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        let path = CoreProtocol.socketPath.utf8CString
+        guard path.count <= MemoryLayout.size(ofValue: address.sun_path) else { return nil }
+        withUnsafeMutableBytes(of: &address.sun_path) { bytes in path.withUnsafeBytes { bytes.copyMemory(from: $0) } }
+        let connected = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        }
+        guard connected == 0 else { return nil }
+        var pid: pid_t = 0
+        var length = socklen_t(MemoryLayout<pid_t>.size)
+        return getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &length) == 0 && pid > 0 ? pid : nil
+    }
+
+    nonisolated private static func startTime(of pid: pid_t) -> Int? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        return proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size ? Int(info.pbi_start_tvsec) : nil
+    }
+
     nonisolated private static var coreExecutable: URL? {
-        let url = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("AgentBoardCore")
-        return url.flatMap { FileManager.default.isExecutableFile(atPath: $0.path) ? $0 : nil }
+        helper.flatMap { FileManager.default.isExecutableFile(atPath: $0.path) ? $0 : nil }
+    }
+
+    /// `agentboard`, the core and host program, as on Linux: in Helpers/ beside MacOS/ (an app's
+    /// Contents/, or .build/ for ./run's builds), apart from the "AgentBoard" executable it would
+    /// be on a case-insensitive disk.
+    nonisolated static var helper: URL? {
+        Bundle.main.executableURL?.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Helpers/agentboard")
     }
 
     /// The core runs a build this one can't talk to. An older one is replaced with this build's,
@@ -325,7 +381,7 @@ final class AgentStore {
         Task.detached(priority: .userInitiated) {
             let replace = Process()
             replace.executableURL = executable
-            replace.arguments = ["--take-over"]
+            replace.arguments = ["core", "--take-over"]
             let replaced = (try? replace.run()).map { replace.waitUntilExit(); return replace.terminationStatus == 0 } ?? false
             guard !replaced else { return }
             await MainActor.run {
@@ -356,6 +412,9 @@ final class AgentStore {
         imageGroups = state.imageGroups ?? []
         sketches = state.sketches ?? []
         fileTrees = state.fileTrees
+        chats = state.chats
+        chatMessages = state.chatMessages ?? []
+        chatTyping = state.chatTyping.map(Set.init)
         eventSources = state.eventSources ?? []
         attention = state.attention ?? []
         decisions = state.decisions ?? []
@@ -374,6 +433,7 @@ final class AgentStore {
         if host != nil { client.subscribeToHost() }
         onConnect?()
         onWelcome?()
+        onChats?()
         client.send(.elements(elements()))
         onConnectionsChange?(nil)
         if let streams = servedStreams { client.send(.servesStreams(port: streams.port, token: streams.token)) }
@@ -498,6 +558,7 @@ final class AgentStore {
         case .imageRemoved(let id):
             forgetHostMedia(of: id)
             imageMarks[id] = nil
+            slideMarks = slideMarks.filter { !$0.key.hasPrefix(id.uuidString) }
             ImageMarks.forget(id)
             images.removeAll { $0.id == id }
             connections.removeAll { $0.touches(id) }
@@ -510,6 +571,23 @@ final class AgentStore {
         case .fileTreeRemoved(let id):
             fileTrees?.removeAll { $0.id == id }
             connections.removeAll { $0.touches(id) }
+        case .chatAdded(let record):
+            if chats?.contains(where: { $0.id == record.id }) == false { chats?.append(record) }
+            onChats?()
+        case .chatUpdated(let record):
+            guard let index = chats?.firstIndex(where: { $0.id == record.id }) else { return }
+            chats?[index] = record
+        case .chatRemoved(let id):
+            chats?.removeAll { $0.id == id }
+            chatMessages.removeAll { $0.chat == id }
+            connections.removeAll { $0.touches(id) }
+        case .chatMessages(let list):
+            chatMessages = ChatMessage.merged(chatMessages, list)
+            onChats?()
+        case .chatCleared(let chat, let agent):
+            chatMessages.removeAll { $0.chat == chat && $0.agent == agent }
+        case .chatTyping(let list):
+            chatTyping = Set(list)
         case .eventSourceAdded(let record):
             guard eventSource(record.id) == nil else { return }
             eventSources.append(record)
@@ -539,11 +617,11 @@ final class AgentStore {
         case .toolCall(let call, let name, let arguments, let caller):
             let parsed = (try? JSONSerialization.jsonObject(with: arguments)) as? [String: Any] ?? [:]
             Task {
-                let result: ToolResult? = name.hasPrefix("chat_") ? chatTools?(name, parsed, caller)
-                    : name.hasPrefix("board_") ? await removalCall(name, parsed)
+                let result: ToolResult? = name.hasPrefix("board_") ? await removalCall(name, parsed)
                     : name.hasPrefix("project_") || name.hasPrefix("worktree_") || name.hasPrefix("host_")
                     ? await projectTools?.call(name, arguments: parsed, caller: caller)
                     : name.hasPrefix("simulator_") ? await simulatorTools?.call(name, arguments: parsed, caller: caller)
+                    : name.hasPrefix("mac_") ? await macBuildTools?.call(name, arguments: parsed, caller: caller)
                     : await browserTools?.call(name, arguments: parsed, caller: caller)
                 link.send(.toolResult(call: call, result: WireToolResult(result
                     ?? .error("This board can't run “\(name)”."))))

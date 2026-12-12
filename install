@@ -45,7 +45,7 @@ mv "$APP" "$DEST"
 
 # The agents move to the new core; with none running, this starts one. If that fails, the old
 # core keeps its agents, and the previous app goes back in place for them.
-if ! "$DEST/Contents/MacOS/AgentBoardCore" --take-over; then
+if ! "$DEST/Contents/Helpers/agentboard" core --take-over; then
     if [ -d "$STAGE/previous.app" ]; then
         mv "$DEST" "$STAGE/failed.app" && mv "$STAGE/previous.app" "$DEST"
         echo "install: the new core couldn't take the agents over; the previous app is back in place and its core keeps them." >&2

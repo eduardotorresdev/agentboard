@@ -30,7 +30,7 @@ enum BenchScenario {
     }
 
     @MainActor static func arrangeWindow() {
-        guard let window = NSApp.windows.first(where: { $0.isVisible }) else { return }
+        guard let window = NSApp.windows.first(where: { $0.isVisible && !($0 is BrowserPageWindow) }) else { return }
         if let screen = window.screen { window.setFrame(screen.visibleFrame, display: true) }
         if background {
             window.ignoresMouseEvents = true

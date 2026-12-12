@@ -41,13 +41,20 @@ impl Turn<'_> {
         record
     }
 
-    /// Adds an agent card next to `owner`, in its worktree and organization, connected to it, and starts it.
-    pub(crate) fn add_agent(&mut self, provider: &dyn runtime::AgentProvider, name: Option<&str>, owner: &AgentRecord) -> AgentRecord {
+    /// Adds an agent card in `owner`'s organization, connected to it, and starts it: next to it
+    /// in its worktree, or to the right of what `worktree`'s canvas holds.
+    pub(crate) fn add_agent(&mut self, provider: &dyn runtime::AgentProvider, name: Option<&str>, owner: &AgentRecord, worktree: &str) -> AgentRecord {
         let size = Size::new(640.0, 420.0);
         let base = name.filter(|name| !name.is_empty()).unwrap_or(provider.title());
+        let origin = if worktree == owner.worktree {
+            self.origin(owner, size)
+        } else {
+            let frames: Vec<Rect> = self.layout_items(worktree).into_iter().map(|item| item.frame).collect();
+            Point::new(frames.iter().map(Rect::max_x).reduce(f64::max).map_or(0.0, |x| x + BoardLayout::COLUMN_GAP), frames.iter().map(Rect::min_y).reduce(f64::min).unwrap_or(0.0))
+        };
         let record = AgentRecord {
             organization: owner.organization,
-            ..AgentRecord::new(Uuid::new(), owner.worktree.clone(), provider.id(), AgentRecord::unique_name(base, self.cards_in(&owner.worktree)), Rect::at(self.origin(owner, size), size))
+            ..AgentRecord::new(Uuid::new(), worktree.to_string(), provider.id(), AgentRecord::unique_name(base, self.cards_in(worktree)), Rect::at(origin, size))
         };
         self.insert(record.clone(), None);
         self.made(record.id, owner.id);
@@ -123,7 +130,8 @@ impl Turn<'_> {
         let post_its = self.post_its.iter().filter(|note| note.worktree == worktree).map(|note| other(note.id, note.frame));
         let images = self.images.iter().filter(|image| image.worktree == worktree).map(|image| other(image.id, image.frame));
         let file_trees = self.file_trees.iter().filter(|tree| tree.worktree == worktree).map(|tree| other(tree.id, tree.frame));
-        cards.chain(post_its).chain(images).chain(file_trees).chain(self.element_frames(worktree).map(|info| other(info.id, info.frame))).collect()
+        let chats = self.chats.iter().filter(|chat| chat.worktree == worktree).map(|chat| other(chat.id, chat.frame));
+        cards.chain(post_its).chain(images).chain(file_trees).chain(chats).chain(self.element_frames(worktree).map(|info| other(info.id, info.frame))).collect()
     }
 
     /// The addresses a runner serves, in port order: `localhost`, then the network address
@@ -142,7 +150,7 @@ impl Turn<'_> {
 
     pub(crate) fn launch_runner(&mut self, record: &AgentRecord, runner: &RunnerSpec, session: &AgentSession, search_path: &str) {
         if !Path::new(&runner.directory).exists() {
-            return session.fail(l("This folder no longer exists on disk."));
+            return session.fail(l("This folder no longer exists on disk.", &[]));
         }
         // Markers of the core's own launcher (Claude Code) don't belong to the user's programs.
         let mut environment = environment();
@@ -156,7 +164,7 @@ impl Turn<'_> {
         environment.retain(|key, _| !key.starts_with("AGENTBOARD_"));
         if self.runner_starts.contains_key(&record.id) {
             // Ran before: mark where the new run's output begins.
-            session.annotate(&format!("\x1b[2m── {} ──\x1b[0m\r\n", l("restarted")), true);
+            session.annotate(&format!("\x1b[2m── {} ──\x1b[0m\r\n", l("restarted", &[])), true);
         }
         // What the last run served and cost no longer applies.
         self.clear_stats(record.id);
@@ -188,7 +196,7 @@ impl Turn<'_> {
     }
 
     /// Measures running runners every few seconds; stops once none runs.
-    fn start_monitoring(&mut self) {
+    pub(crate) fn start_monitoring(&mut self) {
         if self.runner_monitor.is_some() {
             return;
         }

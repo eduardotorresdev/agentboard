@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use terminal::Terminal;
 
 use crate::core_protocol::{LaunchSpec, SessionStatus};
-use crate::pseudo_terminal::PseudoTerminal;
+use crate::pseudo_terminal::{PseudoTerminal, Released};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "StateWire", into = "StateWire")]
@@ -130,6 +130,35 @@ impl AgentSession {
             }
         });
         Self { inner }
+    }
+
+    /// Stops watching the program without ending it (see `PseudoTerminal::release`), for a new
+    /// core to adopt it; none when no program runs.
+    pub fn release(&self) -> Option<Released> {
+        self.inner.pty.release()
+    }
+
+    /// The session a released program had: its screen restored from `snapshot`, watched from here on.
+    /// A screen that won't restore leaves it blank rather than the program unwatched.
+    /// With no program (`released` none) it is only the screen and how the program ended.
+    pub fn adopt(snapshot: &[u8], state: State, exit_code: Option<i32>, released: Option<Released>) -> Self {
+        let session = Self::new(80, 24);
+        {
+            let mut locked = session.inner.lock.lock().unwrap();
+            locked.terminal.restore(snapshot);
+            locked.state = state;
+            locked.exit_code = exit_code;
+            locked.process_id = released.as_ref().map(|released| released.pid);
+        }
+        if let Some(released) = released {
+            session.inner.pty.adopt(released);
+        }
+        session
+    }
+
+    /// Watches a program `release` let go of again (a handoff that failed).
+    pub fn take_back(&self, released: Released) {
+        self.inner.pty.adopt(released);
     }
 
     /// Called with each chunk of program output right after the terminal parsed it, while the
@@ -318,7 +347,8 @@ impl AgentSession {
             let mut locked = self.inner.lock.lock().unwrap();
             locked.process_id = None;
             // The wait status: the exit code in the second byte, or the signal in the low 7 bits.
-            locked.exit_code = Some(if status & 0x7F == 0 { (status >> 8) & 0xFF } else { 128 + (status & 0x7F) });
+            // Negative: an adopted program's, whose status only its parent could read (`UNKNOWN_EXIT`).
+            locked.exit_code = (status >= 0).then(|| if status & 0x7F == 0 { (status >> 8) & 0xFF } else { 128 + (status & 0x7F) });
             locked.state = if locked.stopping { State::Stopped } else { State::Exited };
             locked.stopping = false;
             std::mem::take(&mut locked.when_stopped)

@@ -24,7 +24,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::Shutdown;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -181,7 +181,7 @@ impl Credit {
 }
 
 struct Tunnel {
-    tcp: TcpStream,
+    tcp: crate::channel::Loopback,
     credit: Arc<Credit>,
     /// Bytes of the board's chunks taken so far: the next one must start here.
     received: u64,
@@ -433,7 +433,7 @@ fn answer<'scope>(
 
 /// The port's bytes to the board, within the credit it grants and while the interactive round trip
 /// stays low, in chunks sized by the measured bandwidth; then the stream's last chunk.
-fn pump(mut tcp: TcpStream, stream: u32, credit: &Credit, out: &Mutex<Out>, session: &Session) {
+fn pump(mut tcp: crate::channel::Loopback, stream: u32, credit: &Credit, out: &Mutex<Out>, session: &Session) {
     let mut buffer = vec![0u8; bus::chunk::MAX_CHUNK];
     let mut offset = 0u64;
     loop {

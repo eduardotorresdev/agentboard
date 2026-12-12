@@ -1,0 +1,76 @@
+import Foundation
+import Testing
+@testable import AgentBoard
+
+struct MacBuildQueueTests {
+    private let agent = UUID()
+
+    private func queue(perRepository: Bool = false, parallel: Int = 1) -> MacBuildQueue {
+        MacBuildQueue { MacBuildSettings(acceptRemote: true, perRepository: perRepository, parallel: parallel, allowSigning: true) }
+    }
+
+    @Test func perMachineLimitWaitsInOrder() {
+        let queue = queue(parallel: 2)
+        #expect(queue.enqueue("a", lane: .build(remote: "r1"), caller: agent).map(\.id) == ["a"])
+        #expect(queue.enqueue("b", lane: .build(remote: "r2"), caller: agent).map(\.id) == ["b"])
+        #expect(queue.enqueue("c", lane: .build(remote: "r1"), caller: agent).isEmpty)
+        #expect(queue.position(of: "c") == 1)
+        #expect(queue.finish("b").map(\.id) == ["c"])
+        // Two of one repository never share a slot.
+        #expect(Set(queue.running.map(\.slot)) == [0, 1])
+    }
+
+    @Test func perRepositoryLimitAndSlotsReused() {
+        let queue = queue(perRepository: true, parallel: 2)
+        for id in ["a", "b", "c"] { queue.enqueue(id, lane: .build(remote: "r1"), caller: agent) }
+        queue.enqueue("d", lane: .build(remote: "r2"), caller: agent)
+        #expect(queue.running.map(\.id) == ["a", "b", "d"])
+        #expect(queue.entry("d")?.slot == 0)
+        queue.finish("a")
+        #expect(queue.entry("c")?.slot == 0)
+    }
+
+    @Test func machineNeverPassesFive() {
+        let queue = queue(perRepository: true, parallel: 3)
+        for index in 0..<8 { queue.enqueue("\(index)", lane: .build(remote: "r\(index)"), caller: agent) }
+        #expect(queue.running.count == 5)
+        #expect(MacBuildSettings(parallel: 9).machineLimit == 5)
+        #expect(MacBuildSettings(perRepository: true, parallel: 9).repositoryLimit == 3)
+    }
+
+    @Test func signHasItsOwnLaneOfOne() {
+        let queue = queue()
+        queue.enqueue("build", lane: .build(remote: "r1"), caller: agent)
+        #expect(queue.enqueue("s1", lane: .sign, caller: agent).map(\.id) == ["s1"])
+        #expect(queue.enqueue("s2", lane: .sign, caller: agent).isEmpty)
+        #expect(queue.finish("s1").map(\.id) == ["s2"])
+    }
+
+    @Test func cancelTakesOutWaitingAndRunning() {
+        let queue = queue()
+        let other = UUID()
+        queue.enqueue("a", lane: .build(remote: "r"), caller: other)
+        queue.enqueue("b", lane: .build(remote: "r"), caller: agent)
+        queue.enqueue("c", lane: .build(remote: "r"), caller: agent)
+        queue.finish("b")
+        #expect(!queue.isQueued("b"))
+        #expect(queue.ids(of: other) == ["a"])
+        #expect(queue.finish("a").map(\.id) == ["c"])
+    }
+
+    @Test func logKeepsTheLastLines() {
+        let queue = queue()
+        queue.enqueue("a", lane: .build(remote: "r"), caller: agent)
+        for line in 0..<250 { queue.append("\(line)", to: "a") }
+        #expect(queue.entry("a")?.log.count == 200)
+        #expect(queue.entry("a")?.log.first == "50")
+    }
+
+    @Test func settingsOffRefuse() {
+        let off = MacBuildSettings()
+        #expect(off.refusal(sign: false, remote: true) == "Builds from other machines are off on this Mac.")
+        #expect(off.refusal(sign: false, remote: false) == nil)
+        #expect(off.refusal(sign: true, remote: false) == "Signing is off on this Mac.")
+        #expect(MacBuildSettings(acceptRemote: true, allowSigning: true).refusal(sign: true, remote: true) == nil)
+    }
+}

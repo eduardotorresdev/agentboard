@@ -2,7 +2,7 @@
 
 An event source is a local webhook. Programs on this Mac post events to it, and each event names a channel. A line from the source card to an agent wakes that agent with every channel's events; a line from one channel's port only with that channel's (where an agent has both, the channel's line and rule win). A channel no line reaches only keeps history.
 
-Nothing leaves the machine: the core listens on `127.0.0.1` only, on the tool server's port (`tools.port`).
+Nothing leaves the machine: the core listens on `127.0.0.1` only, on the tool server's port (`tools.port`). In a host's worktree the source lives in the host's core, so the URL on its card is the host's and only programs running on the host reach it.
 
 ## Endpoint
 

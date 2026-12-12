@@ -141,11 +141,8 @@ impl<'a> ToolProvider<Turn<'a>> for RunnerTools {
                 reply.send(ToolResult::text(format!("Typed into {}. Its output follows with runner_logs.", runner.name)))
             }
             "runner_close" => {
-                if turn.record(id).and_then(|record| record.runner.as_ref()?.owner) != Some(caller) {
-                    return reply.send(ToolResult::error(format!("{} was added by the user, so only they can remove it. Stop it with runner_stop instead.", runner.name)));
-                }
-                turn.remove(id, None);
-                reply.send(ToolResult::text(format!("Stopped {} and removed its card.", runner.name)))
+                // One it started goes at once; the user's own waits for their answer.
+                turn.remove_elements(vec![id], caller, crate::orchestrator::plain(reply))
             }
             _ => reply.send(ToolResult::error(format!("Unknown tool “{name}”."))),
         }

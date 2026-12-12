@@ -8,82 +8,9 @@ import Foundation
 import Testing
 @testable import AgentBoard
 
-/// A core in this process, on `path`: the first one, or one taking over from the one there.
-@MainActor
-private func core(at path: String, folder: URL, inheriting inheritance: Inheritance? = nil) throws -> (CoreServer, Orchestrator) {
-    let server = CoreServer(socketPath: path, queue: .main)
-    server.lock = inheritance?.lock ?? open(path + ".lock", O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
-    if let inheritance { server.adopt(inheritance.sessions) }
-    let orchestrator = Orchestrator(server: server, dataFolder: folder, providers: [], searchPath: "/usr/bin:/bin",
-                                    inheriting: inheritance?.service, descriptors: inheritance?.serviceDescriptors ?? [])
-    server.service = orchestrator
-    try server.start(listening: inheritance?.listener)
-    return (server, orchestrator)
-}
-
 private func waitUntil(_ seconds: Double = 20, _ condition: @MainActor () -> Bool) async throws {
     let deadline = Date().addingTimeInterval(seconds)
     while await !condition(), Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
-}
-
-/// Scenario 5 of GOAL.md, with the board's own store: the core is replaced while the board
-/// runs, and the board reconnects by itself. No card shows as failed meanwhile, and the card's
-/// program and screen carry on.
-@MainActor
-@Test func theBoardCarriesOnWhenTheCoreIsReplaced() async throws {
-    let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("abstore-\(UUID().uuidString.prefix(8))")
-    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-    let path = NSTemporaryDirectory() + "abcore-\(UUID().uuidString.prefix(8)).sock"
-    defer {
-        unlink(path)
-        unlink(path + ".lock")
-    }
-    // Held: a server's service is weak.
-    let (old, oldOrchestrator) = try core(at: path, folder: folder)
-    var handedOff = false
-    old.onHandedOff = { handedOff = true }
-
-    let store = AgentStore(connect: { CoreClient.open(socketPath: path, timeout: 10) })
-    try await waitUntil { store.isLoaded }
-    let record = store.addRunner(command: "i=0; while true; do i=$((i+1)); echo tick $i; sleep 0.05; done", name: "counter",
-                                 directory: folder.path, to: folder.path, at: .zero)
-    let session = store.session(for: record, cols: 80, rows: 24)
-    func ticks() -> [Int] {
-        session.withTerminal { $0.recentText(lines: 2000) }.compactMap { $0.hasPrefix("tick ") ? Int($0.dropFirst(5)) : nil }
-    }
-    try await waitUntil(60) { (ticks().last ?? 0) >= 10 }
-    let pid = try #require(session.processID, "\(session.state)")
-
-    // Watched throughout: a card that shows as failed even for a moment fails the test.
-    var states: [AgentSession.State] = []
-    let watching = Task { @MainActor in
-        while !Task.isCancelled {
-            if states.last != session.state { states.append(session.state) }
-            try? await Task.sleep(for: .milliseconds(5))
-        }
-    }
-    let inheritance = try #require(await Task.detached { CoreHandoff.takeOver(socketPath: path) }.value)
-    let (new, newOrchestrator) = try core(at: path, folder: folder, inheriting: inheritance)
-    defer {
-        new.closeSession(record.id, grace: 0.5)
-        new.stop()
-        _ = (oldOrchestrator, newOrchestrator)
-    }
-    #expect(handedOff)
-    // From protocol 12 the client reconnects itself (docs/bus.md step 4), so it may be the same object.
-    try await waitUntil { store.core?.mirrors(session, id: record.id) == true }
-    let after = ticks().last ?? 0
-    try await waitUntil { (ticks().last ?? 0) >= after + 20 }
-    watching.cancel()
-
-    #expect(store.notice == nil)
-    #expect(states == [.running], "states seen: \(states)")
-    #expect(session.processID == pid)
-    #expect((ticks().last ?? 0) >= after + 20)
-    #expect(store.agents.map(\.id) == [record.id])
-    // The mirror's screen is whole: every number once, in order.
-    let seen = ticks()
-    #expect(seen == Array((seen.first ?? 1)..<((seen.first ?? 1) + seen.count)), "\(seen)")
 }
 
 // MARK: Images
@@ -108,26 +35,22 @@ private func tempFolder() throws -> URL {
 
 /// Case 16: adding stores the file, mirrors the record and tells the core, which tells other boards.
 @MainActor
-@Test func theBoardAddsImages() async throws {
+@Test(.enabled(if: RustCore.binary != nil))
+func theBoardAddsImages() async throws {
     let folder = try tempFolder()
-    let path = NSTemporaryDirectory() + "abcore-\(UUID().uuidString.prefix(8)).sock"
-    defer {
-        unlink(path)
-        unlink(path + ".lock")
-    }
-    let (server, orchestrator) = try core(at: path, folder: folder)
-    defer { server.stop() }
-    let store = AgentStore(connect: { CoreClient.open(socketPath: path, timeout: 10) })
-    store.dataFolder = folder
-    let other = AgentStore(connect: { CoreClient.open(socketPath: path, timeout: 10) })
+    let core = try RustCore()
+    defer { core.stop() }
+    let store = AgentStore(connect: core.connect)
+    // The core reads the picture's file from its own data folder.
+    store.dataFolder = core.data
+    let other = AgentStore(connect: core.connect)
     try await waitUntil { store.isLoaded && other.isLoaded }
 
     let record = try await store.addImage(.data(picture(800, 400)), named: "Image", to: folder.path, at: CGPoint(x: 10, y: 20))
     #expect(store.images == [record])
     #expect(record.frame == CGRect(origin: CGPoint(x: 10, y: 20), size: ImageRecord.cardSize(for: CGSize(width: 800, height: 400))))
-    #expect(FileManager.default.fileExists(atPath: ImageFiles.url(of: record.file, in: folder).path))
-    try await waitUntil { orchestrator.image(record.id) != nil && other.image(record.id) != nil }
-    #expect(orchestrator.image(record.id) == record)
+    #expect(FileManager.default.fileExists(atPath: ImageFiles.url(of: record.file, in: core.data).path))
+    try await waitUntil { other.image(record.id) != nil }
     #expect(other.image(record.id) == record)
     await #expect(throws: ImageFiles.Failure.notAnImage) { try await store.addImage(.data(Data("text".utf8)), named: "x", to: folder.path, at: .zero) }
     #expect(store.images.count == 1)
@@ -258,16 +181,15 @@ private func tempFolder() throws -> URL {
 /// none lost: each leaves the Mac's database only once the core listed it, and moving again
 /// changes nothing.
 @MainActor
-@Test func fileTreesMoveFromTheMacsDatabaseToTheCore() async throws {
+@Test(.enabled(if: RustCore.binary != nil))
+func fileTreesMoveFromTheMacsDatabaseToTheCore() async throws {
     let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("abtrees-\(UUID().uuidString.prefix(8))")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-    let path = NSTemporaryDirectory() + "abcore-\(UUID().uuidString.prefix(8)).sock"
+    let core = try RustCore()
     defer {
-        unlink(path)
-        unlink(path + ".lock")
+        core.stop()
         try? FileManager.default.removeItem(at: folder)
     }
-    let (_, orchestrator) = try core(at: path, folder: folder)
     let board = folder.appendingPathComponent("board.sqlite")
     let elsewhere = UUID()
     let legacy = [
@@ -285,16 +207,13 @@ private func tempFolder() throws -> URL {
     // its copies, the last finds nothing left to do.
     var stores: [(AgentStore, FileTreeStore)] = []
     for launch in 0..<3 {
-        let store = AgentStore(connect: { CoreClient.open(socketPath: path, timeout: 10) })
+        let store = AgentStore(connect: core.connect)
         let trees = FileTreeStore(database: try Database(url: board))
         trees.attach(to: store)
         stores.append((store, trees))
-        try await waitUntil { store.isLoaded && orchestrator.fileTrees.count == 2 }
-        #expect(orchestrator.fileTrees == mine, "launch \(launch)")
+        try await waitUntil { store.isLoaded && trees.trees(in: "/w").count == 2 }
         #expect(trees.trees(in: "/w").map(\.id) == mine.map(\.id), "launch \(launch)")
         let left = try Database(url: board).fileTrees().map(\.record.id)
         #expect(left == (launch == 0 ? legacy.map(\.record.id) : [legacy[2].record.id]), "launch \(launch)")
     }
-    // The core keeps them across its own restarts, in its database.
-    #expect(try CardDatabase(url: folder.appendingPathComponent("agentboard.sqlite")).fileTrees() == mine)
 }

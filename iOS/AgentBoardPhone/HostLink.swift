@@ -17,7 +17,7 @@ import UIKit
 
     let host: Host
     private(set) var phase: Phase = .connecting
-    private(set) var path: HostChannel.Path?
+    private(set) var path: String?
     private(set) var cards: [Card] = []
     private(set) var lines: [Line] = []
     private(set) var postIts: [PostIt] = []
@@ -36,6 +36,16 @@ import UIKit
     @ObservationIgnored var echoLinger: UInt64 = 8_000_000_000
     static let undoSeconds = 5
     private(set) var elements: [Element] = []
+    private(set) var sketches: [SketchItem] = []
+    private(set) var imageGroups: [ImageGroup] = []
+    /// The file tree cards, as the core sends them (never among `elements`); `tiles(in:organization:)` draws them.
+    private(set) var fileTrees: [FileTreeRecord] = []
+    private(set) var eventSources: [EventSourceRecord] = []
+    /// The chat cards the core keeps (a file tree's shape), and every chat's messages, oldest first.
+    private(set) var chats: [FileTreeRecord] = []
+    private(set) var chatMessages: [ChatMessage] = []
+    /// Who is writing an answer in a chat, as the core tells; nil from a core that predates it.
+    private(set) var chatTyping: Set<ChatTyping>?
     /// What the running runners serve and cost; its stats change every second, so only runner cards read it.
     private(set) var runners = RunnerReport()
     /// Each card's last session status as the core reported it, as the Mac's `AgentStore.statuses`.
@@ -54,6 +64,8 @@ import UIKit
     @ObservationIgnored private var saving: Task<Void, Never>?
     @ObservationIgnored private var tickets: [UUID: [UUID: CheckedContinuation<(port: Int, token: String)?, Never>]] = [:]
     @ObservationIgnored private var making: [UUID: CheckedContinuation<(path: String?, error: String?), Never>] = [:]
+    /// git's last line for the project being cloned, while `create` waits; nil otherwise.
+    private(set) var makingLine: String?
     /// Pictures and videos brought from the host, by file name; nil while on their way or refused.
     private(set) var files: [String: Data] = [:]
 
@@ -68,17 +80,29 @@ import UIKit
     private var account: Account?
     private var fetching: Set<String> = []
     private var opening = false
-    private var dataFolder: String?
+    var dataFolder: String?
+    /// The agent the picture marks last went to: the one Send picks next unless another is chosen.
+    var lastMarkedAgent: UUID?
+    /// The marks being drawn on each picture, kept while the board is open so a reopened picture is the same state.
+    @ObservationIgnored var imageMarks: [UUID: ImageMarks] = [:]
+    /// The same for a gallery's pictures under the top one, by image and place.
+    @ObservationIgnored var slideMarks: [String: ImageMarks] = [:]
+    /// Chat messages' pictures opened large, by message: not on the board.
+    @ObservationIgnored var chatGalleries: [UUID: ChatGallery] = [:]
 
     init(host: Host) {
         self.host = host
         if let cached = BoardCache.load(host: host.id) {
             (cards, lines, postIts, media, elements, statuses) = (cached.cards, cached.lines, cached.postIts, cached.media, cached.elements, cached.statuses)
+            (sketches, imageGroups, fileTrees, eventSources) = (cached.sketches, cached.imageGroups, cached.fileTrees, cached.eventSources)
         }
     }
 
     /// What the board shows now, as the next launch draws it before the welcome.
-    var cache: BoardCache { BoardCache(cards: cards, lines: lines, postIts: postIts, media: media, elements: elements, statuses: statuses) }
+    var cache: BoardCache {
+        BoardCache(cards: cards, lines: lines, postIts: postIts, media: media, elements: elements, statuses: statuses,
+                   sketches: sketches, imageGroups: imageGroups, fileTrees: fileTrees, eventSources: eventSources)
+    }
 
     /// Saved a moment after the last change, so a burst of updates writes once.
     private func saveSoon() {
@@ -103,12 +127,12 @@ import UIKit
         // A reconnect behind a board shown connected keeps showing it so.
         if !lifecycle.shown { phase = .connecting }
         let board = HostChannel.Board(key: account.boardKey, name: UIDevice.current.name)
-        let addresses = host.addresses ?? []
+        let record = HostRecord(id: id, paths: host.paths ?? [:])
         opening = true
         Task.detached { [weak self] in
-            var took: HostChannel.Path?
-            let opened = HostChannel.open(server: AccountServer.url, token: token, host: id, hostKey: key, board: board,
-                                          addresses: addresses, took: { took = $0 })
+            var took: String?
+            let opened = HostChannel.open(server: AccountServer.url, token: token, host: record, hostKey: key, board: board,
+                                          took: { took = $0 })
             await self?.opened(opened, path: took)
         }
     }
@@ -139,7 +163,7 @@ import UIKit
                 try? await Task.sleep(nanoseconds: UInt64(LinkLifecycle.grace * 1_000_000_000))
                 guard !Task.isCancelled, let self else { return }
                 self.grace = nil
-                if self.client == nil, !self.lifecycle.asleep, self.lifecycle.check(at: Date()) == .showFailure { self.showFailure("The host didn't answer.") }
+                if self.client == nil, !self.lifecycle.asleep, self.lifecycle.check(at: Date()) == .showFailure { self.showFailure(self.whyUnreachable) }
             }
         }
         guard delay > 0 else { return connect(account: account) }
@@ -150,7 +174,7 @@ import UIKit
         }
     }
 
-    private func opened(_ opened: HostChannel.Opened, path: HostChannel.Path?) async {
+    private func opened(_ opened: HostChannel.Opened, path: String?) async {
         switch opened {
         case .pending(let trusted):
             opening = false
@@ -158,7 +182,7 @@ import UIKit
             phase = .pending(trusted: trusted)
         case .failed:
             opening = false
-            dropped("The host didn't answer.")
+            dropped(whyUnreachable)
         case .channel(let fd):
             if self.path != path { self.path = path }
             let result = await Task.detached { CoreClient.open(on: fd) }.value
@@ -209,10 +233,9 @@ import UIKit
         guard let ticket = await streamTicket(card), let port = UInt16(exactly: ticket.port),
               let id = host.uuid, let key = Data(base64Encoded: host.public_key), let account, let token = account.token else { return nil }
         let board = HostChannel.Board(key: account.boardKey, name: UIDevice.current.name)
-        let addresses = host.addresses ?? []
+        let record = HostRecord(id: id, paths: host.paths ?? [:])
         let opened = await Task.detached {
-            HostChannel.open(server: AccountServer.url, token: token, host: id, hostKey: key, board: board, carrying: .tcp(port: port),
-                             addresses: addresses)
+            HostChannel.open(server: AccountServer.url, token: token, host: record, hostKey: key, board: board, carrying: .tcp(port: port))
         }.value
         guard case .channel(let fd) = opened else { return nil }
         let stream = StreamClient(fd: fd)
@@ -220,12 +243,17 @@ import UIKit
         return stream
     }
 
+    /// What the last try said of why no transport reached the host (HostChannel's `failure`: a transport
+    /// that isn't ready, or one that found nothing), else the plain words.
+    var whyUnreachable: String { host.uuid.flatMap(HostChannel.failure(for:)) ?? "The host didn't answer." }
+
     private func dropped(_ why: String) {
         client = nil
         for waiting in tickets.values { waiting.values.forEach { $0.resume(returning: nil) } }
         tickets = [:]
         making.values.forEach { $0.resume(returning: (nil, why)) }
         making = [:]
+        makingLine = nil
         live = false
         fetching.removeAll()
         switch lifecycle.dropped(at: Date()) {
@@ -261,6 +289,25 @@ import UIKit
     }
 
     func cards(in worktree: String) -> [Card] { cards.filter { $0.worktree == worktree } }
+
+    /// What the canvas draws a tile for in `worktree`'s board of `organization` (nil: the default one): the Mac's
+    /// browsers, chats and the like, and the file trees and event sources the core keeps.
+    func tiles(in worktree: String, organization: UUID?) -> [Element] {
+        Self.tiles(elements: elements, fileTrees: fileTrees, eventSources: eventSources, chats: chats, in: worktree, organization: organization)
+    }
+
+    nonisolated static func tiles(elements: [Element], fileTrees: [FileTreeRecord], eventSources: [EventSourceRecord], chats: [FileTreeRecord] = [],
+                      in worktree: String, organization: UUID?) -> [Element] {
+        // A record wins over an element of the same id: its frame and name are the newer ones. An event
+        // source's elements are its own id and its channels'.
+        let recorded = Set(fileTrees.map(\.id) + chats.map(\.id) + eventSources.flatMap { [$0.id] + ($0.channels ?? []).map(\.id) })
+        let listed = elements.filter { $0.worktree == worktree && $0.tiled && $0.isOn(organization: organization) && !(["filetree", "eventchannel", "chat"].contains($0.kind) && recorded.contains($0.id)) }
+        let board = organization ?? OrganizationHome.defaultID
+        let trees = fileTrees.filter { $0.worktree == worktree && $0.organizationID == board }
+        let sources = eventSources.filter { $0.worktree == worktree && $0.organizationID == board }
+        let chatTiles = chats.filter { $0.worktree == worktree && $0.organizationID == board }.map { $0.tile(kind: "chat") }
+        return listed + trees.map(\.tile) + chatTiles + sources.map(\.tile)
+    }
 
     func move(_ id: UUID, to frame: CGRect) {
         guard let index = cards.firstIndex(where: { $0.id == id }), let raw = rawCards[id] else { return }
@@ -300,13 +347,13 @@ import UIKit
         send(BoardSay.open(id, cols: 80, rows: 24, start: true))
     }
 
-    func addRunner(_ command: String, to worktree: String) {
+    func addRunner(_ command: String, to worktree: String, named name: String = "", in directory: String? = nil) {
         let words = command.split(separator: " ").filter { !$0.contains("=") }
-        let base = words.first.map { ($0 as NSString).lastPathComponent } ?? "terminal"
+        let base = name.isEmpty ? words.first.map { ($0 as NSString).lastPathComponent } ?? "terminal" : name
         let id = UUID()
         add(BoardSay.addCard(id, worktree: worktree, providerID: "runner", name: Self.unique(base, among: cards(in: worktree).map(\.name)),
                               frame: CGRect(origin: freeSpot(in: worktree), size: CGSize(width: 600, height: 340)),
-                              command: command, organization: organization(in: worktree)), as: "cardAdded")
+                              command: command, directory: directory, organization: organization(in: worktree)), as: "cardAdded")
         send(BoardSay.open(id, cols: 75, rows: 20, start: true))
     }
 
@@ -331,6 +378,16 @@ import UIKit
         let name = Self.unique("Post-it", among: postIts.filter { $0.worktree == worktree }.map(\.name))
         add(BoardSay.addPostIt(UUID(), worktree: worktree, name: name, frame: CGRect(origin: freeSpot(in: worktree), size: CGSize(width: 340, height: 320)),
                                 text: text, organization: organization(in: worktree)), as: "postItAdded")
+    }
+
+    /// A chat card in `worktree`, kept by the core with its messages; returns its id so a line can be drawn from it.
+    @discardableResult func addChat(to worktree: String) -> UUID {
+        let name = Self.unique("Chat", among: chats.filter { $0.worktree == worktree }.map(\.name))
+        let chat = FileTreeRecord(id: UUID(), worktree: worktree, name: name,
+                                  frame: CGRect(origin: freeSpot(in: worktree), size: CGSize(width: 560, height: 680)),
+                                  organization: organization(in: worktree).flatMap(UUID.init(uuidString:)))
+        add(BoardSay.addChat(chat), as: "chatAdded")
+        return chat.id
     }
 
     #if DEBUG
@@ -372,10 +429,13 @@ import UIKit
 
     /// Runs a program on the host's machine: its exit status and what it printed; nil when the
     /// channel went away first.
-    func run(_ executable: String, _ arguments: [String]) async -> (status: Int32, output: Data)? {
+    func run(_ executable: String, _ arguments: [String], input: Data? = nil) async -> (status: Int32, output: Data)? {
         guard let client else { return nil }
-        return await client.run(executable, arguments).map { ($0.status, $0.output) }
+        return await client.run(executable, arguments, input: input).map { ($0.status, $0.output) }
     }
+
+    /// Keeps a picture the phone already has (a chat's) as `file`, for the gallery to show.
+    func keep(_ data: Data, as file: String) { files[file] = data }
 
     /// Brings a card's picture or video from the host (64 MiB at most), as the Mac does.
     func fetch(_ file: String) {
@@ -600,6 +660,13 @@ import UIKit
         decisions = state.decisions ?? []
         settleDecisions()
         elements = state.elements ?? []
+        sketches = state.sketches ?? []
+        imageGroups = state.imageGroups ?? []
+        fileTrees = state.fileTrees ?? []
+        chats = state.chats ?? []
+        chatMessages = state.chatMessages ?? []
+        chatTyping = state.chatTyping.map(Set.init)
+        eventSources = state.eventSources ?? []
         runners = state.runners ?? RunnerReport()
         live = true
         BoardCache.save(cache, host: host.id)
@@ -607,6 +674,7 @@ import UIKit
 
     /// One service frame from the core (internal for the tests).
     func serviced(_ data: Data) {
+        if intentAnswered(data) { return }
         guard let update = try? JSONDecoder().decode(BoardUpdate.self, from: data) else { return }
         defer { saveSoon() }
         let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -646,12 +714,29 @@ import UIKit
         case .imageAdded(let item), .imageUpdated(let item): upsert(item, in: &media)
         case .imageRemoved(let id): media.removeAll { $0.id == id }
         case .elements(let list): elements = list
+        case .imageGroups(let list): imageGroups = list
+        case .sketch(let item): upsert(item, in: &sketches)
+        case .sketchesRemoved(let ids): sketches.removeAll { ids.contains($0.id) }
+        case .fileTreeAdded(let tree), .fileTreeUpdated(let tree): upsert(tree, in: &fileTrees)
+        case .fileTreeRemoved(let id): fileTrees.removeAll { $0.id == id }
+        case .chatAdded(let chat), .chatUpdated(let chat): upsert(chat, in: &chats)
+        case .chatRemoved(let id):
+            chats.removeAll { $0.id == id }
+            chatMessages.removeAll { $0.chat == id }
+        case .chatMessages(let list):
+            let known = Set(chatMessages.map(\.id))
+            chatMessages = (chatMessages + list.filter { !known.contains($0.id) }).sorted { $0.time < $1.time }
+        case .chatCleared(let chat, let agent): chatMessages.removeAll { $0.chat == chat && $0.agent == agent }
+        case .chatTyping(let list): chatTyping = Set(list)
         case .runners(let report): runners = report
         case .streamTicket(let card, let port, let token):
             let answer = port.flatMap { port in token.map { (port: port, token: $0) } }
             tickets.removeValue(forKey: card)?.values.forEach { $0.resume(returning: answer) }
         case .created(let request, let path, let error):
+            makingLine = nil
             making.removeValue(forKey: request)?.resume(returning: (path, error))
+        case .progress(let id, let progress):
+            if making[id] != nil, let line = progress.line { makingLine = line }
         case .held(let id, let count):
             heldMessages[id] = count == 0 ? nil : count
         case .promptReturned(let id, let text, let reason):
@@ -720,6 +805,23 @@ struct LinkLifecycle: Equatable {
     }
 }
 
+extension BoardCache {
+    /// A cache saved before the newer lists exists without them.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        cards = try c.decode([Card].self, forKey: .cards)
+        lines = try c.decode([Line].self, forKey: .lines)
+        postIts = try c.decode([PostIt].self, forKey: .postIts)
+        media = try c.decode([Media].self, forKey: .media)
+        elements = try c.decode([Element].self, forKey: .elements)
+        statuses = try c.decode([UUID: SessionStatus].self, forKey: .statuses)
+        sketches = try c.decodeIfPresent([SketchItem].self, forKey: .sketches) ?? []
+        imageGroups = try c.decodeIfPresent([ImageGroup].self, forKey: .imageGroups) ?? []
+        fileTrees = try c.decodeIfPresent([FileTreeRecord].self, forKey: .fileTrees) ?? []
+        eventSources = try c.decodeIfPresent([EventSourceRecord].self, forKey: .eventSources) ?? []
+    }
+}
+
 /// A host's board as last seen: cards, lines, post-its, picture and video records (no file
 /// bytes), elements and statuses, in Application Support/Boards/<host>.json.
 struct BoardCache: Codable, Equatable {
@@ -729,6 +831,10 @@ struct BoardCache: Codable, Equatable {
     var media: [Media] = []
     var elements: [Element] = []
     var statuses: [UUID: SessionStatus] = [:]
+    var sketches: [SketchItem] = []
+    var imageGroups: [ImageGroup] = []
+    var fileTrees: [FileTreeRecord] = []
+    var eventSources: [EventSourceRecord] = []
 
     private static func file(_ host: String) -> URL {
         let folder = Stored.url("Boards")

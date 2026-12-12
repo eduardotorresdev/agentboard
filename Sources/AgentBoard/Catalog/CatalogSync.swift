@@ -122,6 +122,8 @@ enum CatalogSync {
         let titles = try database.worktreeTitles().merging(database.aliases()) { _, user in user }
         let positions = try database.worktreePositions()
         let hosts = try database.hostWorktrees().filter { $0.key.uuidString.lowercased() != macHost }
+        // Only workspaces go up, as the sidebar lists them; agents' own worktrees stay off the phone.
+        let workspaces = try database.workspaces().values.reduce(into: Set<String>()) { $0.formUnion($1) }
         var worktrees: [CatalogWorktree] = []
         var seen = Set<String>()
         // A path in several organizations is one repository: its worktrees go up once.
@@ -131,13 +133,13 @@ enum CatalogSync {
             // As the sidebar shows them: a host's clone itself isn't there, so it has no place.
             let shown = ProjectStore.ordered(mine + theirs.flatMap { $1.dropFirst() }, by: positions).map(\.id)
             if let macHost {
-                worktrees += mine.enumerated().map {
+                worktrees += mine.enumerated().filter { $0.offset == 0 || workspaces.contains($0.element.id) }.map {
                     CatalogWorktree(project: project.path, host: macHost, path: $1.path, branch: $1.branch, isMain: $0 == 0,
                                     title: titles[$1.path], position: shown.firstIndex(of: $1.id))
                 }
             }
             for (host, list) in theirs {
-                worktrees += list.enumerated().map {
+                worktrees += list.enumerated().filter { $0.offset == 0 || workspaces.contains($0.element.id) }.map {
                     CatalogWorktree(project: project.path, host: host.uuidString.lowercased(), path: $1.path, branch: $1.branch, isMain: $0 == 0,
                                     title: titles[$1.path], position: shown.firstIndex(of: $1.id))
                 }
@@ -177,6 +179,10 @@ enum CatalogSync {
             let added = list.map { Worktree(path: $0.path, branch: $0.branch, host: host) }
             let clone = kept.isEmpty ? list.filter(\.isMain).map(\.path) : []
             try database.setHostWorktrees(kept + added.filter { clone.contains($0.path) } + added.filter { !clone.contains($0.path) }, host: host, project: key[1])
+            // Added on another device: a workspace there, so one here too, or the next round drops it.
+            for project in try database.organizations().flatMap({ try database.projects(in: $0.id) }) where project.path == key[1] {
+                for worktree in added where !clone.contains(worktree.path) { try database.addWorkspace(worktree.id, to: project.id) }
+            }
             changed = true
         }
         return changed

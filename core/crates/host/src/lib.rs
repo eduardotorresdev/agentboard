@@ -17,6 +17,7 @@ mod wire;
 #[cfg(test)]
 mod test_support;
 
+pub use channel::LOOPBACK_FALLBACK;
 pub use account::{login, logout, sign_in_as_host};
 pub use boards::{first_board, show as boards, trust_named as trust, untrust_named as untrust};
 pub use relay::serve_relay;

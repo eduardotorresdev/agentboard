@@ -13,19 +13,22 @@ struct ElementTile: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                Image(systemName: element.symbol).foregroundStyle(Theme.inkMuted)
-                Text(element.name).foregroundStyle(Theme.ink).lineLimit(1)
-                Spacer(minLength: 0)
+            // A chat is the conversation itself, not a named thing: no title bar.
+            if element.kind != "chat" {
+                HStack(spacing: 6) {
+                    Image(systemName: element.symbol).foregroundStyle(Theme.inkMuted)
+                    Text(element.name).foregroundStyle(Theme.ink).lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                .font(Theme.Font.label)
+                .padding(.horizontal, 12).frame(height: 32)
+                .background(Theme.surfaceDeep)
             }
-            .font(Theme.Font.label)
-            .padding(.horizontal, 12).frame(height: 32)
-            .background(Theme.surfaceDeep)
             ZStack {
                 Theme.surface
                 VStack(spacing: 8) {
                     Image(systemName: element.symbol).font(Theme.Font.title).foregroundStyle(Theme.inkMuted)
-                    Text("Tap to watch and drive it").font(Theme.Font.label).foregroundStyle(Theme.inkMuted)
+                    if !element.hint.isEmpty { Text(element.hint).font(Theme.Font.label).foregroundStyle(Theme.inkMuted) }
                 }
             }
         }
@@ -34,7 +37,25 @@ struct ElementTile: View {
 }
 
 extension Element {
-    var symbol: String { kind == "browser" ? "globe" : "iphone" }
+    /// The glyphs the Mac's cards carry.
+    var symbol: String {
+        switch kind {
+        case "browser": "globe"
+        case "simulator": "iphone"
+        case "chat": "bubble.left.and.bubble.right"
+        case "filetree": "folder"
+        case "eventchannel": "bolt.fill"
+        default: "arrow.turn.up.right"
+        }
+    }
+    /// What a tap on its tile does.
+    var hint: String {
+        switch kind {
+        case "browser", "simulator": "Tap to watch and drive it"
+        case "chat": "Tap to talk to the agents connected to it"
+        default: ""
+        }
+    }
 }
 
 /// One element's live stream, full screen: the picture as the Mac's card shows it, driven by

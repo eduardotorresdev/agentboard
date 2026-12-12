@@ -1,0 +1,27 @@
+{
+  "eventSourceAdded" : {
+    "_0" : {
+      "channels" : [
+
+      ],
+      "frame" : [
+        [
+          0,
+          0
+        ],
+        [
+          380,
+          340
+        ]
+      ],
+      "history" : [
+
+      ],
+      "id" : "00000006-ABCD-4EF0-8A1B-000000000006",
+      "name" : "Events",
+      "secret" : "",
+      "todayCount" : 0,
+      "worktree" : "\/work\/tree"
+    }
+  }
+}

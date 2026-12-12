@@ -1,6 +1,7 @@
 import AgentRuntime
 import AppKit
 import Foundation
+import notify
 import Observation
 import Orchestration
 
@@ -13,6 +14,12 @@ final class ProjectStore {
     private(set) var organizationID: UUID = OrganizationHome.defaultID
     /// The current organization's projects.
     private(set) var projects: [Project] = []
+    /// Every organization's VPN profiles, without their secrets (see docs/project-network.md).
+    private(set) var vpnProfiles: [UUID: [VpnProfile]] = [:]
+    /// Gives projects their networks on Linux hosts, and says how they are doing.
+    @ObservationIgnored lazy var networks = NetworkStore(projects: self, secrets: vpnSecrets)
+    /// Where VPN profiles' secrets are kept (another in tests).
+    @ObservationIgnored let vpnSecrets: VpnSecrets
     /// Workspaces per project, this Mac's then those on the account's hosts: the worktrees the
     /// user made (see `workspaces`). The checkout itself (the project's folder, a host's clone) is
     /// only where they are made from, and agents' own worktrees aren't listed. A missing entry
@@ -25,8 +32,10 @@ final class ProjectStore {
             guard let listed = local[project.id] else { continue }
             var found = Array(listed.dropFirst())
             for host in known { found += (hostWorktrees[host.id]?[project.path] ?? []).dropFirst() }
+            // The core says which are workspaces; the stored ones keep those an offline host or an
+            // older core can't tell, and the ones made before workspaces lived in git.
             let kept = workspaces[project.id] ?? []
-            all[project.id] = Self.ordered(found.filter { kept.contains($0.id) }, by: worktreePositions)
+            all[project.id] = Self.ordered(found.filter { $0.isWorkspace || kept.contains($0.id) }, by: worktreePositions)
         }
         return all
     }
@@ -69,7 +78,7 @@ final class ProjectStore {
             hosts?.onHostConnect = { [weak self] host in self?.hostConnected(host) }
             hosts?.local.onWorktrees = { [weak self] repository, listed in
                 guard let self, let project = projects.first(where: { $0.path == repository }) else { return }
-                local[project.id] = listed.map { Worktree(path: $0.path, branch: $0.branch) }
+                local[project.id] = listed.map { Worktree(path: $0.path, branch: $0.branch, isWorkspace: $0.workspace == true) }
             }
         }
     }
@@ -80,14 +89,17 @@ final class ProjectStore {
     var errorMessage: String?
     /// The shown organization's workspaces of no project (see `LooseWorkspace`), oldest first.
     private(set) var looseWorkspaces: [Worktree] = []
+    @ObservationIgnored private var workspacesToken: Int32 = 0
 
     let database: Database?
     /// Title writes go through their own connection on this queue, so a database another
     /// process holds locked (it waits up to the busy timeout, 3 s) never stalls the UI.
     @ObservationIgnored private let titleWriter: TitleWriter?
 
-    /// `databaseURL`: the data folder's database by default; another in tests.
-    init(databaseURL: URL? = nil) {
+    /// `databaseURL`: the data folder's database by default; another in tests. `secrets`: the
+    /// Keychain by default.
+    init(databaseURL: URL? = nil, secrets: VpnSecrets? = nil) {
+        vpnSecrets = secrets ?? .standard
         do {
             let url = try databaseURL ?? Database.defaultURL()
             database = try Database(url: url)
@@ -103,6 +115,10 @@ final class ProjectStore {
         if database?.madeWorkspaces == true { makeListedWorktreesWorkspaces() }
         if database?.madeLooseWorkspaces == true { keepOldBoards() }
         reload()
+        // The phone adds loose workspaces to the database itself, then says so.
+        notify_register_dispatch(LooseWorkspace.changed, &workspacesToken, .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.reload(listing: false) }
+        }
     }
 
     /// Once, when workspaces came: the worktrees the sidebar listed until then (every one but the
@@ -425,6 +441,7 @@ final class ProjectStore {
             agentTitles = try database.worktreeTitles()
             local = projects.reduce(into: [:]) { $0[$1.id] = listing ? Git.worktrees(at: $1.path) : listedBefore[$1.id] ?? [] }
             hostWorktrees = try database.hostWorktrees()
+            vpnProfiles = try database.vpnProfiles()
             worktreePositions = try database.worktreePositions()
             workspaces = try database.workspaces()
         } catch {
@@ -438,6 +455,7 @@ final class ProjectStore {
     /// made from another computer shows then); after that its core pushes `worktrees` when they
     /// change. Nothing polls.
     func hostConnected(_ host: UUID) {
+        networks.hostConnected(host)
         for repository in Set(projects.map(\.path)) {
             Task { await listHostWorktrees(of: repository, on: host) }
         }
@@ -453,7 +471,7 @@ final class ProjectStore {
         guard store.speaksIntents else { return nil }
         if let host, store.onWorktrees == nil {
             store.onWorktrees = { [weak self] repository, listed in
-                self?.keep(listed.map { Worktree(path: $0.path, branch: $0.branch, host: host) }, of: repository, on: host)
+                self?.keep(listed.map { Worktree(path: $0.path, branch: $0.branch, host: host, isWorkspace: $0.workspace == true) }, of: repository, on: host)
             }
         }
         return store
@@ -469,7 +487,17 @@ final class ProjectStore {
     /// and, for another host, the origin its clone is made from.
     func intentArgs(_ repository: String, on host: UUID?, worktree: String? = nil, force: Bool? = nil) async -> IntentArgs {
         let origin = host == nil ? nil : await Task.detached { Git.originURL(of: repository) }.value
-        return IntentArgs(project: repository, origin: origin, worktree: worktree, force: force)
+        // This Mac's core can't give a project a network: only another host is told.
+        return IntentArgs(project: repository, origin: origin, worktree: worktree, force: force,
+                          network: host == nil ? nil : ownNetwork(ofRepository: repository))
+    }
+
+    /// The network of the project at `repository`, when it isn't the host's: what every intent
+    /// about it carries.
+    func ownNetwork(ofRepository repository: String) -> ProjectNetwork? {
+        let network = projects.first { $0.path == repository }?.network
+            ?? ((try? database?.projectsWithOwnNetwork()) ?? []).first { $0.path == repository }?.network
+        return network?.isOwn == true ? network : nil
     }
 
     private func removeOnHost(_ worktree: Worktree, from repository: String, on host: UUID, force: Bool) async throws {
@@ -494,7 +522,7 @@ final class ProjectStore {
         }
         args.branch = branch
         if case .newBranch(let base) = await Task.detached(operation: { Git.worktreeStart(for: branch, in: repository) }).value { args.base = base }
-        let made = try await core.ask("worktree.create", args, patience: 600)
+        let made = try await core.ask("worktree.create", args, patience: 180)
         return Git.CreatedWorktree(path: made.path ?? "", warning: made.warning)
     }
 
@@ -514,12 +542,18 @@ final class ProjectStore {
     private func listHostWorktrees(of repository: String, on host: UUID) async {
         if let core = await intentCore(host) {
             guard let listed = try? await core.ask("worktree.list", await intentArgs(repository, on: host)).worktrees else { return }
-            keep(listed.map { Worktree(path: $0.path, branch: $0.branch, host: host) }, of: repository, on: host)
+            keep(listed.map { Worktree(path: $0.path, branch: $0.branch, host: host, isWorkspace: $0.workspace == true) }, of: repository, on: host)
         }
     }
 
     /// What `host`'s clone of the project at `repository` holds now; an empty list forgets it.
     func keep(_ worktrees: [Worktree], of repository: String, on host: UUID) {
+        // Stored, so the host's workspaces still show while it is offline (the cached list has no flag).
+        for project in projects where project.path == repository {
+            for worktree in worktrees where worktree.isWorkspace && workspaces[project.id]?.contains(worktree.id) != true {
+                addWorkspace(worktree, to: project)
+            }
+        }
         guard (hostWorktrees[host]?[repository] ?? []) != worktrees else { return }
         hostWorktrees[host, default: [:]][repository] = worktrees.isEmpty ? nil : worktrees
         try? database?.setHostWorktrees(worktrees, host: host, project: repository)
@@ -541,6 +575,56 @@ final class ProjectStore {
             if let host { return hostWorktrees[host]?[project.path]?.contains { $0.path == path } == true }
             return project.path == path || Git.worktrees(at: project.path)?.contains { $0.path == path } == true
         }
+    }
+
+    // MARK: Networks
+
+    /// The organization's VPN profiles, oldest first.
+    func vpnProfiles(in organization: UUID) -> [VpnProfile] { vpnProfiles[organization] ?? [] }
+
+    /// The profile with this id, in any organization.
+    func vpnProfile(_ id: String) -> VpnProfile? { vpnProfiles.values.lazy.flatMap { $0 }.first { $0.id == id } }
+
+    /// Keeps the profile in the organization. `secret` is what the user typed: a field left empty
+    /// keeps what the Keychain holds. Linux hosts that use the profile are told.
+    func saveVpnProfile(_ profile: VpnProfile, in organization: UUID, secret: VpnSecret?) {
+        do {
+            try database?.saveVpnProfile(profile, organization: organization)
+            vpnProfiles = try database?.vpnProfiles() ?? vpnProfiles
+        } catch {
+            errorMessage = "\(error)"
+            return
+        }
+        networks.profileSaved(profile, secret: secret)
+    }
+
+    /// Removes the profile and its secret; the projects that used it go back to the host's network.
+    func removeVpnProfile(_ profile: VpnProfile) {
+        let users = ((try? database?.projectsWithOwnNetwork()) ?? []).filter { $0.network.profile == profile.id }
+        do {
+            try database?.deleteVpnProfile(id: profile.id)
+            vpnProfiles = try database?.vpnProfiles() ?? vpnProfiles
+        } catch {
+            errorMessage = "\(error)"
+            return
+        }
+        for index in projects.indices where projects[index].network.profile == profile.id { projects[index].network = .host }
+        networks.profileRemoved(profile.id, projects: users.map { user -> Project in var reset = user; reset.network = .host; return reset })
+    }
+
+    /// Sets how the project reaches the network on Linux hosts, which every connected one is told.
+    func setNetwork(_ network: ProjectNetwork, of project: Project) {
+        guard project.network != network else { return }
+        do {
+            try database?.setProjectNetwork(network, project: project.id)
+        } catch {
+            errorMessage = "\(error)"
+            return
+        }
+        var changed = project
+        changed.network = network
+        if let index = projects.firstIndex(where: { $0.id == project.id }) { projects[index].network = network }
+        networks.projectChanged(changed)
     }
 
     // MARK: Organizations
@@ -621,6 +705,7 @@ final class ProjectStore {
     func removeOrganization(_ organization: Organization) {
         guard !organization.isDefault else { return }
         if organization.id == organizationID { selectOrganization(OrganizationHome.defaultID) }
+        for profile in vpnProfiles(in: organization.id) { removeVpnProfile(profile) }
         perform { try $0.deleteOrganization(id: organization.id) }
     }
 

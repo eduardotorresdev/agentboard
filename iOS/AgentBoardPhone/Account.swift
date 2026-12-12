@@ -32,7 +32,7 @@ struct Host: Codable, Identifiable, Hashable {
     let platform: String?
     let public_key: String
     let online: Bool
-    let addresses: [String]?
+    let paths: [String: HostPath]?
 
     var uuid: UUID? { UUID(uuidString: id) }
 }
@@ -145,5 +145,14 @@ struct AccountServer {
         Keychain.write("token", nil)
         BrowseCache.save(nil)
         token = nil
+    }
+}
+
+extension Host {
+    /// A Mac (as far as its platform says): where only a Mac's board can do something, such as
+    /// keeping loose workspaces and organizations or running browser and simulator cards.
+    var isMac: Bool {
+        let platform = platform ?? ""
+        return !platform.hasPrefix("linux") && !platform.hasPrefix("windows")
     }
 }

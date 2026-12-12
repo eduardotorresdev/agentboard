@@ -122,15 +122,15 @@ struct BrowserImportDialog: View {
     }
 
     private func importFile(_ url: URL) {
-        do {
-            let imported = try browsers.importCookieFile(url, into: profile)
-            isError = false
-            result = imported.origins > 0
-                ? String(format: L("Imported %lld cookies and %lld sites' data."), imported.cookies, imported.origins)
-                : String(format: L("Imported %lld cookies."), imported.cookies)
-        } catch {
-            isError = true
-            result = error.localizedDescription
+        Task {
+            do {
+                let imported = try await browsers.importCookieFile(url, into: profile)
+                isError = false
+                result = String(format: L("Imported %lld cookies."), imported.cookies)
+            } catch {
+                isError = true
+                result = error.localizedDescription
+            }
         }
     }
 

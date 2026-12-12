@@ -13,6 +13,11 @@ struct ImageMarksTests {
         #expect(ImageMarks.recommended(connected: [], last: c, all: [a, b, c]) == c)
         #expect(ImageMarks.recommended(connected: [], last: UUID(), all: [a, b]) == a)
         #expect(ImageMarks.recommended(connected: [], last: nil, all: []) == nil)
+        // A one-off send to c connects it after b but isn't remembered: b stays recommended.
+        #expect(ImageMarks.recommended(connected: [b, c], last: nil, all: [a, b, c]) == b)
+        #expect(ImageMarks.recommended(connected: [b, c], last: b, all: [a, b, c]) == b)
+        // No connection before: the one-off c is connected now but the board's pick (a) stays.
+        #expect(ImageMarks.recommended(connected: [c], last: nil, all: [a, b, c], oneOff: [c]) == a)
     }
 
     @Test func writesTheMessage() {
@@ -39,6 +44,24 @@ struct ImageMarksTests {
         """)
     }
 
+    /// Marks on a chat's pictures answer the agent in the chat: by picture, the marked copies attached in order.
+    @Test func writesTheChatMessage() {
+        var mark = ImageMark(area: CGRect(x: 10, y: 20, width: 30, height: 40))
+        mark.text = "Bigger."
+        let slide = ImageMarks.Slide(number: 2, marks: [mark], pixelSize: CGSize(width: 800, height: 600), marked: "B2.png")
+        #expect(ImageMarks.chatMessage(for: [slide], pictures: 3) == """
+        Annotations on the pictures you sent: 1 mark on 1 of the 3 pictures.
+        Each area is x, y, width, height in the picture's pixels, from the top left corner. \
+        The attached files are the marked pictures, with the numbered marks drawn on them, in this order.
+
+        Picture 2, 800×600 pixels:
+        1. Area 10, 20, 30, 40
+           Bigger.
+
+        """)
+        #expect(ImageMarks.chatMessage(for: [slide], pictures: 1).hasPrefix("Annotations on the picture you sent: 1 mark.\n"))
+    }
+
     /// Areas go to picture pixels and back whatever the card's size; clicks outside the chrome pass through.
     @Test func laysOutAndCatchesClicks() {
         let layout = ImageMarksLayout(card: CGSize(width: 720, height: 450 + 32), pixelSize: CGSize(width: 1440, height: 900))
@@ -48,9 +71,13 @@ struct ImageMarksTests {
         #expect(layout.area(of: CGRect(x: 700, y: 440, width: 100, height: 100)) == CGRect(x: 1400, y: 880, width: 40, height: 20))
 
         let state = ImageMarks(file: "a.png")
-        #expect(layout.catches(CGPoint(x: 680, y: 460), state))  // the Mark button, in the footer
+        #expect(!layout.catches(CGPoint(x: 20, y: 470), state))  // no pen until the pointer is over the picture
+        state.hovered = true
+        #expect(layout.catches(CGPoint(x: 20, y: 470), state))  // the pen, under the picture and apart from it
+        #expect(!layout.catches(CGPoint(x: 20, y: 454), state))  // the gap between them
         #expect(!layout.catches(CGPoint(x: 20, y: 430), state))  // the picture
-        #expect(!layout.catches(CGPoint(x: 300, y: 500), state))  // the footer is short until there is something to send
+        #expect(!layout.catches(CGPoint(x: 300, y: 470), state))  // only the pen until there is something to send
+        state.hovered = false
         state.marks = [mark]
         state.select(mark.id)
         #expect(layout.catches(CGPoint(x: 150, y: 60), state) && layout.catches(CGPoint(x: 320, y: 60), state))  // the mark, its balloon
@@ -59,7 +86,7 @@ struct ImageMarksTests {
         state.marks = [mark]
         state.marks[0].text = "kept"
         state.select(nil)
-        #expect(state.footerOpen && layout.catches(CGPoint(x: 300, y: 500), state) && !layout.catches(CGPoint(x: 320, y: 60), state))
+        #expect(state.footerOpen && layout.catches(CGPoint(x: 300, y: 500), state) && !layout.catches(CGPoint(x: 320, y: 60), state))  // marks to send keep the bar
         state.marking = true
         #expect(layout.catches(CGPoint(x: 600, y: 300), state))
         #expect(state.escape() && !state.marking && !state.escape())
@@ -119,6 +146,83 @@ struct ImageMarksTests {
         state.marks = [ImageMark(area: .zero, text: "again")]
         ImageMarks.forget(image, in: defaults)
         #expect(ImageMarks(file: "a.png", image: image, defaults: defaults).marks.isEmpty)
+    }
+
+    /// A gallery's pictures keep their marks apart, by place; removing the image drops them all.
+    @Test func keepsEachGalleryPicturesMarksApart() throws {
+        let suite = "ImageMarksTests." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let image = UUID()
+        ImageMarks(file: "a.png", image: image, defaults: defaults).marks = [ImageMark(area: .zero, text: "top")]
+        // The same picture twice in a gallery: each place has its own.
+        ImageMarks(file: "b.png", image: image, slide: 1, defaults: defaults).marks = [ImageMark(area: .zero, text: "second")]
+        #expect(ImageMarks(file: "b.png", image: image, slide: 2, defaults: defaults).marks.isEmpty)
+        #expect(ImageMarks(file: "b.png", image: image, slide: 1, defaults: defaults).marks.first?.text == "second")
+        #expect(ImageMarks(file: "a.png", image: image, defaults: defaults).marks.first?.text == "top")
+
+        ImageMarks.forget(image, in: defaults)
+        #expect(ImageMarks(file: "b.png", image: image, slide: 1, defaults: defaults).marks.isEmpty)
+        #expect(ImageMarks(file: "a.png", image: image, defaults: defaults).marks.isEmpty)
+    }
+
+    @Test func writesTheGalleryMessage() {
+        let id = UUID(uuidString: "8F2C41D0-0000-4000-8000-000000000000")!
+        let slides = [
+            ImageMarks.Slide(number: 1, marks: [ImageMark(area: CGRect(x: 0, y: 0, width: 10, height: 20), text: "Too small.")],
+                             pixelSize: CGSize(width: 800, height: 600), marked: "A1.png"),
+            ImageMarks.Slide(number: 3, marks: [ImageMark(area: CGRect(x: 5, y: 6, width: 7, height: 8), text: "Say “Pay”.\nNot “Submit”."),
+                                                ImageMark(area: CGRect(x: 1, y: 1, width: 2, height: 2), text: "Gone.")],
+                             pixelSize: CGSize(width: 390, height: 844), marked: "A3.png"),
+        ]
+        let text = ImageMarks.message(for: slides, on: BoardMention(name: "Flow", type: "image", id: id), pictures: 4)
+        #expect(text == """
+        Annotations from the user on the gallery @[Flow](image:\(id.uuidString)): 3 marks on 2 of its 4 pictures.
+        Each area is x, y, width, height in that picture's pixels, from the top left corner.
+
+        Picture 1, 800×600 pixels:
+        1. Area 0, 0, 10, 20
+           Too small.
+        With its numbered marks drawn on it: image_read with image "\(id.uuidString)" and marks "A1.png".
+
+        Picture 3, 390×844 pixels:
+        1. Area 5, 6, 7, 8
+           Say “Pay”.
+           Not “Submit”.
+        2. Area 1, 1, 2, 2
+           Gone.
+        With its numbered marks drawn on it: image_read with image "\(id.uuidString)" and marks "A3.png".
+
+        See a picture without marks: image_read with image "\(id.uuidString)" and its number as picture.
+        """)
+    }
+
+    /// The lightbox shows a picture as large as fits, never above its own pixels.
+    @Test func fitsTheGalleryPicture() {
+        #expect(GalleryView.fit(CGSize(width: 2000, height: 1000), in: CGSize(width: 1000, height: 800)) == CGSize(width: 1000, height: 500))
+        #expect(GalleryView.fit(CGSize(width: 390, height: 844), in: CGSize(width: 1000, height: 422)) == CGSize(width: 195, height: 422))
+        #expect(GalleryView.fit(CGSize(width: 300, height: 200), in: CGSize(width: 1000, height: 800)) == CGSize(width: 300, height: 200))
+    }
+
+    /// Zooming keeps the point under the pointer in place, and a zoomed picture never moves past its edges.
+    @Test func zoomsWhereThePointerIsAndKeepsThePictureInView() {
+        // From all of it to 2×, at 100 points right of the middle: the picture moves 100 left so that point stays.
+        #expect(GalleryView.anchoredPan(.zero, from: 1, to: 2, at: CGSize(width: 100, height: 0)) == CGSize(width: -100, height: 0))
+        #expect(GalleryView.anchoredPan(.zero, from: 2, to: 2, at: CGSize(width: 50, height: 50)) == .zero)
+        let fitted = CGSize(width: 800, height: 400), area = CGSize(width: 800, height: 600)
+        // At 2× it is 1600×800 in 800×600: 400 points of room each side across, 100 up and down.
+        #expect(GalleryView.clamped(CGSize(width: -900, height: 300), fitted: fitted, zoom: 2, area: area) == CGSize(width: -400, height: 100))
+        #expect(GalleryView.clamped(CGSize(width: 50, height: 50), fitted: fitted, zoom: 1, area: area) == .zero)
+    }
+
+    /// Piled cards lean by their file, so they stay put, alternate sides, and fan out further when hovered.
+    @Test func pilesTheGalleryCards() {
+        let first = ImageCardLayer.lean(of: "a.png", at: 0, fanned: false), again = ImageCardLayer.lean(of: "a.png", at: 0, fanned: false)
+        let second = ImageCardLayer.lean(of: "b.png", at: 1, fanned: false), fanned = ImageCardLayer.lean(of: "a.png", at: 0, fanned: true)
+        #expect(first.angle == again.angle && first.shift == again.shift)
+        #expect(first.angle > 0 && second.angle < 0 && second.shift.height > first.shift.height)
+        #expect(abs(fanned.angle) > abs(first.angle) && fanned.shift.height > first.shift.height)
+        #expect(abs(first.angle) < .pi / 30)
     }
 
     /// The balloon goes to the mark's left when the window ends first; a click finds the mark on top.

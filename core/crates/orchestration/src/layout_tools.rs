@@ -170,6 +170,8 @@ fn move_element(turn: &mut Turn, arguments: &Map<String, Value>, caller: Uuid, r
         turn.update_post_it(id, None, |note| note.frame = sized);
     } else if turn.file_tree(id).is_some() {
         turn.update_file_tree(id, None, |tree| tree.frame = sized);
+    } else if turn.chat(id).is_some() {
+        turn.board.update_chat(id, None, |chat| chat.frame = sized);
     } else {
         // shortcut: browsers and simulators size themselves (device), so they only move; add resizing if agents need it.
         if width.is_some() || height.is_some() {

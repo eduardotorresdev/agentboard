@@ -137,6 +137,8 @@ impl Turn<'_> {
         let last_request = |hook: &AgentHook| hook.transcript_path.as_deref().and_then(|path| TranscriptContext::last_request(Path::new(path)));
         match hook.hook_event_name.as_str() {
             "Stop" => {
+                // Its turn is over: whatever it didn't answer in a chat, it won't now.
+                self.set_typing(|typing| typing.retain(|entry| entry.agent != id));
                 let context = hook.last_assistant_message.as_deref().and_then(TranscriptContext::trimmed).or_else(|| last_request(&hook));
                 self.request_attention(id, Reason::TurnEnded {}, context, None);
             }

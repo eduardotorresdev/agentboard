@@ -280,7 +280,7 @@ private func names(_ manifest: Vault.Manifest, _ section: String = "mcp") -> [St
         var asked: [String] = []
     }
     let host = Host(), held = Writer.key.base64EncodedString()
-    let hosts = HostStores(local: AgentStore(database: file.deletingLastPathComponent().appendingPathComponent("cards.sqlite"), connect: { .failure(.noCore) }),
+    let hosts = HostStores(local: AgentStore(connect: { .failure(.noCore) }),
                            account: account, open: { _, carrying in
         guard case .vault = carrying else { return .failed }
         var pair: [Int32] = [0, 0]
@@ -329,4 +329,17 @@ private func names(_ manifest: Vault.Manifest, _ section: String = "mcp") -> [St
     let made = try #require(hosts.vaultKeys.read().flatMap { Data(base64Encoded: $0) })
     #expect(made.count == 32 && made != Writer.key && empty.version == 1 && paths(empty.held(made)) == [".claude/skills/mine/SKILL.md"])
     #expect(host.lock.withLock { host.asked } == ["set"])
+}
+
+@Test func theAppStoreKeyGoesFromMemoryToTheHostsSecretsFolderNotClaude() async throws {
+    let vault = FakeVault(), studio = try Writer("studio")
+    defer { try? FileManager.default.removeItem(at: studio.home) }
+    let secret = Data(#"{"keyId":"K"}"#.utf8)
+    let local = Vault.local(home: studio.home, key: Writer.key, appStoreKey: secret)
+    #expect(try await Vault.write(local, key: Writer.key, to: vault.server, state: studio.state, by: studio.name)?.version == 1)
+    let file = (vault.held(Writer.key)["files"] as? [[String: Any]] ?? []).first { $0["path"] as? String == Vault.appStoreKeyPath }
+    #expect(file?["mode"] as? Int == 0o600)
+    let id = (file?["chunks"] as? [String])?.first ?? ""
+    #expect(vault.lock.withLock { vault.chunks[id] }.flatMap { Vault.open($0, key: Writer.key) } == secret)
+    #expect(!paths(vault.held(Writer.key)).contains { $0.hasPrefix(".claude/") && $0.contains("app-store") })
 }

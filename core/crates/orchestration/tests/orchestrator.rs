@@ -392,7 +392,7 @@ fn board_hears_what_agents_do() {
     board.wait("the runner's start", |events| events.iter().any(|event| matches!(event, BoardEvent::Runners(report) if report.value.starts.contains_key(&worker.id))));
 
     let (closed, failed) = core.call("runner_close", json!({}), a.id);
-    assert!(!failed && closed == "Stopped worker and removed its card.", "{closed}");
+    assert!(!failed && closed == "Removed “worker” (runner).", "{closed}");
     board.wait("the card removed", |events| events.contains(&BoardEvent::CardRemoved(only(worker.id))));
     assert!(core.card("worker").is_none());
     assert!(core.lines().is_empty());
@@ -680,7 +680,9 @@ fn agents_run_servers() {
     let (again, _) = core.call("runner_start", json!({"command": "printf 'name? '; read name; echo hello $name; sleep 30", "name": "WEB", "wait": false}), a.id);
     assert!(again.starts_with("Restarted the runner you already had under that name. web: "), "{again}");
     core.shows(web.id, "name?");
-    assert!(core.screen(web.id).contains("── restarted ──"), "{}", core.screen(web.id));
+    // The marker follows the machine's language (pt-BR: "reiniciado").
+    let screen = core.screen(web.id);
+    assert!(screen.contains("── restarted ──") || screen.contains("── reiniciado ──"), "{screen}");
     let (typed, _) = core.call("runner_input", json!({"text": "Ada"}), a.id);
     assert_eq!(typed, "Typed into web. Its output follows with runner_logs.");
     core.shows(web.id, "hello Ada");
@@ -689,7 +691,7 @@ fn agents_run_servers() {
     assert!(restarted.starts_with("web: "), "{restarted}");
     core.shows(web.id, "third");
 
-    // A runner the user added can be stopped, not closed, by an agent connected to it.
+    // A runner the user added is closed only when the user allows it (here no board can ask).
     let users = AgentRecord { runner: Some(RunnerSpec { command: "sleep 30".into(), directory: a.worktree.clone(), owner: None }), ..AgentRecord::new(Uuid::new(), a.worktree.clone(), "runner", "db", Rect::new(0.0, 600.0, 600.0, 340.0)) };
     board.add(&[&users]);
     board.connect(a.id, users.id);
@@ -698,11 +700,12 @@ fn agents_run_servers() {
     let (several, failed) = core.call("runner_stop", json!({}), a.id);
     assert!(failed && several == "Several runners are connected; say which with `runner`: web, db.", "{several}");
     let (kept, failed) = core.call("runner_close", json!({"runner": "db"}), a.id);
-    assert!(failed && kept == "db was added by the user, so only they can remove it. Stop it with runner_stop instead.", "{kept}");
+    assert!(failed && kept.starts_with("Nothing was removed. The user confirms removals in the board"), "{kept}");
+    assert!(core.card("db").is_some());
     board.send(BoardRequest::StopRunner(only(users.id)));
     wait_until("it stopped", || core.process(users.id).is_none());
     let (closed, _) = core.call("runner_close", json!({"runner": "web"}), a.id);
-    assert_eq!(closed, "Stopped web and removed its card.");
+    assert_eq!(closed, "Removed “web” (runner).");
     let pid_gone = core.process(web.id).is_none();
     assert!(pid_gone && core.card("web").is_none());
 
@@ -950,7 +953,7 @@ fn browser_calls_go_to_the_board() {
     let unanswered = call("worktree_set_title", json!({"title": "Hosts"}));
     board.wait("the second call", |events| relayed(events, "worktree_set_title").is_some());
     board.disconnect();
-    assert_eq!(unanswered.join().unwrap(), ("The board closed before the browser answered. Try again once it is open.".to_string(), true));
+    assert_eq!(unanswered.join().unwrap(), ("The board closed before it answered. Try again once it is open.".to_string(), true));
 
     assert_eq!(core.call("browser_list", json!({}), a.id), ("Browsers run in the board, which isn't open right now. Ask the user to open it, then try again.".to_string(), true));
     assert_eq!(core.call("simulator_list", json!({}), a.id), ("Simulators run in the board, which isn't open right now. Ask the user to open it, then try again.".to_string(), true));
@@ -1003,8 +1006,8 @@ fn the_tools_are_listed_with_their_instructions() {
     let rpc = |method: &str| serde_json::from_slice::<Value>(&core.post("", a.id, &json!({"jsonrpc": "2.0", "id": 1, "method": method}))).unwrap()["result"].clone();
     let instructions = rpc("initialize")["instructions"].as_str().unwrap().to_string();
     let parts: Vec<&str> = instructions.split("\n\n").collect();
-    assert_eq!(parts.len(), 9, "{instructions}");
-    for (part, start) in parts.iter().zip(["You are “Ada”, one of several coding agents", "Runners are terminal cards", "Post-its are markdown notes", "Images are pictures", "Videos are clips on the user's board (MP4, MOV or M4V)", "Browser cards connected to you", "Simulator cards connected to you", "element_layout lists every element of your board", "To ask the user anything, open a decision with decision_open"]) {
+    assert_eq!(parts.len(), 10, "{instructions}");
+    for (part, start) in parts.iter().zip(["You are “Ada”, one of several coding agents", "Runners are terminal cards", "Post-its are markdown notes", "Images are pictures", "Videos are clips on the user's board (MP4, MOV or M4V)", "Browser cards connected to you", "Simulator cards connected to you", "element_remove takes elements off your board", "element_layout lists every element of your board", "To ask the user anything, open a decision with decision_open"]) {
         assert!(part.starts_with(start) && !part.contains("  "), "{part}");
     }
     assert!(parts[4].contains("video_read gives its size, length and 4 frames sampled evenly through it."));
@@ -1012,12 +1015,12 @@ fn the_tools_are_listed_with_their_instructions() {
     let tools = rpc("tools/list")["tools"].clone();
     let names: Vec<&str> = tools.as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
     let expected = "list_peers list_foreign_agents send_message runner_start runner_list runner_logs runner_stop runner_restart runner_input runner_close postit_create postit_read postit_write postit_edit \
-                    image_create image_read image_replace image_resize image_remove video_create video_read video_replace video_resize video_remove browser_open browser_list browser_navigate browser_snapshot \
+                    image_create image_read image_replace image_resize image_remove image_add video_create video_read video_replace video_resize video_remove browser_open browser_list browser_navigate browser_snapshot \
                     browser_screenshot browser_click browser_type browser_press browser_scroll browser_evaluate browser_console browser_wait simulator_open simulator_list \
-                    simulator_snapshot simulator_screenshot simulator_tap simulator_swipe simulator_type simulator_press simulator_wait simulator_close project_list project_create chat_send \
-                    worktree_set_title host_list worktree_create worktree_remove agent_start agent_close agent_clear agent_compact terminal_open postit_remove element_connect browser_close \
+                    simulator_snapshot simulator_screenshot simulator_tap simulator_swipe simulator_type simulator_press simulator_wait simulator_close mac_build mac_sign mac_build_status mac_build_cancel project_list project_create chat_send \
+                    worktree_set_title host_list worktree_create worktree_remove app_store_upload app_store_submit agent_start agent_close agent_clear agent_compact terminal_open postit_remove browser_close element_remove element_connect element_disconnect \
                     element_layout board_screenshot element_move group_create group_edit group_remove \
-                    decision_guide decision_open decision_echo decision_withdraw";
+                    decision_guide decision_open decision_echo decision_withdraw host_update";
     assert_eq!(names, expected.split_whitespace().collect::<Vec<_>>());
     let open = tools.as_array().unwrap().iter().find(|tool| tool["name"] == "simulator_open").unwrap();
     assert_eq!(open["inputSchema"]["properties"]["platform"]["enum"], json!(["ios", "android"]));
@@ -1025,7 +1028,8 @@ fn the_tools_are_listed_with_their_instructions() {
     assert_eq!(start["required"], json!(["command"]));
     assert_eq!(start["properties"].as_object().unwrap().keys().collect::<Vec<_>>(), ["command", "directory", "name", "timeout", "wait"]);
     assert_eq!(tools[5]["inputSchema"]["properties"]["runner"]["description"], "Which connected runner, by name or id (as list_peers shows it). Needed only when several are connected.");
-    assert_eq!(tools[19]["inputSchema"]["properties"]["path"]["description"], "The video file: absolute, with `~`, or relative to your worktree. MP4, MOV or M4V, up to 200 MB.");
+    let video = tools.as_array().unwrap().iter().find(|tool| tool["name"] == "video_create").unwrap();
+    assert_eq!(video["inputSchema"]["properties"]["path"]["description"], "The video file: absolute, with `~`, or relative to your worktree. MP4, MOV or M4V, up to 200 MB.");
 }
 
 /// Cards and lines are kept on disk by the core, and a new core loads them; its agents keep
@@ -1043,7 +1047,7 @@ fn cards_outlive_the_core() {
     board.send(BoardRequest::UpdateCard(only(moved)));
     wait_until("the card moved", || core.card("Bob").is_some_and(|card| card.frame.min_x() == 900.0));
     let (token, endpoint) = core.ask(move |orchestrator, _| (orchestrator.tool_token(a.id), orchestrator.tools_endpoint().map(str::to_string)));
-    drop(board);
+    board.disconnect();
     drop(core);
 
     use std::os::unix::fs::PermissionsExt;
@@ -1180,7 +1184,7 @@ fn agents_share_post_its() {
     let (from_user, _) = core.call("postit_read", json!({}), b.id);
     assert!(from_user.starts_with("Post-it (last written by the user, ") && from_user.ends_with("Ship on Friday."), "{from_user}");
 
-    drop(board);
+    board.disconnect();
     drop(core);
     let core = Core::on(folder);
     let reloaded = core.post_its();
@@ -1298,19 +1302,19 @@ fn agents_add_and_close_cards() {
     assert!(!failed && compacted.starts_with("Sent /compact"), "{compacted}");
     core.shows(helper.id, "/compact");
     assert!(core.call("agent_clear", json!({"agent": "nobody"}), a.id).1);
-    // With no board open the chats can't be told, and the clear still goes through.
+    // With no board open the clear still goes through (the core empties the chats' tabs itself).
     let (cleared, failed) = core.call("agent_clear", json!({"agent": "Helper"}), a.id);
     assert!(!failed && cleared.starts_with("Sent /clear"), "{cleared}");
 
     let (several, failed) = core.call("agent_close", json!({}), a.id);
     assert!(failed && several.contains("Bob") && several.contains("Helper"), "{several}");
     let (closed, _) = core.call("agent_close", json!({"agent": "Helper"}), a.id);
-    assert_eq!(closed, "Ended Helper and removed its card.");
+    assert_eq!(closed, "Removed “Helper” (agent).");
     assert!(core.card("Helper").is_none() && core.card("Bob").is_some());
 
     core.call("postit_create", json!({"name": "Plan"}), a.id);
     let (removed, _) = core.call("postit_remove", json!({}), a.id);
-    assert_eq!(removed, "Removed “Plan” from the board.");
+    assert_eq!(removed, "Removed “Plan” (postit).");
     assert!(core.post_its().is_empty());
 
     // A line between two elements, neither the caller; who made each shows in the list.
@@ -1323,6 +1327,136 @@ fn agents_add_and_close_cards() {
     assert!(listed.contains("“Notes” (postit, id: ") && listed.contains("made by: you") && listed.contains("made by: the user"), "{listed}");
     core.call("postit_remove", json!({"postit": "Notes"}), a.id);
     core.call("runner_close", json!({}), a.id);
+}
+
+// MARK: Chats
+
+/// A chat message carries files as paths on the core's machine, and the user's go into the agent's prompt.
+#[test]
+fn chat_messages_carry_files() {
+    let core = Core::new();
+    let board = Board::open(&core);
+    let (a, _) = pair(&core, &board);
+    let chat = ChatRecord { id: Uuid::new(), worktree: a.worktree.clone(), name: "Chat".into(), frame: Rect::new(0.0, 900.0, 560.0, 680.0), organization: None };
+    board.send(BoardRequest::AddChat(only(chat.clone())));
+    board.connect(chat.id, a.id);
+    wait_until("the chat", || core.ask(|orchestrator, _| orchestrator.chats().len()) == 1);
+    let messages = || core.ask(|orchestrator, _| orchestrator.chat_messages().to_vec());
+    let file = std::env::temp_dir().join(format!("chat-{}.pdf", Uuid::new()));
+    std::fs::write(&file, b"%PDF").unwrap();
+    let path = file.to_string_lossy().into_owned();
+    assert!(!core.call("chat_send", json!({"files": [path]}), a.id).1);
+    assert!(core.call("chat_send", json!({"text": "see", "files": ["/nowhere/at/all.pdf"]}), a.id).1);
+    assert!(core.call("chat_send", json!({"text": "  "}), a.id).1);
+    assert_eq!(messages().last().map(|message| message.files.clone()), Some(vec![path.clone()]));
+    std::fs::remove_file(&file).ok();
+
+    let file = std::env::temp_dir().join(format!("chat-{}.png", Uuid::new()));
+    std::fs::write(&file, b"png").unwrap();
+    let path = file.to_string_lossy().into_owned();
+    board.send(BoardRequest::SendChat { chat: chat.id, agent: a.id, text: String::new(), files: vec![path.clone()], group: false, reply_to: None });
+    // The path itself wraps on the test terminal's narrow screen.
+    core.shows(a.id, "Attached files:");
+    std::fs::remove_file(&file).ok();
+}
+
+/// A chat joined to more than one agent is a group: the user's message goes to every agent, or
+/// to those it names with @, and an agent reaches another by naming it.
+#[test]
+fn chats_with_more_agents_are_groups() {
+    let core = Core::new();
+    let board = Board::open(&core);
+    let (a, b) = pair(&core, &board);
+    let chat = ChatRecord { id: Uuid::new(), worktree: a.worktree.clone(), name: "Team".into(), frame: Rect::new(0.0, 900.0, 560.0, 680.0), organization: None };
+    board.send(BoardRequest::AddChat(only(chat.clone())));
+    board.connect(chat.id, a.id);
+    board.connect(chat.id, b.id);
+    wait_until("the chat", || core.ask(|orchestrator, _| orchestrator.chats().len()) == 1);
+    let last = || core.ask(|orchestrator, _| orchestrator.chat_messages().last().cloned());
+    let send = |text: &str| board.send(BoardRequest::SendChat { chat: chat.id, agent: a.id, text: text.into(), files: vec![], group: true, reply_to: None });
+
+    send("plan the release");
+    wait_until("to both", || last().is_some_and(|message| message.text == "plan the release"));
+    let mut both = last().unwrap().to;
+    both.sort_by_key(|id| id.to_string());
+    let mut expected = vec![a.id, b.id];
+    expected.sort_by_key(|id| id.to_string());
+    assert_eq!(both, expected);
+    core.shows(b.id, &format!("A group with the user and {}", a.name));
+
+    send(&format!("@{} only you", b.name.to_uppercase()));
+    wait_until("to one", || last().is_some_and(|message| message.text.ends_with("only you")));
+    assert_eq!(last().unwrap().to, vec![b.id]);
+
+    let (sent, failed) = core.call("chat_send", json!({"text": format!("@{} your turn", a.name)}), b.id);
+    assert!(!failed, "{sent}");
+    assert_eq!(last().map(|message| (message.agent, message.to)), Some((b.id, vec![a.id])));
+    core.shows(a.id, &format!("Message from {} in chat “Team”", b.name));
+
+    // A reply to an agent's message goes to its author alone, even in a group.
+    let from_b = last().unwrap().id;
+    board.send(BoardRequest::SendChat { chat: chat.id, agent: a.id, text: "see the marks".into(), files: vec![], group: true, reply_to: Some(from_b) });
+    wait_until("the reply", || last().is_some_and(|message| message.text == "see the marks"));
+    assert_eq!(last().unwrap().to, vec![b.id]);
+}
+
+/// The core keeps chat cards and their messages: the user's reach the agent as a prompt,
+/// `chat_send` works with no board open, a board's old copy comes in once, and `agent_clear`
+/// empties the tabs.
+#[test]
+fn chats_live_in_the_core() {
+    let core = Core::new();
+    let mut board = Board::open(&core);
+    let (a, b) = pair(&core, &board);
+    let chat = ChatRecord { id: Uuid::new(), worktree: a.worktree.clone(), name: "Chat".into(), frame: Rect::new(0.0, 900.0, 560.0, 680.0), organization: None };
+    board.send(BoardRequest::AddChat(only(chat.clone())));
+    board.connect(chat.id, a.id);
+    wait_until("the chat", || core.ask(|orchestrator, _| orchestrator.chats().len()) == 1);
+
+    board.send(BoardRequest::SendChat { chat: chat.id, agent: a.id, text: "hi there".into(), files: vec![], group: false, reply_to: None });
+    core.shows(a.id, "got Message from chat “Chat” (answer with chat_send):");
+    // It writes an answer until its turn ends, answered or not.
+    let typing = || core.ask(|orchestrator, _| orchestrator.chat_typing().to_vec());
+    assert_eq!(typing(), [ChatTyping { chat: chat.id, agent: a.id }]);
+    core.hook(a.id, json!({"hook_event_name": "Stop"}));
+    wait_until("the turn ended", || typing().is_empty());
+    board.wait("not typing", |events| events.iter().any(|event| matches!(event, BoardEvent::ChatTyping(list) if list.value.is_empty())));
+    board.wait("the user's message", |events| events.iter().any(|event| matches!(event, BoardEvent::ChatMessages(list) if list.value.iter().any(|message| message.mine && message.text == "hi there"))));
+    // An agent that can't take it: back to the board, nothing kept.
+    board.send(BoardRequest::SendChat { chat: chat.id, agent: Uuid::new(), text: "lost".into(), files: vec![], group: false, reply_to: None });
+    board.wait("given back", |events| events.iter().any(|event| matches!(event, BoardEvent::PromptReturned { id, .. } if *id == chat.id)));
+
+    board.disconnect();
+    let messages = || core.ask(|orchestrator, _| orchestrator.chat_messages().to_vec());
+    let (sent, failed) = core.call("chat_send", json!({"text": "hello from Ada"}), a.id);
+    assert!(!failed && sent == "Sent to chat “Chat”.", "{sent}");
+    assert!(core.call("chat_send", json!({"text": "no chat"}), b.id).1);
+    assert!(core.call("chat_send", json!({"text": "x".repeat(2001)}), a.id).1);
+    assert_eq!(messages().iter().map(|message| (message.mine, message.text.as_str())).collect::<Vec<_>>(), [(true, "hi there"), (false, "hello from Ada")]);
+
+    // A board's old copy: what the core has is not taken twice, and older ones go first.
+    let mut board = Board::open(&core);
+    assert_eq!(board.state.chat_messages.as_ref().map(Vec::len), Some(2));
+    let kept = messages()[0].clone();
+    let old = ChatMessage { id: Uuid::new(), chat: chat.id, agent: a.id, mine: true, text: "from the file".into(), time: kept.time - 60.0, files: vec![], to: vec![] };
+    let other = ChatRecord { id: Uuid::new(), name: "Old chat".into(), ..chat.clone() };
+    let elsewhere = ChatMessage { id: Uuid::new(), chat: other.id, agent: b.id, mine: false, text: "elsewhere".into(), time: 1.0, files: vec![], to: vec![] };
+    let import = BoardRequest::ImportChats { chats: vec![chat.clone(), other.clone()], messages: vec![kept.clone(), old.clone(), old.clone(), elsewhere.clone()] };
+    board.send(import.clone());
+    board.wait("the imported", |events| events.iter().any(|event| matches!(event, BoardEvent::ChatMessages(list) if list.value.len() == 2)));
+    board.send(import);
+    std::thread::sleep(Duration::from_millis(200));
+    let all = messages();
+    assert_eq!(all.len(), 4);
+    assert_eq!(all.iter().map(|message| message.text.as_str()).collect::<Vec<_>>(), ["elsewhere", "from the file", "hi there", "hello from Ada"]);
+    assert_eq!(core.ask(|orchestrator, _| orchestrator.chats().len()), 2);
+
+    let (cleared, failed) = core.call("agent_clear", json!({}), a.id);
+    assert!(!failed, "{cleared}");
+    board.wait("cleared", |events| events.iter().any(|event| matches!(event, BoardEvent::ChatCleared { chat: id, agent } if *id == chat.id && *agent == a.id)));
+    assert_eq!(messages(), [elsewhere.clone()]);
+    board.send(BoardRequest::RemoveChat(only(other.id)));
+    wait_until("the chat gone", || messages().is_empty());
 }
 
 // MARK: Images
@@ -1422,8 +1556,39 @@ fn agents_create_and_read_images() {
 
     assert_eq!(core.call("video_create", json!({"path": "shot.png"}), a.id), (format!("{}/shot.png isn't a video; pictures go on the board with image_create.", core.folder.display()), true));
     let (removed, _) = core.call("image_remove", json!({"image": "login screen 2"}), a.id);
-    assert_eq!(removed, "Removed “login screen 2” from the board.");
+    assert_eq!(removed, "Removed “login screen 2” (image).");
     assert_eq!((core.images().len(), stored(&core).len(), core.lines().len()), (1, 1, 1));
+}
+
+/// Several pictures make one gallery card: created at once or stacked later, read one by one,
+/// refused whole when one file is, and every file goes with the card.
+#[test]
+fn agents_stack_pictures_into_a_gallery() {
+    let core = Core::new();
+    let a = agent("Ada", &core.folder);
+    let board = Board::open(&core);
+    board.add(&[&a]);
+    wait_until("the card", || core.card("Ada").is_some());
+    std::fs::write(core.folder.join("one.png"), png(800, 400)).unwrap();
+    std::fs::write(core.folder.join("two.png"), png(400, 800)).unwrap();
+    std::fs::write(core.folder.join("notes.txt"), "not a picture").unwrap();
+
+    assert_eq!(core.call("image_create", json!({"paths": ["one.png", "notes.txt"]}), a.id), (format!("{}/notes.txt isn't an image.", core.folder.display()), true));
+    assert!(stored(&core).is_empty(), "a refused gallery left a copy");
+    assert_eq!(core.call("image_create", json!({"paths": ["one.png", "two.png"], "name": "Flow"}), a.id), ("Added the gallery “Flow” of 2 pictures, connected to you.".to_string(), false));
+    let record = core.images().remove(0);
+    assert_eq!((record.pixel_size, record.stack.len(), record.stack[0].pixel_size), (connections::Size::new(800.0, 400.0), 1, connections::Size::new(400.0, 800.0)));
+
+    assert_eq!(core.call("image_add", json!({"paths": ["two.png", "one.png"]}), a.id), ("Stacked 2 pictures on “Flow”; it is a gallery of 4.".to_string(), false));
+    // Files are named by their content: the same picture stacked again is kept once.
+    assert_eq!(stored(&core).len(), 2);
+    let read = core.call_result("image_read", json!({"picture": 2}), a.id);
+    assert_eq!(read["content"][0]["text"], "Flow, picture 2 of 4, 400×800 pixels.");
+    assert_eq!(core.call("image_read", json!({"picture": 5}), a.id), ("“Flow” has 4 pictures; `picture` is 1 to 4.".to_string(), true));
+    assert_eq!(core.call("video_read", json!({}), a.id).1, true);
+
+    core.call("image_remove", json!({}), a.id);
+    assert!(stored(&core).is_empty(), "a gallery's files stayed behind");
 }
 
 /// One line per connected image reaches an agent's context: when its session starts, then what
@@ -1501,7 +1666,7 @@ fn agents_lay_out_and_group_images() {
     assert!(!core.call("element_move", json!({"element": "Ada", "x": 5, "width": 10}), a.id).1);
     assert_eq!((core.card("Ada").unwrap().frame.min_x(), core.card("Ada").unwrap().frame.width()), (5.0, 160.0));
 
-    drop(board);
+    board.disconnect();
     drop(core);
     let core = Core::on(folder);
     let board = Board::open(&core);
@@ -1523,7 +1688,7 @@ fn boards_add_and_remove_images() {
     let file = ImageFiles::store(&png(640, 480), &folder).unwrap();
     assert_eq!((file.pixel_size, file.duration), (connections::Size::new(640.0, 480.0), None));
     std::fs::write(folder.join("outside.png"), png(8, 8)).unwrap();
-    let record = |name: &str, file: &str| ImageRecord { id: Uuid::new(), worktree: folder.to_string_lossy().into_owned(), name: name.into(), frame: Rect::new(0.0, 0.0, 480.0, 392.0), file: file.into(), pixel_size: file_size(), organization: None, duration: None };
+    let record = |name: &str, file: &str| ImageRecord { id: Uuid::new(), worktree: folder.to_string_lossy().into_owned(), name: name.into(), frame: Rect::new(0.0, 0.0, 480.0, 392.0), file: file.into(), pixel_size: file_size(), organization: None, duration: None, stack: Vec::new() };
     fn file_size() -> connections::Size {
         connections::Size::new(640.0, 480.0)
     }
@@ -1605,26 +1770,23 @@ fn agents_create_and_read_videos() {
     assert!(stored(&core).is_empty());
 
     let clip = core.folder.join("clip.mp4");
-    let made = std::process::Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "testsrc=duration=2:size=320x240:rate=10", "-pix_fmt", "yuv420p"]).arg(&clip).status();
-    if !made.is_ok_and(|status| status.success()) {
-        return eprintln!("no ffmpeg to make a clip with: the rest of the video test is skipped");
-    }
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/clip.mp4"), &clip).unwrap();
     let (created, failed) = core.call("video_create", json!({"path": "clip.mp4"}), a.id);
     assert!(!failed && created == "Added video “Video” (320×240), connected to you.", "{created}");
     let record = core.images().remove(0);
-    assert!(record.is_video() && record.file.ends_with(".mp4") && record.duration.is_some_and(|duration| (duration - 2.0).abs() < 0.2), "{record:?}");
+    assert!(record.is_video() && record.file.ends_with(".mp4") && record.duration.is_some_and(|duration| (duration - 1.0).abs() < 0.2), "{record:?}");
     assert_eq!(core.context("UserPromptSubmit", a.id), None, "the agent made it");
     let (peers, _) = core.call("list_peers", json!({}), a.id);
-    assert!(peers.contains("- “Video” (video, id: ") && peers.contains("320×240, 2 s; read with video_read"), "{peers}");
+    assert!(peers.contains("- “Video” (video, id: ") && peers.contains("320×240, 1 s; read with video_read"), "{peers}");
     let read = core.call_result("video_read", json!({}), a.id);
     let content = read["content"].as_array().unwrap();
-    assert_eq!(content[0]["text"], "Video, 320×240 pixels, 2.0 s. 4 frames follow, each after the second it shows.");
+    assert_eq!(content[0]["text"], "Video, 320×240 pixels, 1.0 s. 4 frames follow, each after the second it shows.");
     assert_eq!(content.len(), 9, "{content:?}");
-    assert_eq!((content[1]["text"].as_str(), content[7]["text"].as_str()), (Some("At 0.25 s:"), Some("At 1.75 s:")));
+    assert_eq!((content[1]["text"].as_str(), content[7]["text"].as_str()), (Some("At 0.12 s:"), Some("At 0.88 s:")));
     let frame = serde_json::from_value::<runtime::Data>(content[2]["data"].clone()).unwrap().0;
     assert_eq!(imagesize::blob_size(&frame).map(|size| (size.width, size.height)).unwrap(), (320, 240));
     assert_eq!(core.call("image_read", json!({}), a.id).1, true, "a video isn't an image");
-    assert_eq!(core.call("video_remove", json!({}), a.id).0, "Removed “Video” from the board.");
+    assert_eq!(core.call("video_remove", json!({}), a.id).0, "Removed “Video” (video).");
     assert!(stored(&core).is_empty());
 }
 
@@ -1877,7 +2039,7 @@ fn decisions_are_for_agents_and_their_guide_is_the_skill() {
     core.call("runner_start", json!({"command": "sleep 30", "name": "web", "wait": false}), a.id);
     let runner = core.card("web").unwrap();
     assert_eq!(core.call("decision_guide", json!({}), runner.id).1, true);
-    drop(board);
+    board.disconnect();
 }
 
 // MARK: Questions without a board
@@ -2035,4 +2197,293 @@ fn relays_take_messages_for_the_board_to_carry() {
     board.disconnect();
     let (refused, failed) = core.call("send_message", json!({"to": "Bob (shop › checkout)", "message": "anyone?"}), a.id);
     assert!(failed && refused.contains("no board is open"), "{refused}");
+}
+
+/// POSTs `body` to an event source's webhook with `headers`; the response's status.
+fn post_hook(core: &Core, source: &str, method: &str, headers: &[(&str, String)], body: &str) -> u16 {
+    let url = core.ask(|orchestrator, _| orchestrator.tools_endpoint().map(str::to_string)).expect("the tool server runs");
+    let address = url.trim_start_matches("http://").trim_end_matches("/mcp").to_string();
+    let mut stream = TcpStream::connect(&address).unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let extra: String = headers.iter().map(|(name, value)| format!("{name}: {value}\r\n")).collect();
+    write!(stream, "{method} /hooks/{source} HTTP/1.1\r\nHost: {address}\r\n{extra}Connection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response.split(' ').nth(1).and_then(|status| status.parse().ok()).expect("an HTTP response")
+}
+
+/// The headers of a webhook signed with `secret`, sent now.
+fn signed(secret: &str, id: &str, body: &str) -> Vec<(&'static str, String)> {
+    let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs().to_string();
+    let signature = StandardWebhook::sign(secret, id, &timestamp, body.as_bytes());
+    vec![("Content-Type", "application/json".into()), ("webhook-id", id.into()), ("webhook-timestamp", timestamp), ("webhook-signature", signature)]
+}
+
+/// An event source on a host: the core makes its secret and URL (its own tools port), takes
+/// signed events, wakes the agents its lines reach, and answers 410 once deleted, across restarts.
+#[test]
+fn event_sources_take_webhooks_and_wake_agents() {
+    let core = Core::new();
+    let mut board = Board::open(&core);
+    // The core answers a board's own changes to the other boards only.
+    let mut other = Board::open(&core);
+    let a = agent("Ada", &core.folder);
+    board.add(&[&a]);
+    board.start(&[&a]);
+    core.shows(a.id, "ready");
+    let note = post_it("Notes", &core.folder);
+    board.send(BoardRequest::AddPostIt(only(note.clone())));
+    let record = EventSourceRecord::new(Uuid::new(), a.worktree.clone(), " ", Rect::new(0.0, 0.0, 380.0, 340.0));
+    board.send(BoardRequest::AddEventSource(only(EventSourceRecord { secret: "whsec_chosen".into(), ..record.clone() })));
+    board.wait("the source", |events| events.iter().any(|event| matches!(event, BoardEvent::EventSourceAdded(_))));
+    let added = board.events.iter().find_map(|event| if let BoardEvent::EventSourceAdded(source) = event { Some(source.value.clone()) } else { None }).unwrap();
+    let endpoint = core.ask(|orchestrator, _| orchestrator.tools_endpoint().map(str::to_string)).unwrap();
+    let id = record.id.to_string().to_lowercase();
+    assert_eq!(added.url, Some(format!("{}/hooks/{id}", endpoint.trim_end_matches("/mcp"))));
+    assert!(added.secret.starts_with("whsec_") && added.secret != "whsec_chosen", "{}", added.secret);
+    assert_eq!((added.name.as_str(), added.today_count), ("Events", 0));
+
+    // Lines from a source go to agents only.
+    board.connect(record.id, note.id);
+    let line = board.connect(record.id, a.id);
+    wait_until("the line to Ada", || core.lines().iter().map(|line| line.id).collect::<Vec<_>>() == [line.id]);
+
+    let body = r#"{"channel":{"key":"general","title":"General"},"items":[{"from":"Bea","text":"lunch at noon?"}]}"#;
+    assert_eq!(post_hook(&core, &id, "POST", &signed(&added.secret, "evt_1", body), body), 202);
+    core.shows(a.id, "got Event · Events · General");
+    let updated = |board: &Board| board.events.iter().rev().find_map(|event| if let BoardEvent::EventSourceUpdated(source) = event { Some(source.value.clone()) } else { None });
+    board.wait("the event in the history", |events| events.iter().any(|event| matches!(event, BoardEvent::EventSourceUpdated(source) if !source.value.history.is_empty())));
+    let source = updated(&board).unwrap();
+    assert_eq!((source.channels.len(), source.channels[0].title.as_str(), source.today_count), (1, "General", 1));
+    assert_eq!((source.history[0].summary.as_str(), source.history[0].delivered_to.clone()), ("lunch at noon?", vec!["Ada".to_string()]));
+    // A retry of the same id is taken once.
+    assert_eq!(post_hook(&core, &id, "POST", &signed(&added.secret, "evt_1", body), body), 200);
+
+    // Refused before the source is asked, then by it.
+    let json = || vec![("Content-Type", "application/json".to_string())];
+    assert_eq!(post_hook(&core, &id, "GET", &json(), ""), 405);
+    assert_eq!(post_hook(&core, &id, "OPTIONS", &json(), ""), 405);
+    assert_eq!(post_hook(&core, &id, "POST", &[json(), vec![("Origin", "https://example.com".into())]].concat(), body), 403);
+    assert_eq!(post_hook(&core, &id, "POST", &[], body), 415);
+    assert_eq!(post_hook(&core, &Uuid::new().to_string(), "POST", &signed(&added.secret, "evt_2", body), body), 404);
+    assert_eq!(post_hook(&core, "nope", "POST", &signed(&added.secret, "evt_2", body), body), 404);
+    assert_eq!(post_hook(&core, &id, "POST", &signed("whsec_AAAA", "evt_2", body), body), 401);
+    board.wait("the refusal on the card", |events| events.iter().any(|event| matches!(event, BoardEvent::EventSourceUpdated(source) if source.value.last_error.as_deref() == Some("The signature doesn't match."))));
+    assert_eq!(post_hook(&core, &id, "POST", &signed(&added.secret, "evt_3", "{}"), "{}"), 400);
+
+    // The rule of the line from the source.
+    let rule = EventRule { action: EventAction::Notify, per_hour: 0, window_start: Some(60), window_end: Some(5000), ..EventRule::default() };
+    board.send(BoardRequest::SetEventRule { source: record.id, channel: record.id, agent: a.id, rule });
+    other.wait("the rule", |events| events.iter().any(|event| matches!(event, BoardEvent::EventSourceUpdated(source) if !source.value.rules.is_empty())));
+    let set = updated(&other).unwrap().rules[&a.id].clone();
+    assert_eq!((set.action, set.per_hour, set.window_start, set.window_end), (EventAction::Notify, 1, None, None));
+
+    // A new secret: the old one stops working.
+    board.send(BoardRequest::RegenerateEventSecret(only(record.id)));
+    board.wait("a new secret", |events| events.iter().any(|event| matches!(event, BoardEvent::EventSourceUpdated(source) if source.value.secret != added.secret)));
+    assert_eq!(post_hook(&core, &id, "POST", &signed(&added.secret, "evt_4", body), body), 401);
+
+    board.send(BoardRequest::RemoveEventSource(only(record.id)));
+    other.wait("the removal", |events| events.contains(&BoardEvent::EventSourceRemoved(only(record.id))));
+    wait_until("its lines gone", || core.lines().is_empty());
+    assert_eq!(post_hook(&core, &id, "POST", &signed(&added.secret, "evt_5", body), body), 410);
+    let folder = core.folder.clone();
+    board.disconnect();
+    drop(core);
+    let core = Core::on(folder);
+    assert_eq!(post_hook(&core, &id, "POST", &signed(&added.secret, "evt_5", body), body), 410);
+    assert_eq!(Board::open(&core).state.event_sources, Some(Vec::new()));
+}
+
+/// Past 60 requests a minute, a source answers 429 with when to try again.
+#[test]
+fn event_sources_limit_their_requests() {
+    let core = Core::new();
+    let mut board = Board::open(&core);
+    let record = EventSourceRecord::new(Uuid::new(), core.folder.to_string_lossy(), "Events", Rect::new(0.0, 0.0, 380.0, 340.0));
+    board.send(BoardRequest::AddEventSource(only(record.clone())));
+    board.wait("the source", |events| events.iter().any(|event| matches!(event, BoardEvent::EventSourceAdded(_))));
+    let id = record.id.to_string();
+    let json = vec![("Content-Type", "application/json".to_string())];
+    let statuses: Vec<u16> = (0..61).map(|_| post_hook(&core, &id, "POST", &json, "{}")).collect();
+    assert!(statuses[..60].iter().all(|status| *status == 401), "{statuses:?}");
+    assert_eq!(statuses[60], 429);
+}
+
+/// The board's calls of `tool` so far, and the newest one's call id and arguments.
+fn relayed_calls(events: &[BoardEvent], tool: &str) -> (usize, Option<(Uuid, Value)>) {
+    let calls: Vec<(Uuid, Value)> = events
+        .iter()
+        .filter_map(|event| if let BoardEvent::ToolCall { call, name, arguments, .. } = event { (name == tool).then(|| (*call, serde_json::from_slice(&arguments.0).unwrap())) } else { None })
+        .collect();
+    (calls.len(), calls.last().cloned())
+}
+
+/// Runs `tool` as `caller` on a thread while the board answers each of its calls in turn
+/// (`steps`: the call's name and the answer); the tool's result and the arguments of each call.
+fn through_the_board(core: &std::sync::Arc<Core>, board: &mut Board, caller: Uuid, tool: &'static str, arguments: Value, steps: &[(&str, ToolResult)]) -> ((String, bool), Vec<Value>) {
+    let seen: Vec<usize> = steps.iter().map(|(name, _)| relayed_calls(&board.events, name).0).collect();
+    let core = core.clone();
+    let running = std::thread::spawn(move || core.call(tool, arguments, caller));
+    let mut asked = Vec::new();
+    for ((name, answer), before) in steps.iter().zip(seen) {
+        board.wait(name, |events| relayed_calls(events, name).0 > before);
+        let (call, arguments) = relayed_calls(&board.events, name).1.unwrap();
+        asked.push(arguments);
+        board.send(BoardRequest::ToolResult { call, result: WireToolResult::new(answer) });
+    }
+    (running.join().unwrap(), asked)
+}
+
+/// One element an agent made goes at once; several, or any it didn't make, wait for the user in
+/// a board; never its own card. The older tools follow the same rule.
+#[test]
+fn removals_wait_for_the_user_unless_one_element_is_the_callers_own() {
+    let core = std::sync::Arc::new(Core::new());
+    let mut board = Board::open(&core);
+    let (a, grace) = (agent("Ada", &core.folder), agent("Grace", &core.folder));
+    board.add(&[&a, &grace]);
+    // A board that runs board tools says which elements it has.
+    board.send(BoardRequest::Elements(only(vec![])));
+    wait_until("the cards", || core.card("Grace").is_some() && core.card("Ada").is_some());
+    for name in ["One", "Two", "Three"] {
+        core.call("postit_create", json!({"name": name}), a.id);
+    }
+    let confirm = "board_confirm_removal";
+
+    let (own, failed) = core.call("element_remove", json!({"elements": ["Ada", "One"]}), a.id);
+    assert!(failed && own.contains("your own card"), "{own}");
+    assert_eq!(core.call("element_remove", json!({"elements": []}), a.id), ("Give `elements`: the names or ids to remove, as list_peers shows them.".to_string(), true));
+    assert!(core.call("element_remove", json!({"elements": ["One", "Nothing"]}), a.id).0.ends_with("Nothing was removed."));
+    assert_eq!(core.post_its().len(), 3);
+
+    // One it made: no question.
+    assert_eq!(core.call("element_remove", json!({"elements": ["One"]}), a.id), ("Removed “One” (postit).".to_string(), false));
+    assert_eq!(relayed_calls(&board.events, confirm).0, 0);
+
+    // Not its own: the user is asked, and refuses.
+    let (refused, asked) = through_the_board(&core, &mut board, a.id, "element_remove", json!({"elements": ["Grace"]}), &[(confirm, ToolResult::text("refused"))]);
+    assert_eq!(refused, ("The user refused. Nothing was removed.".to_string(), true));
+    assert_eq!(asked, [json!({"asker": "Ada", "items": [{"kind": "agent", "name": "Grace"}]})]);
+    assert!(core.card("Grace").is_some());
+
+    // Two of its own in one call: asked too; allowed, both go.
+    let (done, asked) = through_the_board(&core, &mut board, a.id, "element_remove", json!({"elements": ["Two", "Three"]}), &[(confirm, ToolResult::text("allowed"))]);
+    assert_eq!(done, ("Removed “Two” (postit), “Three” (postit).".to_string(), false));
+    assert_eq!(asked[0]["items"], json!([{"kind": "postit", "name": "Two"}, {"kind": "postit", "name": "Three"}]));
+    assert!(core.post_its().is_empty());
+
+    // A helper can't close what its starter made without asking either.
+    core.call("agent_start", json!({"agent": "echo", "name": "Helper"}), a.id);
+    let helper = core.card("Helper").unwrap();
+    board.connect(grace.id, helper.id);
+    wait_until("the helper's line", || core.lines().iter().any(|line| line.joins(grace.id, helper.id)));
+    let (closed, _) = through_the_board(&core, &mut board, grace.id, "agent_close", json!({"agent": "Helper"}), &[(confirm, ToolResult::text("refused"))]);
+    assert!(closed.1 && core.card("Helper").is_some(), "{closed:?}");
+
+    // What only a board holds goes through the board's own removal, after the question: the
+    // browser wasn't made by Ada.
+    let browser = ElementInfo { id: Uuid::new(), name: "Desktop".into(), kind: "browser".into(), detail: None, worktree: a.worktree.clone(), frame: Rect::new(0.0, 0.0, 700.0, 500.0), organization: None, relay: None, unavailable: None };
+    board.send(BoardRequest::Elements(only(vec![browser.clone()])));
+    board.connect(a.id, browser.id);
+    wait_until("the browser's line", || core.lines().iter().any(|line| line.joins(a.id, browser.id)));
+    let (gone, asked) = through_the_board(&core, &mut board, a.id, "browser_close", json!({}), &[(confirm, ToolResult::text("allowed")), ("board_remove", ToolResult::text("removed"))]);
+    assert_eq!(gone, ("Removed “Desktop” (browser).".to_string(), false));
+    assert_eq!(asked[1], json!({"ids": [browser.id.to_string()]}));
+
+    // No board open: nothing goes.
+    core.call("postit_create", json!({"name": "Four"}), a.id);
+    core.call("postit_create", json!({"name": "Five"}), a.id);
+    board.disconnect();
+    let (closed, failed) = core.call("element_remove", json!({"elements": ["Four", "Five"]}), a.id);
+    assert!(failed && closed == "Nothing was removed. The user confirms removals in the board, which isn't open right now. Ask the user to open it, then try again.", "{closed}");
+    assert_eq!(core.post_its().len(), 2);
+}
+
+/// Lines are drawn freely and removed only when the user allows it, even one the agent drew.
+#[test]
+fn lines_are_removed_only_when_allowed() {
+    let core = std::sync::Arc::new(Core::new());
+    let mut board = Board::open(&core);
+    let (a, grace) = (agent("Ada", &core.folder), agent("Grace", &core.folder));
+    board.add(&[&a, &grace]);
+    board.send(BoardRequest::Elements(only(vec![])));
+    wait_until("the cards", || core.card("Grace").is_some() && core.card("Ada").is_some());
+    core.call("postit_create", json!({"name": "Plan"}), a.id);
+    core.call("element_connect", json!({"a": "Grace", "b": "Plan"}), a.id);
+    assert_eq!(core.lines().len(), 2);
+    let pair = json!({"connections": [{"a": "Grace", "b": "Plan"}]});
+    let confirm = "board_confirm_removal";
+
+    let (refused, asked) = through_the_board(&core, &mut board, a.id, "element_disconnect", pair.clone(), &[(confirm, ToolResult::text("refused"))]);
+    assert!(refused.1);
+    assert_eq!(asked, [json!({"asker": "Ada", "items": [{"kind": "connection", "name": "Grace - Plan"}]})]);
+    assert_eq!(core.lines().len(), 2);
+
+    let (done, _) = through_the_board(&core, &mut board, a.id, "element_disconnect", pair.clone(), &[(confirm, ToolResult::text("allowed"))]);
+    assert_eq!(done, ("Removed the line: Grace - Plan.".to_string(), false));
+    assert_eq!(core.lines().len(), 1);
+    assert_eq!(core.call("element_disconnect", pair, a.id), ("“Grace” and “Plan” aren't connected. Nothing changed.".to_string(), true));
+    assert_eq!(core.call("element_disconnect", json!({"connections": []}), a.id), ("Give `connections`: the lines to remove, each by its two ends `a` and `b`.".to_string(), true));
+}
+
+/// What the board opens for a call and connects to the caller is the caller's own, and `agent_start`
+/// asks the board whether a worktree is one of its projects'.
+#[test]
+fn relayed_opens_are_the_callers_own_and_agents_start_in_other_worktrees() {
+    let core = std::sync::Arc::new(Core::new());
+    let mut board = Board::open(&core);
+    let a = agent("Ada", &core.folder);
+    board.add(&[&a]);
+    board.send(BoardRequest::Elements(only(vec![])));
+    wait_until("the card", || core.card("Ada").is_some());
+
+    // The board adds the simulator and draws its line before it answers.
+    let phone = ElementInfo { id: Uuid::new(), name: "Phone".into(), kind: "simulator".into(), detail: None, worktree: a.worktree.clone(), frame: Rect::new(0.0, 0.0, 300.0, 600.0), organization: None, relay: None, unavailable: None };
+    board.send(BoardRequest::Elements(only(vec![phone.clone()])));
+    board.connect(a.id, phone.id);
+    wait_until("the phone's line", || core.lines().iter().any(|line| line.joins(a.id, phone.id)));
+    let call = {
+        let (core, caller) = (core.clone(), a.id);
+        std::thread::spawn(move || core.call("simulator_open", json!({}), caller))
+    };
+    board.wait("the open call", |events| relayed_calls(events, "simulator_open").0 == 1);
+    let (id, _) = relayed_calls(&board.events, "simulator_open").1.unwrap();
+    board.send(BoardRequest::ToolResult { call: id, result: WireToolResult::new(&ToolResult::text("opened")) });
+    assert_eq!(call.join().unwrap(), ("opened".to_string(), false));
+    // Already there before the call: not the caller's. A new one is.
+    let tablet = ElementInfo { id: Uuid::new(), name: "Tablet".into(), ..phone.clone() };
+    let call = {
+        let (core, caller) = (core.clone(), a.id);
+        std::thread::spawn(move || core.call("simulator_open", json!({}), caller))
+    };
+    board.wait("the second open call", |events| relayed_calls(events, "simulator_open").0 == 2);
+    board.send(BoardRequest::Elements(only(vec![phone.clone(), tablet.clone()])));
+    board.connect(a.id, tablet.id);
+    wait_until("the tablet's line", || core.lines().iter().any(|line| line.joins(a.id, tablet.id)));
+    let (id, _) = relayed_calls(&board.events, "simulator_open").1.unwrap();
+    board.send(BoardRequest::ToolResult { call: id, result: WireToolResult::new(&ToolResult::text("opened")) });
+    call.join().unwrap();
+    let (listed, _) = core.call("list_peers", json!({}), a.id);
+    let line_of = |name: &str| listed.lines().find(|line| line.contains(&format!("“{name}”"))).unwrap_or_default().to_string();
+    assert!(line_of("Tablet").contains("made by: you") && line_of("Phone").contains("made by: the user"), "{listed}");
+
+    // Another worktree: the board is asked first, and says no or yes.
+    let other = core.folder.join("other").to_string_lossy().into_owned();
+    let (refused, asked) = through_the_board(&core, &mut board, a.id, "agent_start", json!({"agent": "echo", "worktree": other}), &[("worktree_resolve", ToolResult::error("That isn't one of your worktrees."))]);
+    assert_eq!(refused, ("That isn't one of your worktrees.".to_string(), true));
+    assert_eq!(asked, [json!({"path": other})]);
+    assert_eq!(core.cards().len(), 1);
+    let (started, _) = through_the_board(&core, &mut board, a.id, "agent_start", json!({"agent": "echo", "name": "Far", "worktree": other}), &[("worktree_resolve", ToolResult::text("ok"))]);
+    assert_eq!(started, (format!("Started agent “Far” in {other}, connected to you. Tell it what to do with send_message."), false));
+    assert_eq!(core.card("Far").unwrap().worktree, other);
+    // Its own worktree needs no question.
+    let (near, _) = core.call("agent_start", json!({"agent": "echo", "name": "Near", "worktree": a.worktree}), a.id);
+    assert!(near.starts_with("Started agent “Near”, connected to you."), "{near}");
+    assert_eq!(relayed_calls(&board.events, "worktree_resolve").0, 2);
+
+    // No board: the question says so.
+    board.disconnect();
+    let (closed, failed) = core.call("agent_start", json!({"agent": "echo", "worktree": other}), a.id);
+    assert!(failed && closed == "Projects live in the board, which isn't open right now. Ask the user to open it, then try again.", "{closed}");
 }

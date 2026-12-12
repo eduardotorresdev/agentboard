@@ -9,6 +9,7 @@
 // (H.264 Annex B, base64) for each frame while `stream {card, on}` has a card stream on.
 //
 // The method names say nothing about iOS, so another platform's backend can speak them.
+import AgentRuntime
 import AppKit
 import CoreImage
 import QuartzCore

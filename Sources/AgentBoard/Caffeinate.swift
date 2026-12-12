@@ -1,13 +1,19 @@
 import Foundation
 import IOKit.pwr_mgt
 import Observation
+import notify
 
 /// Keeps the Mac awake (no idle sleep of system or display) while on, like `caffeinate -di`.
 /// The choice survives relaunches; the power assertion dies with the process.
+/// The phone switches it from afar: it writes the default, then posts `changed` (notifyutil -p),
+/// and the board reads the default again.
 @MainActor @Observable
 final class Caffeinate {
     static let shared = Caffeinate()
     private static let key = "caffeinate.isOn"
+    /// The Darwin notification another process posts after writing `key`.
+    static let changed = "dev.agentboard.caffeinate"
+    @ObservationIgnored private var token: Int32 = 0
 
     @ObservationIgnored private var assertion: IOPMAssertionID = 0
 
@@ -21,6 +27,12 @@ final class Caffeinate {
     private init() {
         isOn = AppDefaults.shared.bool(forKey: Self.key)
         apply()
+        notify_register_dispatch(Self.changed, &token, .main) { _ in
+            MainActor.assumeIsolated {
+                let isOn = AppDefaults.shared.bool(forKey: Self.key)
+                if isOn != self.isOn { self.isOn = isOn }
+            }
+        }
     }
 
     private func apply() {

@@ -12,10 +12,9 @@ struct PhoneApp: App {
             Group {
                 if account.token == nil { SignInView(account: account) } else { BrowseView(account: account) }
             }
-            .scaleEffect(launched ? 1 : 0.97)
-            .overlay { Theme.window.ignoresSafeArea().opacity(launched ? 0 : 1).allowsHitTesting(false) }
+            .scaleEffect(launched ? 1 : 0.94)
+            .overlay { if !launched { SplashView(done: $launched).transition(.opacity) } }
             .background(Theme.window)
-            .onAppear { withAnimation(.smooth(duration: 0.45)) { launched = true } }
             .preferredColorScheme(.dark)
             #if DEBUG
             .onAppear { account.logKey() }
@@ -187,6 +186,16 @@ struct Fingerprint: View {
         link(id: worktree.host)?.needsYou.filter { $0.card.worktree == worktree.path }.count ?? 0
     }
 
+    /// The most pressing of an organization's agents, as the Mac switcher's dot: waiting for the
+    /// user outranks crashed; nil when neither.
+    func attention(in group: OrganizationGroup) -> CardStatus? {
+        (group.projects.flatMap(\.worktrees) + group.workspaces).compactMap { worktree -> CardStatus? in
+            guard let link = link(id: worktree.host) else { return nil }
+            return link.cards.filter { $0.worktree == worktree.path && $0.runner == nil }.map(link.status(of:))
+                .filter { $0 == .waiting || $0 == .crashed }.max()
+        }.max()
+    }
+
     /// Every agent in Needs you now, on any host: in its terminal or on a decision.
     var waitingAgents: [(link: HostLink, card: Card)] {
         links.values.flatMap { link in
@@ -261,6 +270,12 @@ struct BrowseView: View {
     /// Only the newest load lands: an older one finishing late would put back what it saw.
     @State private var loads = 0
     @State private var banner: (card: Card, link: HostLink, more: Int)?
+    @State private var makingWorkspace = false
+    /// The organization being named: a new one (nil id) or one being renamed.
+    @State private var naming: (id: UUID?, name: String)?
+    @State private var organizationError: String?
+    @State private var workspaceError: String?
+    @State private var query = ""
     @Environment(\.scenePhase) private var scenePhase
 
     init(account: Account) {
@@ -279,11 +294,29 @@ struct BrowseView: View {
         NavigationStack(path: $path) {
             VStack(spacing: 0) {
                 // As the Mac's bar: every organization's avatar, even when there is only one.
-                if !groups.isEmpty { chips }
+                if !groups.isEmpty {
+                    chips
+                        .alert(naming?.id == nil ? "New organization" : "Rename organization",
+                               isPresented: Binding(get: { naming != nil }, set: { if !$0 { naming = nil } })) {
+                            TextField("Name", text: Binding(get: { naming?.name ?? "" }, set: { naming?.name = $0 }))
+                            Button("Cancel", role: .cancel) { naming = nil }
+                            Button(naming?.id == nil ? "Create" : "Save") {
+                                guard let naming, OrganizationEdit.clean(naming.name) != nil else { return }
+                                Task { await saveOrganization(naming.id, name: naming.name) }
+                            }
+                        } message: {
+                            Text(naming?.id == nil ? "Its agents get their own sign-ins, apart from your other organizations." : "")
+                        }
+                    if let organizationError {
+                        Text(organizationError).font(Theme.Font.caption).foregroundStyle(Theme.danger).padding(.horizontal, 16)
+                    }
+                }
                 if let error = hosts.error {
                     Text(error).font(Theme.Font.caption).foregroundStyle(Theme.danger).padding(.horizontal, 16).frame(maxWidth: .infinity, alignment: .leading)
                 }
-                if groups.isEmpty {
+                if !query.trimmingCharacters(in: .whitespaces).isEmpty, let current {
+                    SearchResults(results: SearchIndex.results(SearchEntry.all(in: current, hosts: hosts), query: query))
+                } else if groups.isEmpty {
                     ScrollView {
                         Group {
                             if hosts.loaded {
@@ -310,6 +343,7 @@ struct BrowseView: View {
             .background(Theme.canvas)
             // No large title: the selected organization chip already says where you are.
             .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Agents, cards, worktrees")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     NavigationLink(value: Route.hosts) { Image(systemName: "desktopcomputer") }.accessibilityLabel("Compute")
@@ -384,6 +418,27 @@ struct BrowseView: View {
         }
     }
 
+    /// A connected Mac: where organizations are made and renamed.
+    private var organizationMaker: HostLink? {
+        hosts.list.lazy.filter { $0.online && $0.isMac }.compactMap { hosts.link(id: $0.id) }.first { $0.phase == .connected }
+    }
+
+    private func saveOrganization(_ id: UUID?, name: String) async {
+        guard let link = organizationMaker else { return }
+        let id = id ?? UUID()
+        // A new one takes the next palette color, as on the Mac.
+        let color = groups.first { $0.organization.id == id }?.organization.color ?? groups.count % Avatar.palette.count
+        guard await OrganizationEdit.save(id, name: name, color: color, on: link) else {
+            withAnimation(.smooth) { organizationError = "Couldn't save the organization on \(link.host.name)." }
+            return
+        }
+        organizationError = nil
+        // The Mac writes its catalog after it reloads: look again once it has.
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        await browse()
+        if groups.contains(where: { $0.organization.id == id }) { withAnimation(.snappy) { selected = id.uuidString } }
+    }
+
     private var chips: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
@@ -393,6 +448,16 @@ struct BrowseView: View {
                         Button { withAnimation(.snappy) { selected = group.id } } label: {
                             HStack(spacing: 8) {
                                 Avatar(organization: group.organization, size: 28)
+                                    .overlay(alignment: .topTrailing) {
+                                        // Another organization with an agent waiting or crashed, as the Mac's switcher.
+                                        if !on, let status = hosts.attention(in: group), let mark = status.pill?.fill {
+                                            Circle().fill(mark).frame(width: 9, height: 9)
+                                                .padding(2).background(Theme.surface, in: .circle)
+                                                .offset(x: 4, y: -4)
+                                                .transition(.scale.combined(with: .opacity))
+                                                .accessibilityLabel(status.label)
+                                        }
+                                    }
                                 Text(group.organization.name).font(Theme.Font.label).foregroundStyle(on ? Theme.deep : Theme.ink)
                             }
                             .padding(.leading, 6).padding(.trailing, 12).padding(.vertical, 6)
@@ -400,7 +465,21 @@ struct BrowseView: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityAddTraits(on ? .isSelected : [])
+                        .contextMenu {
+                            if organizationMaker != nil, let id = group.organization.id {
+                                Button { naming = (id, group.organization.name) } label: { Label("Rename", systemImage: "pencil") }
+                            }
+                        }
                         .id(group.id)
+                    }
+                    if organizationMaker != nil {
+                        Button { naming = (nil, "") } label: {
+                            Image(systemName: "plus").font(Theme.Font.label).foregroundStyle(Theme.ink)
+                                .frame(width: 40, height: 40)
+                                .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("New organization")
                     }
                 }
                 .padding(.horizontal, 16)
@@ -415,19 +494,78 @@ struct BrowseView: View {
 
     @ViewBuilder private func projects(of group: OrganizationGroup) -> some View {
         VStack(alignment: .leading, spacing: 10) {
+            HomeHeader(group: group, hosts: hosts).padding(.bottom, 14)
             Text("PROJECTS").font(Theme.Font.eyebrow).tracking(Theme.Font.eyebrowTracking).foregroundStyle(Theme.inkMuted)
             ForEach(group.projects) { project in
                 let waiting = project.worktrees.reduce(0) { $0 + hosts.waiting(in: $1) }
                 NavigationLink(value: project) {
-                    ListRow(title: project.name, detail: project.worktrees.count == 1 ? "1 worktree" : "\(project.worktrees.count) worktrees",
+                    ListRow(title: project.name, detail: project.workspaces.count == 1 ? "1 workspace" : "\(project.workspaces.count) workspaces",
                             state: waiting == 0 ? nil : ("\(waiting) waiting for you", Theme.you), tile: true)
                 }
             }
             if group.projects.isEmpty {
-                Text("No worktrees in this organization on your hosts yet.").font(Theme.Font.body).foregroundStyle(Theme.inkMuted)
+                Text("No projects in this organization on your hosts yet.").font(Theme.Font.body).foregroundStyle(Theme.inkMuted)
             }
+            workspaces(of: group).padding(.top, 14)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// The organization's workspaces of no project, and making a new one, as the Mac's sidebar.
+    @ViewBuilder private func workspaces(of group: OrganizationGroup) -> some View {
+        let maker = hosts.list.first { $0.online && $0.isMac && hosts.link(id: $0.id)?.phase == .connected }
+        if !group.workspaces.isEmpty || maker != nil {
+            HStack {
+                Text("WORKSPACES").font(Theme.Font.eyebrow).tracking(Theme.Font.eyebrowTracking).foregroundStyle(Theme.inkMuted)
+                Spacer()
+                if let maker, let link = hosts.link(id: maker.id) {
+                    Button {
+                        Task { await makeWorkspace(on: link, in: group.organization.id ?? OrganizationHome.defaultID) }
+                    } label: {
+                        Label("New workspace", systemImage: LooseWorkspace.symbol).font(Theme.Font.label)
+                    }
+                    .buttonStyle(SolidButton(fill: Theme.surfaceDeep, text: Theme.ink))
+                    .disabled(makingWorkspace)
+                    .accessibilityHint("A folder of its own, outside any project, with no git: agents set it up as they need.")
+                }
+            }
+            ForEach(group.workspaces) { worktree in
+                let waiting = hosts.waiting(in: worktree)
+                NavigationLink(value: worktree) {
+                    HStack(spacing: 12) {
+                        Image(systemName: LooseWorkspace.symbol)
+                            .font(Theme.Font.caption.weight(.bold)).foregroundStyle(Theme.onDeep)
+                            .frame(width: ProjectTile.size, height: ProjectTile.size)
+                            .background(Theme.deep, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(worktree.title).font(Theme.Font.title).foregroundStyle(Theme.ink)
+                            if waiting > 0 { Text("\(waiting) waiting for you").font(Theme.Font.caption).foregroundStyle(Theme.you) }
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right").font(Theme.Font.label).foregroundStyle(Theme.inkMuted)
+                    }
+                    .padding(14)
+                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+                }
+            }
+            if let workspaceError {
+                Text(workspaceError).font(Theme.Font.caption).foregroundStyle(Theme.danger)
+            }
+        }
+    }
+
+    private func makeWorkspace(on link: HostLink, in organization: UUID) async {
+        makingWorkspace = true
+        defer { makingWorkspace = false }
+        guard let folder = await LooseWorkspace.make(on: link, organization: organization) else {
+            withAnimation(.smooth) { workspaceError = "Couldn't make the workspace on \(link.host.name)." }
+            return
+        }
+        workspaceError = nil
+        let worktree = Worktree(path: folder, organization: organization, host: link.host.id.lowercased())
+        path.append(worktree)
+        await browse()
     }
 
     private func reload() async {
@@ -494,17 +632,40 @@ struct Avatar: View {
 struct ProjectView: View {
     let project: OrganizationGroup.Project
     let hosts: Hosts
+    @State private var removed: Set<String> = []
+    @State private var busy: Set<String> = []
+    @State private var pendingRemoval: PendingRemoval?
+    @State private var problem: String?
+    @State private var templates: [CanvasTemplate] = []
+
+    /// A worktree with work that removing it would lose, and how much.
+    struct PendingRemoval: Identifiable {
+        let worktree: Worktree
+        let changed: Int
+        let unpushed: Int
+        var id: String { worktree.id }
+        var warning: String {
+            [changed > 0 ? "\(changed) changed file\(changed == 1 ? "" : "s")" : nil,
+             unpushed > 0 ? "\(unpushed) commit\(unpushed == 1 ? "" : "s") not pushed" : nil]
+                .compactMap { $0 }.joined(separator: " and ") + " would be lost."
+        }
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
-                Text("WORKTREES").font(Theme.Font.eyebrow).tracking(Theme.Font.eyebrowTracking).foregroundStyle(Theme.inkMuted)
-                ForEach(project.worktrees) { worktree in
+                Text("WORKSPACES").font(Theme.Font.eyebrow).tracking(Theme.Font.eyebrowTracking).foregroundStyle(Theme.inkMuted)
+                if let problem { Text(problem).font(Theme.Font.caption).foregroundStyle(Theme.danger) }
+                ForEach(project.workspaces.filter { !removed.contains($0.id) }) { worktree in
                     let link = hosts.link(id: worktree.host)
-                    let state = link.map { hosts.state($0.host) } ?? ("Offline", Theme.inkMuted)
+                    let state = busy.contains(worktree.id) ? ("Working…", Theme.accentText) : link.map { hosts.state($0.host) } ?? ("Offline", Theme.inkMuted)
                     let row = ListRow(title: worktree.title, detail: link?.host.name, state: state)
                     switch hosts.phase(link) {
-                    case .connected: NavigationLink(value: worktree) { row }
+                    case .connected:
+                        if let link {
+                            NavigationLink(value: worktree) { row }
+                                .contextMenu { actions(worktree, on: link) }
+                        }
                     // Opens the host's screen, which says how to trust this phone.
                     case .pending: if let link { NavigationLink(value: link.host) { row } }
                     default: row.opacity(0.6)
@@ -516,6 +677,90 @@ struct ProjectView: View {
         .background(Theme.canvas)
         .navigationTitle(project.name)
         .navigationBarTitleDisplayMode(.inline)
+        .task {
+            // The Mac keeps a project's templates under its own checkout's path.
+            guard let main = project.worktrees.first(where: \.isMain), let link = hosts.link(id: main.host), link.phase == .connected else { return }
+            templates = await CanvasTemplate.list(project: main.path, on: link)
+        }
+        .confirmationDialog(pendingRemoval.map { "Remove \($0.worktree.title)?" } ?? "",
+                            isPresented: Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }),
+                            titleVisibility: .visible, presenting: pendingRemoval) { removal in
+            Button("Commit and Push") { commitPushAndRemove(removal.worktree) }
+            Button("Remove", role: .destructive) { remove(removal.worktree, force: true) }
+            Button("Cancel", role: .cancel) {}
+        } message: { removal in
+            Text(removal.warning)
+        }
+    }
+
+    /// As the Mac's sidebar menu: pull the branch, or remove the worktree (the project's own
+    /// checkout stays).
+    @ViewBuilder private func actions(_ worktree: Worktree, on link: HostLink) -> some View {
+        Button { run(worktree) { _ = try await link.ask("git.pull", ["worktree": worktree.path]) } } label: {
+            Label("Pull", systemImage: "arrow.down.circle")
+        }
+        if !templates.isEmpty {
+            Menu {
+                ForEach(templates) { template in
+                    Button { template.apply(to: worktree.path, organization: worktree.organization, on: link) } label: {
+                        Text(template.title)
+                        Text(template.summary)
+                    }
+                }
+            } label: { Label("Lay Out Template", systemImage: "square.grid.2x2") }
+        }
+        if !worktree.isMain, repository(of: worktree) != nil {
+            Button(role: .destructive) { requestRemoval(of: worktree, on: link) } label: {
+                Label("Remove Workspace", systemImage: "trash")
+            }
+        }
+    }
+
+    /// The project's own checkout on the worktree's host: where git removes it from.
+    private func repository(of worktree: Worktree) -> String? {
+        project.worktrees.first { $0.isMain && $0.host == worktree.host }?.path
+    }
+
+    /// Removes right away when nothing would be lost; otherwise asks first.
+    private func requestRemoval(of worktree: Worktree, on link: HostLink) {
+        run(worktree) {
+            let work = try await link.ask("worktree.pendingWork", ["worktree": worktree.path])
+            let changed = work["changedFiles"] as? Int ?? 0, unpushed = work["unpushedCommits"] as? Int ?? 0
+            if changed == 0 && unpushed == 0 {
+                try await removeNow(worktree, on: link, force: false)
+            } else {
+                pendingRemoval = PendingRemoval(worktree: worktree, changed: changed, unpushed: unpushed)
+            }
+        }
+    }
+
+    private func remove(_ worktree: Worktree, force: Bool) {
+        guard let link = hosts.link(id: worktree.host) else { return }
+        run(worktree) { try await removeNow(worktree, on: link, force: force) }
+    }
+
+    private func commitPushAndRemove(_ worktree: Worktree) {
+        guard let link = hosts.link(id: worktree.host) else { return }
+        run(worktree) {
+            _ = try await link.ask("git.commitAndPush", ["worktree": worktree.path, "message": "Save work before removing the worktree"])
+            try await removeNow(worktree, on: link, force: false)
+        }
+    }
+
+    private func removeNow(_ worktree: Worktree, on link: HostLink, force: Bool) async throws {
+        guard let repository = repository(of: worktree) else { return }
+        _ = try await link.ask("worktree.remove", ["project": repository, "worktree": worktree.path, "force": force])
+        withAnimation(.smooth) { _ = removed.insert(worktree.id) }
+    }
+
+    /// Runs `work` for `worktree`, its row saying so meanwhile; git's own words show when it fails.
+    private func run(_ worktree: Worktree, _ work: @escaping () async throws -> Void) {
+        problem = nil
+        busy.insert(worktree.id)
+        Task {
+            do { try await work() } catch { problem = error.localizedDescription }
+            busy.remove(worktree.id)
+        }
     }
 }
 
@@ -573,6 +818,54 @@ struct ListRow: View {
     }
 }
 
+/// The computers asking to use a host, and the others it trusts, as the Mac's host dialog: each
+/// approved or forgotten with a second tap.
+struct Computers: View {
+    let account: Account
+    let link: HostLink
+    @State private var boards: HostBoards?
+    @State private var confirming: String?
+
+    var body: some View {
+        if let boards, !(boards.pending.isEmpty && boards.trusted.allSatisfy { $0.key == account.publicKeyBase64 }) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("COMPUTERS").font(Theme.Font.eyebrow).tracking(Theme.Font.eyebrowTracking).foregroundStyle(Theme.inkMuted)
+                ForEach(boards.pending) { board in
+                    row(board, caption: "Wants to use \(link.host.name). The same fingerprint shows on that computer, under Compute.",
+                        action: "Approve", prominent: true)
+                }
+                ForEach(boards.trusted.filter { $0.key != account.publicKeyBase64 }) { board in
+                    row(board, caption: "Stops reaching \(link.host.name) until approved again.", action: "Forget", prominent: false)
+                }
+            }
+        }
+        Color.clear.frame(height: 0).task(id: "\(link.host.id)-\(link.phase)") {
+            if link.phase == .connected { boards = await link.listBoards(account: account) }
+        }
+    }
+
+    private func row(_ board: HostBoards.Board, caption: String, action: String, prominent: Bool) -> some View {
+        let id = action + board.key
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(board.name.isEmpty ? "Unnamed computer" : board.name).font(Theme.Font.title).foregroundStyle(Theme.ink)
+            Text(board.fingerprint).font(Theme.Font.mono).foregroundStyle(Theme.deep).textSelection(.enabled)
+            Text(caption).font(Theme.Font.caption).foregroundStyle(Theme.inkMuted)
+            Button(confirming == id ? "\(action)? Tap again" : action) {
+                guard confirming == id else { return withAnimation(.snappy) { confirming = id } }
+                confirming = nil
+                Task {
+                    _ = await link.changeBoard(board.key, forget: !prominent, account: account)
+                    boards = await link.listBoards(account: account)
+                }
+            }
+            .buttonStyle(prominent ? SolidButton() : SolidButton(fill: Theme.surfaceDeep, text: Theme.ink))
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+    }
+}
+
 /// A host's worktrees, and Needs you first.
 struct WorktreesView: View {
     let account: Account
@@ -625,12 +918,17 @@ struct WorktreesView: View {
                             }
                         }
                     }
+                    if busy, let line = link.makingLine {
+                        Text(line).font(Theme.Font.caption.monospaced()).foregroundStyle(Theme.inkMuted).lineLimit(1).truncationMode(.middle)
+                    }
                     Text("WORKTREES").font(Theme.Font.eyebrow).tracking(Theme.Font.eyebrowTracking).foregroundStyle(Theme.inkMuted).padding(.top, 8)
                     ForEach(worktrees) { worktree in
                         NavigationLink(value: worktree) {
                             ListRow(title: worktree.title, detail: worktree.project)
                         }
                     }
+                    Computers(account: account, link: link).padding(.top, 14)
+                    HostSkillsSync(link: link).padding(.top, 14)
                 }
             }
             .padding(16)

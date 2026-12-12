@@ -12,22 +12,21 @@ enum PostItControl: Equatable {
 /// Where everything in a post-it sits, in the card's own coordinates: shared by the layer that
 /// draws it and the board that hit-tests it.
 struct PostItCardLayout {
-    let title: CGRect
     let close: CGRect
     /// Where the text shows; it scrolls inside.
     let content: CGRect
 
-    static let titleFont = CardFrame.titleFont
     static let placeholderFont = NSFont.systemFont(ofSize: Theme.Font.labelSize)
 
     init(size: CGSize) {
         let bounds = CGRect(origin: .zero, size: size)
-        let mid = CardMetrics.titleHeight / 2
+        // No title bar: the close button floats over the note's top-right corner, and the text
+        // starts below it so it is never covered.
         close = CardMetrics.close(of: bounds)
-        title = CGRect(x: CardFrame.titleX, y: mid - 10, width: max(0, close.minX - CardFrame.titleX - 8), height: 20)
-        content = CGRect(x: CardMetrics.inset + 4, y: CardMetrics.titleHeight + 4,
-                         width: max(0, size.width - CardMetrics.inset * 2 - 8),
-                         height: max(0, size.height - CardMetrics.titleHeight - CardMetrics.inset - 8))
+        let pad = CardMetrics.inset + 4
+        let top = close.maxY + 4
+        content = CGRect(x: pad, y: top, width: max(0, size.width - pad * 2),
+                         height: max(0, size.height - top - pad))
     }
 
     func control(at point: CGPoint, zoom: CGFloat = 1) -> PostItControl? {
@@ -44,7 +43,6 @@ struct PostItCardLayout {
 /// One post-it: chrome as Core Animation layers like the other cards, and the text drawn into
 /// one layer that is redrawn only when what it shows changes.
 final class PostItCardLayer: CALayer {
-    private let bar = CardTitleBar()
     private var focused = false
     private let closeHover = CALayer()
     private let closeGlyph = CATextLayer()
@@ -55,9 +53,10 @@ final class PostItCardLayer: CALayer {
 
     override init() {
         super.init()
+        cornerCurve = .continuous
         text.masksToBounds = true
         text.needsDisplayOnBoundsChange = true
-        [bar, closeHover, closeGlyph, text].forEach(addSublayer)
+        [closeHover, closeGlyph, text].forEach(addSublayer)
         CardFrame.reveal([closeGlyph], visible: false)
         for handle in handles {
             handle.bounds = CGRect(x: 0, y: 0, width: CardMetrics.handleSize, height: CardMetrics.handleSize)
@@ -88,9 +87,8 @@ final class PostItCardLayer: CALayer {
         self.frame = frame
         self.focused = focused
         CardFrame.style(self, focused: focused)
+        backgroundColor = BoardPalette.rgb(BoardPalette.postIt)
 
-        bar.update(size: bounds.size, icon: .symbol("note.text", color: Theme.Hex.inkMuted), status: nil, title: record.name, detail: nil, focused: focused,
-                   reserve: bounds.width - layout.title.maxX, fill: BoardPalette.rgb(BoardPalette.postIt), scale: scale)
         CardFrame.closeButton(closeHover, closeGlyph, in: layout.close, hovered: hovered == .close, scale: scale)
 
         text.frame = layout.content
@@ -120,6 +118,7 @@ final class PostItCardLayer: CALayer {
         }
         // A line's target lights up with the highlighted ring, like focus.
         CardFrame.style(self, focused: focused || linkTarget)
+        backgroundColor = BoardPalette.rgb(BoardPalette.postIt)
         CardFrame.reveal([closeGlyph], visible: visible || focused)
     }
 

@@ -94,6 +94,9 @@ pub fn status() -> Result<(), String> {
     let config = Config::load(&folder)?;
     println!("Account: {}", config.login.as_deref().filter(|_| config.token.is_some()).unwrap_or("not signed in (run `agentboard login`)"));
     println!("Host:    {} ({})", config.name, config.id);
+    // Written beside the binary by `agentboard update`.
+    let version = std::env::current_exe().ok().and_then(|exe| std::fs::read_to_string(exe.with_file_name("agentboard.version")).ok());
+    println!("Version: {}", version.as_deref().map_or("unknown (installed by hand)", str::trim));
     // What a board shows before it trusts a changed identity: the same ten bytes, to compare.
     if let Ok(identity) = config.identity() {
         println!("Identity: {}", crate::boards::fingerprint(identity.verifying_key().as_bytes()));

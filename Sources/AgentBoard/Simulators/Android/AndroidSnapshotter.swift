@@ -26,7 +26,7 @@ struct AndroidElement: Sendable, Equatable {
 final class AndroidSnapshotter: @unchecked Sendable {
     /// The bundled dex, and names that change with it: a dumper left running from an older
     /// build is never asked.
-    static let dex = Bundle.module.url(forResource: "ui-dumper", withExtension: "dex").flatMap { try? Data(contentsOf: $0) }
+    static let dex = Bundle.resources.url(forResource: "ui-dumper", withExtension: "dex").flatMap { try? Data(contentsOf: $0) }
     static let dexHash = dex.map { SHA256.hash(data: $0).prefix(4).map { String(format: "%02x", $0) }.joined() } ?? "none"
     static let dumperPath = "/data/local/tmp/agentboard-ui-dumper-\(dexHash).dex"
     static let socket = "agentboard-ui-\(dexHash)"

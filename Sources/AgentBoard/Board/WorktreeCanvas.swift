@@ -20,11 +20,22 @@ struct WorktreeCanvas: View {
     var place = ProjectStore.Place(worktree: "")
     /// The project's templates, read again when the project changes and when they are opened or changed.
     @State private var templates: [CanvasTemplate] = []
+    /// The stores of the hosts opened here: each keeps its board built, for `hiddenBoardsTTL`
+    /// after the last switch between hosts.
+    @State private var opened: [AgentStore] = []
+    private static let hiddenBoardsTTL: Duration = .seconds(30 * 60)
+
+    /// One board per host opened, only `agents`' on show: going back to a host doesn't build
+    /// its cards again.
+    private var boards: [AgentStore] { opened.contains { $0 === agents } ? opened : opened + [agents] }
 
     var body: some View {
         ZStack(alignment: .bottom) {
             SkyCanvas()
-            Board(store: agents, browsers: browsers, simulators: simulators, fileTrees: fileTrees, chats: chats, worktree: worktree.path, place: place, controller: board)
+            ForEach(boards, id: \.host?.id) { store in
+                Board(store: store, browsers: browsers, simulators: simulators, fileTrees: fileTrees, chats: chats, worktree: worktree.path, place: place, controller: board,
+                      isActive: store === agents)
+            }
             if let notice {
                 EmptyCanvas(symbol: "exclamationmark.triangle", title: L("Your agents can't be shown"), message: notice) { EmptyView() }
                     .padding(.leading, board.leadingInset)
@@ -49,8 +60,8 @@ struct WorktreeCanvas: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 // Narrow windows scroll the tools: nothing overlaps.
                 ViewThatFits(in: .horizontal) {
-                    CanvasToolbar(board: board, hasFiles: title == nil, onHost: worktree.host != nil)
-                    ScrollView(.horizontal, showsIndicators: false) { CanvasToolbar(board: board, hasFiles: title == nil, onHost: worktree.host != nil) }
+                    CanvasToolbar(board: board, hasFiles: title == nil, onHost: worktree.host != nil, hostName: agents.host?.name)
+                    ScrollView(.horizontal, showsIndicators: false) { CanvasToolbar(board: board, hasFiles: title == nil, onHost: worktree.host != nil, hostName: agents.host?.name) }
                 }
                 .layoutPriority(1)
                 VStack(alignment: .trailing, spacing: 8) {
@@ -111,6 +122,13 @@ struct WorktreeCanvas: View {
         .animation(.snappy(duration: 0.32), value: board.leadingInset)
         .clipped()
         .task(id: project) { reloadTemplates() }
+        // Starts again at every switch between hosts; left alone, the hidden boards go and
+        // their hosts' are built again when opened.
+        .task(id: ObjectIdentifier(agents)) {
+            if !opened.contains(where: { $0 === agents }) { opened.append(agents) }
+            guard (try? await Task.sleep(for: Self.hiddenBoardsTTL)) != nil else { return }
+            opened.removeAll { $0 !== agents }
+        }
         .sheet(item: Binding(get: { board.deviceRequest }, set: { board.deviceRequest = $0 })) { request in
             let current: BrowserDevice? = if case .browser(let id) = request.target { browsers.record(id)?.device } else { nil }
             BrowserDeviceDialog(browsers: browsers, initial: current ?? .desktop, isNew: request.target == .new) { device in
@@ -123,7 +141,7 @@ struct WorktreeCanvas: View {
             }
         }
         .sheet(isPresented: Binding(get: { board.addingEventSource }, set: { board.addingEventSource = $0 })) {
-            EventSourceDialog { board.addEventSource(named: $0) }
+            EventSourceDialog(onHost: worktree.host != nil, hostName: agents.host?.name) { board.addEventSource(named: $0) }
         }
         .sheet(item: Binding(get: { board.importRequest }, set: { board.importRequest = $0 })) { request in
             let profile: UUID = if case .browser(let id) = request.target { browsers.record(id)?.profile ?? BrowserProfile.defaultID } else { BrowserProfile.defaultID }
@@ -160,6 +178,8 @@ private struct CanvasToolbar: View {
     var hasFiles = true
     /// On a host's worktree: iOS Simulators run on this Mac only, so only Android is offered.
     var onHost = false
+    /// The host's name, when known: an event source's webhook listens there, not on this Mac.
+    var hostName: String?
 
     var body: some View {
         HStack(spacing: 2) {
@@ -195,7 +215,7 @@ private struct CanvasToolbar: View {
                 .buttonStyle(ToolbarButtonStyle(icon: true))
                 .fixedSize()
                 .accessibilityLabel(L("Add event source"))
-                .help(L("A local webhook: programs on this Mac post events to it, and its channels wake the agents you draw lines to."))
+                .help(eventSourceHelp)
             Button { board.addChat() } label: { Image(systemName: "bubble.left.and.bubble.right") }
                 .buttonStyle(ToolbarButtonStyle(icon: true))
                 .fixedSize()
@@ -212,6 +232,12 @@ private struct CanvasToolbar: View {
         .font(.system(size: 18, weight: .medium))
         .padding(5)
         .modifier(CanvasPill())
+    }
+
+    private var eventSourceHelp: String {
+        guard onHost else { return L("A local webhook: programs on this Mac post events to it, and its channels wake the agents you draw lines to.") }
+        guard let hostName else { return L("A local webhook on the host: programs running on the host post events to it, and its channels wake the agents you draw lines to.") }
+        return String(format: L("A local webhook on %@: programs running on %@ post events to it, and its channels wake the agents you draw lines to."), hostName, hostName)
     }
 
     /// An iOS Simulator or an Android emulator; a host's worktree only runs Android.
@@ -248,7 +274,7 @@ private struct CanvasToolbar: View {
             Divider()
             Button { board.editDevice(.new) } label: {
                 Text(L("Custom…"))
-                Text(L("Choose the size, density, touch, and user agent."))
+                Text(L("Choose the size and user agent."))
             }
             Divider()
             Button { board.importData(into: .new) } label: {

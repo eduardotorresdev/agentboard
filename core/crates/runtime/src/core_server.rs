@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixListener;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Stdio};
@@ -10,11 +13,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::agent_session::{AgentSession, State};
+use crate::core_handoff::{self, Manifest, RESUME_VARIABLE};
 use crate::core_protocol::{self, CoreEvent, CoreRequest, Data, FrameKind, SessionStatus, Versions};
 use crate::core_resume::{self, Action, Answers, Journal, Liveness, OutputTail, Seen};
 use crate::core_socket::{self, CoreSocket};
 use crate::host_stats::HostSampler;
-use crate::pseudo_terminal::{pipe, FORK_LOCK};
+use crate::pseudo_terminal::{pipe, Released, FORK_LOCK};
 use crate::{data_folder, AgentCatalog, Uuid};
 
 /// What the core does beyond running sessions: the board's cards, the lines between them and
@@ -36,6 +40,13 @@ pub trait CoreService: Sized + 'static {
     }
     /// Every session's status change (`onSessionStatus` in Swift).
     fn session_status(&mut self, _server: &mut CoreServer<Self>, _id: Uuid, _status: &SessionStatus) {}
+    /// The core is about to exec a new binary: what the new core's service gets in `resumed`,
+    /// and the descriptors it keeps (cleared of close-on-exec).
+    fn hand_off(&mut self, _server: &mut CoreServer<Self>) -> (serde_json::Value, Vec<std::os::fd::RawFd>) {
+        (serde_json::Value::Null, Vec::new())
+    }
+    /// The core was exec'd over an old one: what that one's `hand_off` returned.
+    fn resumed(&mut self, _server: &mut CoreServer<Self>, _state: serde_json::Value, _descriptors: Vec<std::os::fd::RawFd>) {}
 }
 
 /// A core that only runs sessions.
@@ -91,8 +102,16 @@ pub struct CoreServer<S: CoreService = ()> {
     timers: Vec<(Instant, Body<S>)>,
     /// Out of here only while one of its methods runs.
     service: Option<S>,
-    /// Closing it ends the thread that accepts boards, and with it the listening socket.
+    /// Closing it ends the thread that accepts boards.
     listener: Option<OwnedFd>,
+    /// The listening socket itself (the accepting thread has a copy), for an exec to pass on.
+    listening: Option<UnixListener>,
+    /// The lock that keeps this core the only one on its socket, for an exec to pass on.
+    pub lock: Option<OwnedFd>,
+    /// This binary as it was when the core started, what an exec runs (a newer build put in its place).
+    executable: Option<PathBuf>,
+    /// What the old core's service handed over, for `run` to give the new one.
+    inherited: Option<(serde_json::Value, Vec<std::os::fd::RawFd>)>,
     sessions: HashMap<Uuid, Arc<Hosted>>,
     /// Sessions being closed, kept until their program has exited.
     closing: HashMap<Uuid, Arc<Hosted>>,
@@ -139,6 +158,10 @@ impl<S: CoreService> CoreServer<S> {
             timers: Vec::new(),
             service: None,
             listener: None,
+            listening: None,
+            lock: None,
+            executable: std::env::current_exe().ok(),
+            inherited: None,
             sessions: HashMap::new(),
             closing: HashMap::new(),
             clients: HashMap::new(),
@@ -176,10 +199,33 @@ impl<S: CoreService> CoreServer<S> {
 
     /// Listens on the socket; boards are served once `run` is called.
     pub fn start(&mut self) -> io::Result<()> {
+        let listener = core_socket::listen(&self.path)?;
+        self.start_on(listener)
+    }
+
+    /// Starts as the core that exec'd into this one left off: its socket, lock, programs and
+    /// service state (handed to the service in `run`).
+    pub fn resume(&mut self, manifest: Manifest) -> io::Result<()> {
+        manifest.descriptors().into_iter().for_each(|fd| core_handoff::inherit(fd, false));
+        // SAFETY: the old core handed these descriptors over to be owned here, each exactly once.
+        let (listener, lock) = unsafe { (UnixListener::from_raw_fd(manifest.listener), manifest.lock.map(|fd| OwnedFd::from_raw_fd(fd))) };
+        self.lock = lock;
+        for session in manifest.sessions {
+            // SAFETY: as above.
+            let released = session.fd.map(|fd| Released { master: unsafe { OwnedFd::from_raw_fd(fd) }, pid: session.pid, input: session.input.0, cgroup: session.cgroup.map(PathBuf::from) });
+            let hosted = self.hosted(session.id, AgentSession::adopt(&session.snapshot.0, session.state, session.exit_code, released));
+            self.sessions.insert(session.id, hosted);
+        }
+        self.inherited = Some((manifest.service, manifest.service_descriptors));
+        self.start_on(listener)
+    }
+
+    fn start_on(&mut self, listening: UnixListener) -> io::Result<()> {
         core_socket::ignore_sigpipe();
         raise_descriptor_limit();
-        let listener = core_socket::listen(&self.path)?;
+        let listener = listening.try_clone()?;
         listener.set_nonblocking(true)?;
+        self.listening = Some(listening);
         let (stopped, stop) = pipe()?;
         let events = self.handle.events.clone();
         std::thread::Builder::new().name("agentboard.accept".into()).spawn(move || loop {
@@ -211,6 +257,9 @@ impl<S: CoreService> CoreServer<S> {
     /// long, or stopped through its handle. The socket file is the caller's to remove.
     pub fn run(mut self, service: S) {
         self.service = Some(service);
+        if let Some((state, descriptors)) = self.inherited.take() {
+            self.with_service(|service, server| service.resumed(server, state, descriptors));
+        }
         while !self.exiting {
             let now = Instant::now();
             let next = self.timers.iter().enumerate().min_by_key(|(_, timer)| timer.0).map(|(index, timer)| (index, timer.0));
@@ -278,6 +327,42 @@ impl<S: CoreService> CoreServer<S> {
     }
 
     // MARK: For the service (on the main loop)
+
+    /// Execs this core's binary (a newer build put in its place) in this same process, handing
+    /// it the boards' socket, the lock, every program and the service's state: no program ends.
+    /// Returns only when that failed, with everything as it was.
+    pub fn exec(&mut self, service: &mut S) -> io::Error {
+        let (Some(executable), Some(listening)) = (self.executable.clone(), self.listening.as_ref()) else {
+            return io::Error::other("not listening");
+        };
+        let listener = listening.as_raw_fd();
+        let (service, service_descriptors) = service.hand_off(self);
+        let mut released = Vec::new();
+        let mut sessions = Vec::new();
+        for (id, hosted) in &self.sessions {
+            let Some(program) = hosted.session.release() else { continue };
+            let snapshot = hosted.session.with_terminal(|terminal| terminal.snapshot());
+            sessions.push(core_handoff::Session { id: *id, pid: program.pid, fd: Some(program.master.as_raw_fd()), exit_code: None, state: hosted.session.state(), snapshot: Data(snapshot), input: Data(program.input.clone()), cgroup: program.cgroup.as_ref().map(|path| path.to_string_lossy().into_owned()) });
+            released.push((hosted.clone(), program));
+        }
+        let manifest = Manifest { version: Manifest::VERSION, lock: self.lock.as_ref().map(|lock| lock.as_raw_fd()), listener, sessions, service, service_descriptors };
+        let path = data_folder::url().join("handoff.json");
+        let error = match serde_json::to_vec(&manifest).map_err(io::Error::other).and_then(|json| std::fs::write(&path, json)) {
+            Ok(()) => {
+                manifest.descriptors().into_iter().for_each(|fd| core_handoff::inherit(fd, true));
+                (self.on_log)(&format!("exec {} with {} programs", executable.display(), released.len()));
+                let error = Command::new(&executable).args(std::env::args_os().skip(1)).env(RESUME_VARIABLE, &path).exec();
+                manifest.descriptors().into_iter().for_each(|fd| core_handoff::inherit(fd, false));
+                error
+            }
+            Err(error) => error,
+        };
+        for (hosted, program) in released {
+            hosted.session.take_back(program);
+        }
+        (self.on_log)(&format!("couldn't exec {}: {error}", executable.display()));
+        error
+    }
 
     pub fn boards(&self) -> Vec<CoreBoard> {
         self.clients.values().cloned().collect()
@@ -362,9 +447,12 @@ impl<S: CoreService> CoreServer<S> {
         let Some(client) = self.clients.get(&key).cloned() else { return };
         if client.detach() {
             let generation = client.generation();
-            self.handle.post_after(self.resume_window, move |_, server| {
+            // A post already holds the service: tell it directly, not through `forget`.
+            self.handle.post_after(self.resume_window, move |service, server| {
                 if client.is_away() && client.generation() == generation {
-                    server.forget(key);
+                    if let Some(client) = server.remove_client(key) {
+                        service.board_disconnected(server, &client);
+                    }
                 }
             });
             return;
@@ -373,12 +461,18 @@ impl<S: CoreService> CoreServer<S> {
     }
 
     fn forget(&mut self, key: u64) {
-        let Some(client) = self.clients.remove(&key) else { return };
+        if let Some(client) = self.remove_client(key) {
+            self.with_service(|service, server| service.board_disconnected(server, &client));
+        }
+    }
+
+    fn remove_client(&mut self, key: u64) -> Option<CoreBoard> {
+        let client = self.clients.remove(&key)?;
         if client.version().is_some() {
             (self.on_log)(&format!("board {} went away", client.number()));
         }
         self.sessions.values().for_each(|hosted| hosted.remove(&client));
-        self.with_service(|service, server| service.board_disconnected(server, &client));
+        Some(client)
     }
 
     fn received(&mut self, kind: FrameKind, payload: Vec<u8>, client: &CoreBoard, key: u64) {
@@ -919,7 +1013,8 @@ impl CoreBoard {
         self.inner.link.lock().unwrap().generation
     }
 
-    fn is_away(&self) -> bool {
+    /// Its connection dropped and it may still resume (protocol 12): events wait in its journal.
+    pub fn is_away(&self) -> bool {
         self.inner.link.lock().unwrap().socket.is_none()
     }
 

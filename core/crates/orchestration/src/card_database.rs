@@ -8,7 +8,9 @@ use serde::Deserialize;
 use connections::{Connection, Rect, Side, Size, Uuid};
 
 use crate::cards::{AgentRecord, RunnerSpec};
+use crate::event_source::EventSourceRecord;
 use crate::image_card::ImageRecord;
+use crate::chat::{ChatMessage, ChatRecord};
 use crate::file_tree::FileTreeRecord;
 use crate::post_it::PostItRecord;
 use crate::sketch::SketchItem;
@@ -102,6 +104,21 @@ impl CardDatabase {
                 width REAL NOT NULL, height REAL NOT NULL,
                 organization TEXT
             );
+            CREATE TABLE IF NOT EXISTS chatcards (
+                id TEXT PRIMARY KEY,
+                data BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS chatmessages (
+                id TEXT PRIMARY KEY,
+                chat TEXT NOT NULL,
+                agent TEXT NOT NULL,
+                time REAL NOT NULL,
+                data BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS eventsources (
+                id TEXT PRIMARY KEY,
+                data BLOB NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS sketches (
                 id TEXT PRIMARY KEY,
                 worktree TEXT NOT NULL,
@@ -126,6 +143,8 @@ impl CardDatabase {
         database.migrate_notes_blocks()?;
         // Videos share the images table; a picture has no duration.
         database.add_columns("images", "duration", "ALTER TABLE images ADD COLUMN duration REAL")?;
+        // A gallery's pictures under the top one, as JSON.
+        database.add_columns("images", "stack", "ALTER TABLE images ADD COLUMN stack TEXT")?;
         database.add_columns("agents", "name", "ALTER TABLE agents ADD COLUMN name TEXT")?;
         // Runner cards: what they run, where, and the agent that started them.
         database.add_columns("agents", "command", "ALTER TABLE agents ADD COLUMN command TEXT; ALTER TABLE agents ADD COLUMN directory TEXT; ALTER TABLE agents ADD COLUMN owner TEXT")?;
@@ -339,9 +358,55 @@ impl CardDatabase {
         self.db.execute("DELETE FROM filetrees WHERE id = ?", [id.to_string()]).map(|_| ())
     }
 
+    /// Chat cards, in the order they were added; each is its JSON.
+    pub fn chats(&self) -> Result<Vec<ChatRecord>> {
+        self.rows("SELECT data FROM chatcards ORDER BY rowid", |row| serde_json::from_str(&text(row, 0)?).ok())
+    }
+
+    pub fn save_chat(&self, chat: &ChatRecord) -> Result<()> {
+        let data = serde_json::to_vec(chat).unwrap_or_default();
+        self.db.execute("INSERT OR REPLACE INTO chatcards (id, data) VALUES (?, ?)", params![chat.id.to_string(), data]).map(|_| ())
+    }
+
+    /// Forgets the chat and its messages.
+    pub fn delete_chat(&self, id: Uuid) -> Result<()> {
+        self.db.execute("DELETE FROM chatmessages WHERE chat = ?", [id.to_string()])?;
+        self.db.execute("DELETE FROM chatcards WHERE id = ?", [id.to_string()]).map(|_| ())
+    }
+
+    /// Every chat's messages, oldest first; each is its JSON.
+    pub fn chat_messages(&self) -> Result<Vec<ChatMessage>> {
+        self.rows("SELECT data FROM chatmessages ORDER BY time, rowid", |row| serde_json::from_str(&text(row, 0)?).ok())
+    }
+
+    /// Keeps a message; one with an id already kept stays as it was.
+    pub fn save_chat_message(&self, message: &ChatMessage) -> Result<()> {
+        let data = serde_json::to_vec(message).unwrap_or_default();
+        self.db
+            .execute(
+                "INSERT OR IGNORE INTO chatmessages (id, chat, agent, time, data) VALUES (?, ?, ?, ?, ?)",
+                params![message.id.to_string(), message.chat.to_string(), message.agent.to_string(), message.time, data],
+            )
+            .map(|_| ())
+    }
+
+    pub fn clear_chat_messages(&self, chat: Uuid, agent: Uuid) -> Result<()> {
+        self.db.execute("DELETE FROM chatmessages WHERE chat = ? AND agent = ?", [chat.to_string(), agent.to_string()]).map(|_| ())
+    }
+
+    /// Event sources, deleted ones included, in the order they were added; each is its JSON.
+    pub fn event_sources(&self) -> Result<Vec<EventSourceRecord>> {
+        self.rows("SELECT data FROM eventsources ORDER BY rowid", |row| serde_json::from_str(&text(row, 0)?).ok())
+    }
+
+    pub fn save_event_source(&self, source: &EventSourceRecord) -> Result<()> {
+        let data = serde_json::to_vec(source).unwrap_or_default();
+        self.db.execute("INSERT OR REPLACE INTO eventsources (id, data) VALUES (?, ?)", params![source.id.to_string(), data]).map(|_| ())
+    }
+
     /// Images, in the order they were added.
     pub fn images(&self) -> Result<Vec<ImageRecord>> {
-        self.rows("SELECT id, worktree, name, x, y, width, height, file, pixel_width, pixel_height, organization, duration FROM images ORDER BY rowid", |row| {
+        self.rows("SELECT id, worktree, name, x, y, width, height, file, pixel_width, pixel_height, organization, duration, stack FROM images ORDER BY rowid", |row| {
             Some(ImageRecord {
                 id: uuid(row, 0)?,
                 worktree: text(row, 1)?,
@@ -351,14 +416,15 @@ impl CardDatabase {
                 pixel_size: Size::new(real(row, 8).unwrap_or(0.0), real(row, 9).unwrap_or(0.0)),
                 organization: uuid(row, 10),
                 duration: real(row, 11),
+                stack: text(row, 12).and_then(|stack| serde_json::from_str(&stack).ok()).unwrap_or_default(),
             })
         })
     }
 
     pub fn save_image(&self, image: &ImageRecord) -> Result<()> {
         self.db.execute(
-            "INSERT OR REPLACE INTO images (id, worktree, name, x, y, width, height, file, pixel_width, pixel_height, organization, duration)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO images (id, worktree, name, x, y, width, height, file, pixel_width, pixel_height, organization, duration, stack)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 image.id.to_string(),
                 image.worktree,
@@ -372,6 +438,7 @@ impl CardDatabase {
                 image.pixel_size.height,
                 image.organization.map(|organization| organization.to_string()),
                 image.duration,
+                (!image.stack.is_empty()).then(|| serde_json::to_string(&image.stack).unwrap_or_default()),
             ],
         )?;
         Ok(())

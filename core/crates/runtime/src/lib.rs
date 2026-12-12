@@ -24,11 +24,14 @@ mod agent_provider;
 mod agent_session;
 pub mod core_protocol;
 pub mod core_resume;
+pub mod core_handoff;
+pub mod core_takeover;
 mod core_server;
 pub mod core_socket;
 pub mod data_folder;
 mod host_stats;
 pub mod organization_home;
+pub mod process_exit;
 mod pseudo_terminal;
 pub mod svg_diagram;
 mod uuid;
@@ -40,7 +43,7 @@ pub use core_protocol::{CoreEvent, CoreRequest, Data, FrameKind, HostStats, Laun
 pub use core_server::{CoreBoard, CoreHandle, CoreServer, CoreService};
 pub use core_socket::{CoreSocket, FrameParser};
 pub use host_stats::HostSampler;
-pub use pseudo_terminal::{isolate_programs, PseudoTerminal};
+pub use pseudo_terminal::{isolate_programs, PseudoTerminal, Released};
 
 /// An OS error as `strerror` words it, without Rust's "(os error N)".
 pub(crate) fn error_text(error: &std::io::Error) -> String {

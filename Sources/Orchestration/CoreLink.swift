@@ -40,6 +40,11 @@ public final class CoreLink {
     /// How long before the first attempt to reconnect; each failed one doubles it, up to `retryLimit`.
     public var retryInterval: Double = 0.5
     public var retryLimit: Double = 30
+    /// How long a lost session is kept for resuming while no core answers. 0: a core that
+    /// doesn't answer is gone, its session with it (this Mac's own). Another host's may only be
+    /// out of reach for a moment; giving its session up then makes the board come back as a new
+    /// one and leaves its old self waiting there, where tool calls may still go.
+    public var resumeWindow: Double = 0
 
     /// `connect` finds or launches a core; it blocks, and runs off the main thread.
     public init(connect: @escaping @Sendable () -> Result<CoreClient, CoreClient.Failure>) {
@@ -173,8 +178,9 @@ public final class CoreLink {
             case .success(let client): return adopt(client)
             case .failure(.incompatible(let core)): incompatible(core)
             case .failure(.noCore):
-                // No core answered: the session is gone with it, so what was asked on it ends now.
-                if let lostOne = resumable {
+                // No core answered: past the resume window the session is gone with it, so what
+                // was asked on it ends now.
+                if let lostOne = resumable, Date().timeIntervalSince(lostSince ?? .distantPast) >= resumeWindow {
                     resumable = nil
                     lostOne.giveUpResuming()
                     onLost?()
@@ -209,11 +215,13 @@ extension BoardState {
                 state.cards.append(record)
             case .updateCard(let record):
                 if let index = state.cards.firstIndex(where: { $0.id == record.id }) { state.cards[index] = record }
-            case .removeCard(let id), .removePostIt(let id), .removeImage(let id), .removeFileTree(let id):
+            case .removeCard(let id), .removePostIt(let id), .removeImage(let id), .removeFileTree(let id), .removeChat(let id):
                 state.cards.removeAll { $0.id == id }
                 state.postIts?.removeAll { $0.id == id }
                 state.images?.removeAll { $0.id == id }
                 state.fileTrees?.removeAll { $0.id == id }
+                state.chats?.removeAll { $0.id == id }
+                state.chatMessages?.removeAll { $0.chat == id }
                 state.connections.removeAll { $0.touches(id) }
             case .addPostIt(let record) where state.postIts?.contains { $0.id == record.id } != true:
                 state.postIts = (state.postIts ?? []) + [record]
@@ -234,6 +242,10 @@ extension BoardState {
                 state.fileTrees?.append(record)
             case .updateFileTree(let record):
                 if let index = state.fileTrees?.firstIndex(where: { $0.id == record.id }) { state.fileTrees?[index] = record }
+            case .addChat(let record) where state.chats?.contains { $0.id == record.id } == false:
+                state.chats?.append(record)
+            case .updateChat(let record):
+                if let index = state.chats?.firstIndex(where: { $0.id == record.id }) { state.chats?[index] = record }
             case .writePostIt(let id, let text):
                 if let index = state.postIts?.firstIndex(where: { $0.id == id }) { state.postIts?[index].write(text, by: nil) }
             case .setSketch(let item):

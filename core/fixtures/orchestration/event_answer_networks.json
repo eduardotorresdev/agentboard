@@ -1,0 +1,23 @@
+{
+  "answer" : {
+    "id" : "00000008-ABCD-4EF0-8A1B-000000000008",
+    "ok" : {
+      "networks" : [
+        {
+          "error" : "Sign in to the VPN “work”.",
+          "mode" : "vpn",
+          "profile" : "work",
+          "project" : "github.com\/me\/shop",
+          "since" : 1760000000,
+          "state" : "needs_auth"
+        },
+        {
+          "mode" : "isolated",
+          "project" : "\/srv\/other",
+          "since" : 1760000100,
+          "state" : "up"
+        }
+      ]
+    }
+  }
+}

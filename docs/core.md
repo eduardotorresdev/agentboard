@@ -1,6 +1,6 @@
 # Core
 
-A separate process, `AgentBoardCore`, that owns the cards' programs (agents and runners) and
+A separate process, the Rust core (`agentboard core`, sources in `core/`), that owns the cards' programs (agents and runners) and
 their PTYs, the cards themselves, the lines between elements, and the agents' tools. The board
 mirrors all of it. Programs keep running while the board is killed, crashes or is rebuilt, the
 agents keep messaging each other and driving runners, and the next board picks everything up
@@ -19,12 +19,17 @@ Status: in progress, see `GOAL.md`.
   Running runners come back running instead of "Click to start".
 - **Board quit** (Cmd+Q): the board asks the core to end every program and exit, as quitting
   did before the core existed.
-- **Core replaced** (`AgentBoardCore --take-over`, which `./run` uses): the new core takes every
-  program over from the running one without ending it. The old core stops reading the PTYs,
-  snapshots each terminal and passes the PTY masters, the input not yet written, its lock and
-  both listening sockets (boards' and tools') to the new one, which carries on exactly where it
-  left off; boards reconnect by themselves. Tool calls being answered finish first, and the
-  ones that come meanwhile wait in the kernel: no agent sees a refused call.
+- **Core replaced** (`agentboard core --take-over`, which the app, `./run`, `./install` and
+  `update.sh` use): the running core execs the new binary in place (same pid), keeping its
+  programs, PTYs, sockets and state; boards reconnect by themselves. On a Linux host,
+  `agentboard update` does the same after installing a signed release. The app also replaces a
+  core that started before its own binary was installed (a drag from the dmg).
+- **From the Swift core** (apps up to 0.3.9): `agentboard core --take-over` receives the old
+  Swift core's handoff (`core_takeover.rs`: PTY masters, lock, listeners, state over
+  `SCM_RIGHTS`). Those programs aren't its children: their exits are noticed with kqueue and
+  their exit codes are lost. A tool call in flight at the switch can fail and is retried by its
+  agent. The bundle keeps `Contents/MacOS/AgentBoardCore` as a two-line script that runs
+  `agentboard core`, for older apps' update.sh.
 - **Core gone while a board runs** (replaced, or crashed): the board reconnects on its own,
   queueing what the user changes meanwhile, and re-attaches every card. A card says it lost the
   core only if none answers for 10 seconds.
@@ -38,9 +43,8 @@ Status: in progress, see `GOAL.md`.
   every build speaks the previous version too, so neighbouring builds work together. With no
   version in common, a board newer than the core replaces it (handing the programs over); an
   older board says the agents run on a newer build, to open that one.
-- **No core** (the binary is missing, the socket can't be used, `AGENTBOARD_LOCAL=1`, or a
-  bench build): the board runs a core inside its own process, on a socket of its own, and
-  talks to it the same way. Programs then end with the board.
+- **No core** (the binary is missing or the socket can't be used): the board says the core
+  can't be reached and keeps retrying; nothing runs inside the board.
 - **Agents' tools across relaunches**: the tool server takes the port it had before
   (`tools.port`) and derives each agent's token from a key on disk (`tools.key`), so an agent
   keeps the URL and token it was launched with.
@@ -62,11 +66,10 @@ Status: in progress, see `GOAL.md`.
   starts get no `AGENTBOARD_*` settings: a `./run` in one of them never reaches its core.
 
 - `./run --watch` builds on every change and only then swaps the app (a failed build leaves
-  the running one up); the new board reopens the worktree that was open. When the core's own sources change
-  (`AgentBoardCore`, `AgentRuntime`, `TerminalCore`, `Orchestration`, `Connections`) also
-  replaces the core with the new build's, which takes the programs over. `./run --restart-core`
+  the running one up); the new board reopens the worktree that was open. When the core's sources (`core/`) change it
+  also rebuilds `.build/Helpers/agentboard` and replaces the running core with it. `./run --restart-core`
   does that once. `./run --kill-core` stops this data folder's core instead (the one listening
-  on its socket, `AgentBoardCore --socket-path`), ending its programs: for a core too old to
+  on its socket, `agentboard core --socket-path`), ending its programs: for a core too old to
   hand over.
 - `AGENTBOARD_HOME=<folder>` gives an instance its own data folder: database, core, socket, log
   and tool key. A build under test then runs beside the main one without touching its agents.
@@ -85,49 +88,28 @@ Status: in progress, see `GOAL.md`.
 
 ## How it is built
 
-- `AgentBoardCore/main.swift`: takes a lock (`core.sock.lock`, one core per socket), listens and
-  serves until told to exit, on the main run loop.
-- `Orchestration/Orchestrator.swift`: the core's service. Owns the cards and lines (the
-  `agents` and `connections` tables; the board keeps the rest of the file), the message bus,
-  the tool server and its tools (`RunnerTools`, `MessagingTools`, `BrowserRelay`), launching
-  agents and runners, and measuring runners. Boards get its state with their welcome, then every
-  change (`BoardEvent`), and send theirs (`BoardRequest`, in `BoardProtocol.swift`). Browser
-  tool calls go to a connected board, which runs them (`BrowserTools`).
-- `Orchestration/InProcessCore.swift`: the same server and service inside the board, when no
-  real core can run.
-- `AgentRuntime/CoreServer.swift`: the sessions (each a local `AgentSession`) and the boards
-  mirroring each one; frames for the service go to it in order with the sessions' requests. Output is fanned out from the session's queue while its terminal is
-  locked, and an attach takes the snapshot and subscribes in that same step, so a mirror never
-  misses or repeats a chunk.
-- `AgentRuntime/CoreClient.swift`: the board's connection; launches the core, routes output,
-  snapshots and status to the sessions that mirror them.
-- `AgentRuntime/AgentSession.swift`: after `host(on:id:)` a session mirrors the core's instead of
-  owning a PTY. Its terminal parses the same bytes, so drawing, input encoding, `runner_logs` and
-  message delivery work as before. Replies to the program's queries come from the core's
-  terminal; the mirror's are dropped. Text the board writes into a terminal (the runner restart
-  marker) goes through the core (`annotate`) so every mirror shows it.
-- `AgentRuntime/CoreProtocol.swift`, `CoreSocket.swift`: length-prefixed frames over a Unix
-  socket (user-only permissions): JSON requests and events, raw output and input, snapshots,
-  and the service's own frames. `CoreProtocol.version` and `oldest`: a change only adds
-  (optional fields, messages an older peer drops) so the build before keeps working.
-- `AgentRuntime/CoreHandoff.swift`: one core handing everything to the next, over the socket
-  with `SCM_RIGHTS`; `CoreServer.handOff` and `adopt` on either side, `CoreService` hooks for
-  the service's part (the tool server's socket and idle connections, when runners started).
-  An adopted program isn't the new core's child, so its exit is noticed with kqueue and its
-  status is lost.
-- `Connections/ToolServer.swift`: HTTP on BSD sockets, so its listening socket, idle
-  keep-alive connections and event streams can be handed over (`drain`, `release`,
-  `start(inheriting:)`). Streams get a comment every 25 s, or clients time them out.
-- `TerminalCore/Snapshot.swift`: a terminal's whole state as bytes and back (screens,
-  scrollback, cursor, pen, scroll region, tab stops, charsets, saved cursors, modes, clusters).
-- `AgentRuntime/DataFolder.swift`: the data folder and `AGENTBOARD_HOME`.
+- `core/crates/agentboard`: the `agentboard` binary (`core`, `host`, `relay`, `update`,
+  `--take-over`, `--restart`). On a Mac it ships as `Contents/Helpers/agentboard`.
+- `core/crates/runtime`: the server (`core_server.rs`), sessions and PTYs, the protocol and
+  resume, the in-place restart and the takeover from a Swift core.
+- `core/crates/orchestration`: the core's service: cards and lines, the message bus, the agents'
+  tools, runners, intents (git, files, builds), relays to a board (browsers, simulators).
+- `core/crates/connections`, `terminal`, `bus`, `host`: the graph and tool server, terminal
+  emulation and snapshots, the bus lanes, and host mode (relay, account, vault).
+- `core/fixtures`: the wire as both sides write it; the Swift board's tests decode the same files.
+- Swift, board side only: `AgentRuntime/CoreClient.swift` (connects, launches `agentboard core`,
+  routes output to the mirroring `AgentSession`s), `CoreProtocol.swift`/`CoreSocket.swift` (the
+  frames), `Orchestration/BoardProtocol.swift`, `BoardDeltas.swift`, `CoreLink.swift` (the board's
+  link: reconnects, queues, resumes) and the shared records (`Cards.swift`, `Chat.swift`, ...).
+  `Git.swift` and `ProcessInspector.swift` are the app's own helpers on this Mac.
 
 ## Verified
 
-- `scripts/test-safe` (the only way to run the tests: plain `swift test` stops at the data folder's guard): the takeover keeps the programs, every byte of their output once, the tool
-  calls made throughout, and a board's screen (`aNewerCoreTakesOverWithoutEndingPrograms`);
-  builds one version apart talk, builds further apart are told apart (`CoreTests`,
-  `linkReportsACoreOfAnotherBuild`); two data folders side by side (`instancesRunSideBySide`).
+- The core's own tests run on CI (`.github/workflows/core.yml`, Linux and macOS): restart in
+  place keeps the programs (`core/crates/agentboard/tests/handoff.rs`), the takeover from a
+  Swift core (`core/crates/runtime/tests/take_over.rs`), resume and boards that never come back
+  (`core/crates/runtime/tests/server.rs`).
+- `scripts/test-safe` runs the Swift tests; those that need a core start the Rust binary.
 - `Benchmarks`: `swift run Chaos` is the gate. Twenty Claude Code-like agents (FakeAgent) run
   on the real core while boards are killed and replaced and the core is replaced at random
   moments, and an agent keeps calling tools and typing into a program. Afterwards the core's

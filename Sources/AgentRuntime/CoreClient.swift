@@ -93,17 +93,17 @@ public final class CoreClient: @unchecked Sendable {
         try? open(socketPath: socketPath, launching: executable, environment: environment, timeout: timeout).get()
     }
 
-    /// Connects to the core at `socketPath`, launching `executable` first when none answers,
-    /// with `environment` added to this process's. Blocks until the core said hello back (or
+    /// Connects to the core at `socketPath`, launching `executable` (with `arguments`) first when
+    /// none answers, with `environment` added to this process's. Blocks until the core said hello back (or
     /// `timeout` passed): call it off the main thread. `versions` are the protocol versions
     /// this side speaks (another build's, in tests).
-    public static func open(socketPath: String = CoreProtocol.socketPath, launching executable: URL? = nil,
+    public static func open(socketPath: String = CoreProtocol.socketPath, launching executable: URL? = nil, arguments: [String] = [],
                             environment: [String: String] = [:], timeout: Double = 3,
                             versions: CoreProtocol.Versions = CoreProtocol.versions) -> Result<CoreClient, Failure> {
         let deadline = Date().addingTimeInterval(timeout)
         var fd = try? UnixSocket.connect(to: socketPath)
         if fd == nil, let executable {
-            guard launch(executable, socketPath: socketPath, environment: environment) else { return .failure(.noCore) }
+            guard launch(executable, arguments: arguments, socketPath: socketPath, environment: environment) else { return .failure(.noCore) }
             while fd == nil, Date() < deadline {
                 usleep(20_000)
                 fd = try? UnixSocket.connect(to: socketPath)
@@ -170,7 +170,7 @@ public final class CoreClient: @unchecked Sendable {
 
     /// Starts the core in its own session (setsid), so it outlives the board and isn't hit by
     /// signals sent to the board's process group (Ctrl+C in the terminal that launched it).
-    private static func launch(_ executable: URL, socketPath: String, environment extra: [String: String]) -> Bool {
+    private static func launch(_ executable: URL, arguments: [String], socketPath: String, environment extra: [String: String]) -> Bool {
         let folder = (socketPath as NSString).deletingLastPathComponent
         try? FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true,
                                                  attributes: [.posixPermissions: 0o700])
@@ -192,7 +192,7 @@ public final class CoreClient: @unchecked Sendable {
         posix_spawn_file_actions_adddup2(&actions, 1, 2)
         var environment = ProcessInfo.processInfo.environment.merging(extra) { $1 }
         environment["AGENTBOARD_CORE_SOCKET"] = socketPath
-        let argv: [UnsafeMutablePointer<CChar>?] = [strdup(executable.path), nil]
+        let argv: [UnsafeMutablePointer<CChar>?] = ([executable.path] + arguments).map { strdup($0) } + [nil]
         let envp: [UnsafeMutablePointer<CChar>?] = environment.map { strdup("\($0.key)=\($0.value)") } + [nil]
         defer {
             argv.forEach { free($0) }

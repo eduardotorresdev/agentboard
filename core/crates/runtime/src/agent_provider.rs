@@ -160,8 +160,12 @@ impl AgentProvider for ClaudeCode {
     /// Drops markers inherited when the core itself was launched from Claude Code, so the child
     /// behaves like a top-level session (child sessions don't save transcripts, which would
     /// make them impossible to resume).
+    /// Fullscreen is forced here too: `tui` in the settings yields to Claude's crash canary,
+    /// which turns fullscreen (and with it the mouse, so wheel scrolling) off for good on a
+    /// machine where a launch was killed before it settled; this variable outranks the canary.
     fn environment(&self, mut base: HashMap<String, String>) -> HashMap<String, String> {
         base.retain(|key, _| !key.starts_with("CLAUDE_CODE") && key != "CLAUDECODE");
+        base.insert("CLAUDE_CODE_NO_FLICKER".into(), "1".into());
         base
     }
 }
@@ -621,7 +625,10 @@ mod tests {
         assert_eq!(settings["hooks"]["Stop"][0]["hooks"][0]["command"], r#"printf '\033]9;agentboard-hook:%s\007' "$(base64 | tr -d '\n')" > /dev/tty 2>/dev/null || true"#);
 
         let environment = ClaudeCode.environment([("CLAUDECODE", "1"), ("CLAUDE_CODE_ENTRYPOINT", "cli"), ("PATH", "/bin")].map(|(key, value)| (key.to_string(), value.to_string())).into());
-        assert_eq!(environment.keys().collect::<Vec<_>>(), ["PATH"]);
+        let mut keys: Vec<_> = environment.keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["CLAUDE_CODE_NO_FLICKER", "PATH"]);
+        assert_eq!(environment["CLAUDE_CODE_NO_FLICKER"], "1");
     }
 
     #[test]

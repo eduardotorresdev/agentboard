@@ -1,3 +1,4 @@
+import AgentRuntime
 import Connections
 import Foundation
 
@@ -18,17 +19,101 @@ struct Card: Codable, Identifiable, Equatable {
     var orchestrates: Bool? = nil
 }
 
-/// An element only a Mac board runs (a browser, a simulator, a file tree), as `ElementInfo` says.
+/// An element only a Mac board runs (a browser, a simulator, a chat...), as `ElementInfo` says.
 struct Element: Codable, Identifiable, Equatable {
     let id: UUID
-    let name: String
-    /// `ElementKind`'s text: `browser`, `simulator`, `filetree`...
+    var name: String
+    /// `ElementKind`'s text: `browser`, `simulator`, `filetree`, `chat`, `eventchannel`...
     let kind: String
     let detail: String?
     let worktree: String
-    let frame: CGRect
+    var frame: CGRect
+    /// The organization it belongs to; nil is on the worktree's board in every organization.
+    var organization: UUID? = nil
+    /// It stands for an agent elsewhere (kind `agent`), reached through the Mac's board.
+    var relay: Bool? = nil
+    var unavailable: String? = nil
     /// Browsers and simulators: what the Mac streams (docs/streams.md).
     var streams: Bool { ["browser", "simulator"].contains(kind) }
+    /// What the canvas shows a tile for: the streamed ones, chats, file trees, event channels and relays.
+    var tiled: Bool { streams || ["chat", "filetree", "eventchannel"].contains(kind) || relay == true }
+    /// On the board of the worktree's organization (nil: the default one), as the Mac filters.
+    func isOn(organization board: UUID?) -> Bool { organization.map { $0 == (board ?? OrganizationHome.defaultID) } ?? true }
+}
+
+/// A group of pictures kept in a column or a row on a light panel (`ImageGroup`,
+/// Sources/Orchestration/ImageGroup.swift); the core lays the members out.
+struct ImageGroup: Codable, Identifiable, Equatable {
+    enum Direction: String, Codable { case vertical, horizontal }
+    let id: UUID
+    var name: String
+    var direction: Direction
+    /// One of `Theme.Hex.group`'s names.
+    var color: String
+    var origin: CGPoint?
+    var extent: CGFloat?
+    var members: [UUID]
+    /// The panel around the members.
+    static let padding: CGFloat = 16
+}
+
+/// A file tree card (`FileTreeRecord`): the phone keeps and moves it, its contents stay on the Mac.
+struct FileTreeRecord: Codable, Identifiable, Hashable {
+    let id: UUID
+    let worktree: String
+    var name: String
+    var frame: CGRect
+    var organization: UUID? = nil
+
+    /// Its tile on the canvas: the core lists file trees (and chats, which share the shape) only here, never among the elements.
+    var tile: Element { tile(kind: "filetree") }
+    func tile(kind: String) -> Element { Element(id: id, name: name, kind: kind, detail: nil, worktree: worktree, frame: frame, organization: organization) }
+    /// None is the default organization.
+    var organizationID: UUID { organization ?? OrganizationHome.defaultID }
+}
+
+/// An event source (a local webhook), as the Mac writes it (`EventSourceRecord`,
+/// Sources/Orchestration/EventSource.swift); the lines' rules are left out. Dates are Swift's own
+/// (seconds since the reference date), which `JSONDecoder` reads by default.
+struct EventSourceRecord: Codable, Identifiable, Hashable {
+    let id: UUID
+    let worktree: String
+    var name: String
+    var frame: CGRect
+    var organization: UUID? = nil
+    /// `whsec_` and the base64 of 32 random bytes, which signs the events.
+    var secret: String? = nil
+    /// Where events are posted.
+    var url: String? = nil
+    var channels: [EventChannel]? = nil
+    /// The last events, newest first.
+    var history: [EventLogEntry]? = nil
+    /// Events received on `countDay` (`yyyy-MM-dd`, local).
+    var todayCount: Int? = nil
+    var countDay: String? = nil
+    var lastEvent: Date? = nil
+    var lastError: String? = nil
+    /// None is the default organization.
+    var organizationID: UUID { organization ?? OrganizationHome.defaultID }
+    /// Its tile: the core lists a source only here; a channel's element is the same card.
+    var tile: Element { Element(id: id, name: name, kind: "eventchannel", detail: nil, worktree: worktree, frame: frame, organization: organization) }
+}
+
+/// One channel of an event source.
+struct EventChannel: Codable, Identifiable, Hashable {
+    let id: UUID
+    let key: String
+    var title: String
+}
+
+/// One event in a source's history.
+struct EventLogEntry: Codable, Hashable {
+    var date: Date
+    var channel: String
+    var summary: String
+    /// The agents it went to (or waits for).
+    var deliveredTo: [String]
+    var error: String?
 }
 
 struct Line: Codable, Identifiable, Equatable {
@@ -61,7 +146,20 @@ struct Media: Codable, Identifiable, Equatable {
     var pixelSize: CGSize? = nil
     /// Seconds of video.
     var duration: Double? = nil
+    /// A gallery's pictures under the top one, in the order it shows them.
+    var stack: [Picture]? = nil
     var isVideo: Bool { ["mp4", "mov", "m4v"].contains((file as NSString).pathExtension.lowercased()) }
+}
+
+extension Media {
+    /// One picture of a gallery.
+    struct Picture: Codable, Equatable {
+        var file: String
+        var pixelSize: CGSize?
+    }
+
+    /// Every picture, the top one first: the gallery's slides in order.
+    var pictures: [Picture] { [Picture(file: file, pixelSize: pixelSize)] + (stack ?? []) }
 }
 
 struct Attention: Decodable, Identifiable, Equatable {
@@ -222,6 +320,15 @@ struct BoardSnapshot: Decodable {
     let decisions: [Decision]?
     let elements: [Element]?
     let runners: RunnerReport?
+    let fileTrees: [FileTreeRecord]?
+    /// The chat cards (a file tree's shape) and their messages; nil from a core that predates them.
+    let chats: [FileTreeRecord]?
+    let chatMessages: [ChatMessage]?
+    /// Who is writing an answer in a chat; nil from a core that predates it.
+    let chatTyping: [ChatTyping]?
+    let eventSources: [EventSourceRecord]?
+    let imageGroups: [ImageGroup]?
+    let sketches: [SketchItem]?
 }
 
 enum BoardUpdate: Decodable {
@@ -239,14 +346,37 @@ enum BoardUpdate: Decodable {
     case imageRemoved(UUID)
     case elements([Element])
     case runners(RunnerReport)
+    case imageGroups([ImageGroup])
+    case sketch(SketchItem)
+    case sketchesRemoved([UUID])
+    case fileTreeAdded(FileTreeRecord)
+    case fileTreeUpdated(FileTreeRecord)
+    case fileTreeRemoved(UUID)
+    case chatAdded(FileTreeRecord)
+    case chatUpdated(FileTreeRecord)
+    case chatRemoved(UUID)
+    /// New chat messages, the phone's own too, oldest first.
+    case chatMessages([ChatMessage])
+    case chatCleared(chat: UUID, agent: UUID)
+    /// Every agent writing an answer in a chat now, whole.
+    case chatTyping([ChatTyping])
     /// How to reach a card's stream; nil while no Mac board serves them.
     case streamTicket(card: UUID, port: Int?, token: String?)
     /// The answer to a createProject or createWorktree: the new folder, or why not.
     case created(request: UUID, path: String?, error: String?)
+    /// How far request `id` got: while a clone runs, each of git's lines.
+    case progress(id: UUID, progress: CreateProgress)
     /// How many messages wait for the user to finish the line typed in agent `id`'s terminal.
     case held(id: UUID, count: Int)
     /// A composer prompt agent `id` couldn't take: back to the composer with why.
     case promptReturned(id: UUID, text: String, reason: String)
+}
+
+/// `IntentProgress`: a step and, while cloning, git's last line.
+struct CreateProgress: Decodable, Equatable {
+    let step: String
+    var share: Double?
+    var line: String?
 }
 
 /// `BoardEvent.message`: a message travelled along a line.
@@ -264,10 +394,10 @@ enum BoardSay {
 
     /// An agent card (`command` nil) or a runner card, as `AgentRecord` encodes.
     static func addCard(_ id: UUID, worktree: String, providerID: String, name: String, frame: CGRect,
-                        command: String? = nil, organization: String?) -> Data {
+                        command: String? = nil, directory: String? = nil, organization: String?) -> Data {
         var card: [String: Any] = ["id": id.uuidString, "worktree": worktree, "providerID": providerID, "name": name,
                                    "frame": rect(frame)]
-        if let command { card["runner"] = ["command": command, "directory": worktree] }
+        if let command { card["runner"] = ["command": command, "directory": directory ?? worktree] }
         if let organization { card["organization"] = organization }
         return json(["addCard": ["_0": card]])
     }
@@ -283,6 +413,24 @@ enum BoardSay {
     static func writePostIt(_ id: UUID, _ text: String) -> Data { json(["writePostIt": ["id": id.uuidString, "text": text]]) }
 
     static func prompt(_ id: UUID, _ text: String) -> Data { json(["prompt": ["id": id.uuidString, "text": text]]) }
+
+    /// The user's message to `agent` in a chat card: the core keeps it and types it into the agent's terminal.
+    /// `files` are paths on the host the attachments were copied to. As a group, the core sends
+    /// it to the agents it names with `@`, else to every agent joined to the card (`agent` is for
+    /// a core from before groups). `replyTo`, an agent's message, sends it to that message's author alone.
+    static func sendChat(_ chat: UUID, to agent: UUID, _ text: String, files: [String] = [], replyTo: UUID? = nil) -> Data {
+        var said: [String: Any] = ["chat": chat.uuidString, "agent": agent.uuidString, "text": text, "group": true]
+        if !files.isEmpty { said["files"] = files }
+        if let replyTo { said["replyTo"] = replyTo.uuidString }
+        return json(["sendChat": said])
+    }
+
+    /// `text` from the board element `from` to the one agent `to` (an image's marks), or to every agent connected to it.
+    static func deliver(from: UUID, text: String, to: UUID? = nil) -> Data {
+        var body: [String: Any] = ["from": from.uuidString, "text": text]
+        if let to { body["to"] = to.uuidString }
+        return json(["deliver": body])
+    }
 
     /// Delivers the messages held while the user had text on the agent's terminal line.
     static func deliverHeld(_ id: UUID) -> Data { json(["deliverHeld": ["_0": id.uuidString]]) }
@@ -359,6 +507,22 @@ enum BoardSay {
 
     static func removeImage(_ id: UUID) -> Data { json(["removeImage": ["_0": id.uuidString]]) }
 
+    /// Its name or frame changed (a file tree has nothing else).
+    static func updateFileTree(_ tree: FileTreeRecord) -> Data { json(["updateFileTree": ["_0": object(tree)]]) }
+
+    static func removeFileTree(_ id: UUID) -> Data { json(["removeFileTree": ["_0": id.uuidString]]) }
+
+    static func addChat(_ chat: FileTreeRecord) -> Data { json(["addChat": ["_0": object(chat)]]) }
+
+    static func updateChat(_ chat: FileTreeRecord) -> Data { json(["updateChat": ["_0": object(chat)]]) }
+
+    static func removeChat(_ id: UUID) -> Data { json(["removeChat": ["_0": id.uuidString]]) }
+
+    /// Adds a sketch item or replaces the one with its id; every field the core reads is in the record.
+    static func setSketch(_ item: SketchItem) -> Data { json(["setSketch": ["_0": object(item)]]) }
+
+    static func removeSketches(_ ids: [UUID]) -> Data { json(["removeSketches": ["_0": ids.map(\.uuidString)]]) }
+
     static func connect(_ line: Line) -> Data { json(["connect": ["_0": object(line)]]) }
 
     static func disconnect(_ id: UUID) -> Data { json(["disconnect": ["_0": id.uuidString]]) }
@@ -370,4 +534,9 @@ enum BoardSay {
     static func rect(_ r: CGRect) -> [[Double]] { [[r.origin.x, r.origin.y], [r.width, r.height]] }
 
     static func json(_ object: Any) -> Data { (try? JSONSerialization.data(withJSONObject: object)) ?? Data() }
+}
+
+extension SketchItem {
+    /// The organization it was drawn in; none belongs to the default one.
+    var organizationID: UUID { organization ?? OrganizationHome.defaultID }
 }

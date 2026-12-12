@@ -44,4 +44,11 @@ struct AgentCatalogTests {
         }
         #expect(AgentCatalog.fallbackDirectories(home: home).suffix(3) == ["v24.13.1", "v18.0.0", "v9.1.0"].map { "\(home)/.nvm/versions/node/\($0)/bin" })
     }
+
+    /// Claude's crash canary outranks `tui` in the settings, not this variable: without it the
+    /// agent can come up without fullscreen, so without the mouse, and the wheel can't scroll it.
+    @Test func claudeIsForcedIntoFullscreenAndDropsInheritedMarkers() {
+        let environment = ClaudeCode().environment(["CLAUDECODE": "1", "CLAUDE_CODE_ENTRYPOINT": "cli", "PATH": "/bin"])
+        #expect(environment == ["PATH": "/bin", "CLAUDE_CODE_NO_FLICKER": "1"])
+    }
 }

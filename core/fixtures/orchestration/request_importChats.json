@@ -1,0 +1,32 @@
+{
+  "importChats" : {
+    "chats" : [
+      {
+        "frame" : [
+          [
+            0,
+            900.5
+          ],
+          [
+            560,
+            680
+          ]
+        ],
+        "id" : "00000004-ABCD-4EF0-8A1B-000000000004",
+        "name" : "Chat",
+        "organization" : "00000008-ABCD-4EF0-8A1B-000000000008",
+        "worktree" : "\/work\/tree"
+      }
+    ],
+    "messages" : [
+      {
+        "agent" : "00000001-ABCD-4EF0-8A1B-000000000001",
+        "chat" : "00000004-ABCD-4EF0-8A1B-000000000004",
+        "id" : "00000005-ABCD-4EF0-8A1B-000000000005",
+        "mine" : false,
+        "text" : "Done: “all” tests pass ✅",
+        "time" : 784111222.5
+      }
+    ]
+  }
+}

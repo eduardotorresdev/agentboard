@@ -127,7 +127,7 @@ enum CardIcon: Hashable {
 
     // Only touched from the board, which draws on the main thread.
     nonisolated(unsafe) private static var cache: [String: CGImage] = [:]
-    private static let claudeMark = Bundle.module.url(forResource: "ClaudeSymbol", withExtension: "svg").flatMap(NSImage.init(contentsOf:))
+    private static let claudeMark = Bundle.resources.url(forResource: "ClaudeSymbol", withExtension: "svg").flatMap(NSImage.init(contentsOf:))
 }
 
 /// A card's title bar: a solid header one step lighter than the body, the card's icon, its name,
@@ -143,6 +143,8 @@ final class CardTitleBar: CALayer {
     private let pillText = CATextLayer()
     private let detail = CATextLayer()
     private var status: CardStatus?
+    /// No header or body fill: the name floats over the board (an image card, which has no frame).
+    var bare = false
 
     override init() {
         super.init()
@@ -178,10 +180,10 @@ final class CardTitleBar: CALayer {
         backgroundColor = nil
         tint.frame = bounds
         tint.cornerRadius = CardMetrics.radius
-        tint.backgroundColor = BoardPalette.rgb(CardFrame.header)
+        tint.backgroundColor = bare ? nil : BoardPalette.rgb(CardFrame.header)
         body.frame = CGRect(x: 0, y: height, width: width, height: max(0, size.height - height))
         body.cornerRadius = CardMetrics.radius
-        body.backgroundColor = fill
+        body.backgroundColor = bare ? nil : fill
         // Increase Contrast brings the quieter detail up to full ink.
         let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
 

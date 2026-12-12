@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use connections::{Rect, Size, Uuid};
+use image::metadata::Orientation;
 
 use crate::board_protocol::{rect, size};
 use crate::cards::{default_organization, unique_name};
@@ -34,6 +35,26 @@ pub struct ImageRecord {
     /// predates videos may have saved the card without it, so `is_video` reads the file instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>,
+    /// The pictures stacked under the top one, in the order the gallery shows them after it: a
+    /// card with any is a gallery. Only pictures stack, never videos.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stack: Vec<Picture>,
+}
+
+/// One picture of a gallery's stack.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Picture {
+    /// Its file name inside `ImageFiles::folder`.
+    pub file: String,
+    #[serde(with = "size")]
+    pub pixel_size: Size,
+}
+
+impl From<Stored> for Picture {
+    fn from(stored: Stored) -> Self {
+        Self { file: stored.file, pixel_size: stored.pixel_size }
+    }
 }
 
 impl ImageRecord {
@@ -49,6 +70,16 @@ impl ImageRecord {
     /// Whether the stored file is a video: told by its extension, which the store chose.
     pub fn is_video(&self) -> bool {
         extension(Path::new(&self.file)).is_some_and(|extension| ImageFiles::VIDEO_EXTENSIONS.contains(&extension.as_str()))
+    }
+
+    /// Every picture, the top one first: the gallery's slides in order.
+    pub fn pictures(&self) -> Vec<Picture> {
+        std::iter::once(Picture { file: self.file.clone(), pixel_size: self.pixel_size }).chain(self.stack.iter().cloned()).collect()
+    }
+
+    /// Every file the card keeps.
+    pub fn files(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.file.as_str()).chain(self.stack.iter().map(|picture| picture.file.as_str()))
     }
 
     pub fn organization_id(&self) -> Uuid {
@@ -201,7 +232,7 @@ impl ImageFiles {
 
     /// `preview` of a picture's bytes (a video's frame comes this way too).
     pub(crate) fn preview_of(data: &[u8]) -> Option<(Vec<u8>, Option<String>)> {
-        let small = image::load_from_memory(data).ok()?.thumbnail(Self::PREVIEW_SIDE, Self::PREVIEW_SIDE).to_rgb8();
+        let small = Self::decode(data)?.thumbnail(Self::PREVIEW_SIDE, Self::PREVIEW_SIDE).to_rgb8();
         let mut jpeg = Vec::new();
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 70).encode_image(&small).ok()?;
         let tiny = image::DynamicImage::ImageRgb8(small).thumbnail(32, 32).to_rgba8();
@@ -209,13 +240,57 @@ impl ImageFiles {
         Some((jpeg, blur))
     }
 
-    /// The first frame's size and the format, read from the header without decoding the bitmap.
-    // shortcut: the size is as stored, not turned by EXIF orientation as ImageIO gives it (a
-    // phone photo taken upright reports width and height swapped), read the tag when cards of such photos matter on hosts.
+    /// The first frame's size, upright (EXIF orientation applied, as ImageIO reports it), and the
+    /// format, read from the header without decoding the bitmap.
     fn header(data: &[u8]) -> Option<(Size, imagesize::ImageType)> {
-        let size = imagesize::blob_size(data).ok()?;
         let kind = imagesize::image_type(data).ok()?;
-        (size.width > 0 && size.height > 0).then(|| (Size::new(size.width as f64, size.height as f64), kind))
+        let (width, height) = match Self::decoder(data) {
+            Some(mut decoder) => {
+                let (width, height) = image::ImageDecoder::dimensions(&decoder);
+                let turned = matches!(
+                    image::ImageDecoder::orientation(&mut decoder),
+                    Ok(Orientation::Rotate90 | Orientation::Rotate270 | Orientation::Rotate90FlipH | Orientation::Rotate270FlipH)
+                );
+                if turned { (height, width) } else { (width, height) }
+            }
+            // A format the `image` crate can't read (HEIC): the size as stored.
+            None => {
+                let size = imagesize::blob_size(data).ok()?;
+                (size.width as u32, size.height as u32)
+            }
+        };
+        (width > 0 && height > 0).then(|| (Size::new(width as f64, height as f64), kind))
+    }
+
+    fn decoder(data: &[u8]) -> Option<impl image::ImageDecoder + '_> {
+        image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format().ok()?.into_decoder().ok()
+    }
+
+    /// The picture decoded and turned upright. A HEIC goes through macOS's `sips` first.
+    // shortcut: HEIC is decoded only on macOS (via /usr/bin/sips); on Linux it has no preview and
+    // can't be read, as no pure-Rust HEIC decoder is reasonable, add libheif if hosts need it.
+    fn decode(data: &[u8]) -> Option<image::DynamicImage> {
+        if let Some(mut decoder) = Self::decoder(data) {
+            let orientation = image::ImageDecoder::orientation(&mut decoder).unwrap_or(Orientation::NoTransforms);
+            let mut picture = image::DynamicImage::from_decoder(decoder).ok()?;
+            picture.apply_orientation(orientation);
+            return Some(picture);
+        }
+        #[cfg(target_os = "macos")]
+        if matches!(imagesize::image_type(data), Ok(imagesize::ImageType::Heif(_))) {
+            // One folder per conversion: previews and reads run on several threads at once.
+            let folder = std::env::temp_dir().join(format!("agentboard-heic-{}", Uuid::new()));
+            std::fs::create_dir_all(&folder).ok()?;
+            let (input, output) = (folder.join("in.heic"), folder.join("out.jpg"));
+            let ran = std::fs::write(&input, data).is_ok()
+                && std::process::Command::new("/usr/bin/sips")
+                    .args(["-s", "format", "jpeg"]).arg(&input).arg("--out").arg(&output)
+                    .output().is_ok_and(|result| result.status.success());
+            let converted = if ran { std::fs::read(&output).ok() } else { None };
+            let _ = std::fs::remove_dir_all(&folder);
+            return Self::decode(&converted?);
+        }
+        None
     }
 
     pub fn remove(file: &str, data_folder: &Path) {
@@ -225,8 +300,6 @@ impl ImageFiles {
     /// The picture for an agent: as stored when it is a PNG, JPEG, GIF or WebP no larger than
     /// `READ_SIDE` on its longer side, else scaled down to that and encoded as JPEG when the
     /// source is one and PNG otherwise. None when the file is gone or unreadable.
-    // shortcut: only PNG and JPEG are scaled down (ImageIO decodes every format): a larger GIF,
-    // WebP, TIFF or HEIC can't be read, add the `image` features for them if agents meet such files.
     pub fn reading(file: &str, data_folder: &Path) -> Option<(Vec<u8>, String)> {
         use imagesize::ImageType;
         let data = std::fs::read(Self::url(file, data_folder)).ok()?;
@@ -242,7 +315,7 @@ impl ImageFiles {
         if let (Some(mime_type), true) = (passed, size.width.max(size.height) <= Self::READ_SIDE as f64) {
             return Some((data, mime_type.to_string()));
         }
-        let picture = image::load_from_memory(&data).ok()?.thumbnail(side, side);
+        let picture = Self::decode(&data)?.thumbnail(side, side);
         let mut encoded = std::io::Cursor::new(Vec::new());
         if kind == ImageType::Jpeg {
             picture.to_rgb8().write_to(&mut encoded, image::ImageFormat::Jpeg).ok()?;
@@ -269,3 +342,7 @@ fn file_extension(kind: imagesize::ImageType) -> &'static str {
         _ => "img",
     }
 }
+
+#[cfg(test)]
+#[path = "image_card_tests.rs"]
+mod tests;

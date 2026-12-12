@@ -51,6 +51,8 @@ final class ImageMarks {
     var zoom: CGFloat = 1
     /// The agent the user picked, over the recommended one.
     var agent: UUID?
+    /// Agents connected to the image only by a one-off send: they don't count toward the recommendation.
+    var oneOff: Set<UUID> = []
     /// What the footer says for a moment after sending.
     var sent: String?
     var failure: String?
@@ -62,9 +64,10 @@ final class ImageMarks {
     }
 
     /// With `image`, the annotations outlive the app: read back here, written as they change.
-    init(file: String, image: UUID? = nil, defaults: UserDefaults = AppDefaults.shared) {
+    /// A gallery's picture under the top one keeps its own, by its place (`slide`, from 1).
+    init(file: String, image: UUID? = nil, slide: Int = 0, defaults: UserDefaults = AppDefaults.shared) {
         self.file = file
-        self.key = image.map(Self.key)
+        self.key = image.map { Self.key($0) + (slide > 0 ? ".\(slide)" : "") }
         self.defaults = defaults
         // A picture replaced since starts over.
         if let key, let saved = defaults.data(forKey: key).flatMap({ try? JSONDecoder().decode(Saved.self, from: $0) }), saved.file == file {
@@ -83,11 +86,20 @@ final class ImageMarks {
     /// The image left the board.
     nonisolated static func forget(_ image: UUID, in defaults: UserDefaults = AppDefaults.shared) {
         defaults.removeObject(forKey: key(image))
+        for slide in defaults.dictionaryRepresentation().keys where slide.hasPrefix(key(image) + ".") {
+            defaults.removeObject(forKey: slide)
+        }
     }
 
     /// Marks with a remark: the ones that count and get sent.
     var kept: [ImageMark] { marks.filter { !$0.text.isEmpty } }
     var footerOpen: Bool { !kept.isEmpty || sent != nil }
+    /// The pointer is over the picture, or it is selected: the pen shows under it.
+    var hovered = false
+    /// The pen under the picture: on hover, and while marking or with marks to send.
+    var footerShown: Bool { hovered || marking || footerOpen }
+    /// Only the pen, before marking: a small button rather than the whole bar.
+    var footerIdle: Bool { !marking && !footerOpen }
 
     /// Opens `id`'s balloon; a mark left without a remark goes.
     func select(_ id: UUID?) {
@@ -105,7 +117,8 @@ final class ImageMarks {
 
     /// The agent Send goes to unless the user picks another: one connected to the image (the one
     /// last sent to, when several), else the one last sent to, else the first on the board.
-    nonisolated static func recommended(connected: [UUID], last: UUID?, all: [UUID]) -> UUID? {
+    nonisolated static func recommended(connected: [UUID], last: UUID?, all: [UUID], oneOff: Set<UUID> = []) -> UUID? {
+        let connected = connected.filter { !oneOff.contains($0) }
         if let last, connected.contains(last) { return last }
         return connected.first ?? last.flatMap { all.contains($0) ? $0 : nil } ?? all.first
     }
@@ -123,6 +136,52 @@ final class ImageMarks {
         }
         text += "\nSee the picture with the numbered marks drawn on it: image_read with image \"\(id)\" and marks \"\(file)\".\n"
         text += "See it without marks: image_read with image \"\(id)\"."
+        return text
+    }
+
+    /// One picture of a gallery with marks to send: its place from 1, the marks and their marked copy.
+    struct Slide {
+        var number: Int
+        var marks: [ImageMark]
+        var pixelSize: CGSize
+        var marked: String
+    }
+
+    /// The annotations on several pictures of a gallery of `pictures`, in one message.
+    nonisolated static func message(for slides: [Slide], on image: BoardMention, pictures: Int) -> String {
+        let id = image.id.uuidString
+        let count = slides.reduce(0) { $0 + $1.marks.count }
+        var text = "Annotations from the user on the gallery \(image.serialized): \(count) \(count == 1 ? "mark" : "marks") on \(slides.count) of its \(pictures) pictures.\n"
+        text += "Each area is x, y, width, height in that picture's pixels, from the top left corner.\n"
+        for slide in slides {
+            text += "\nPicture \(slide.number), \(Int(slide.pixelSize.width))×\(Int(slide.pixelSize.height)) pixels:\n"
+            for (index, mark) in slide.marks.enumerated() {
+                let area = mark.area.integral
+                let remark = mark.text.replacingOccurrences(of: "\n", with: "\n   ")
+                text += "\(index + 1). Area \(Int(area.minX)), \(Int(area.minY)), \(Int(area.width)), \(Int(area.height))\n   \(remark)\n"
+            }
+            text += "With its numbered marks drawn on it: image_read with image \"\(id)\" and marks \"\(slide.marked)\".\n"
+        }
+        text += "\nSee a picture without marks: image_read with image \"\(id)\" and its number as picture."
+        return text
+    }
+
+    /// The annotations on pictures an agent sent in a chat, answering it there; the marked copies
+    /// go with the message as its files, in the order of `slides`.
+    nonisolated static func chatMessage(for slides: [Slide], pictures: Int) -> String {
+        let count = slides.reduce(0) { $0 + $1.marks.count }
+        var text = "Annotations on the \(pictures == 1 ? "picture" : "pictures") you sent: \(count) \(count == 1 ? "mark" : "marks")"
+        text += pictures == 1 ? ".\n" : " on \(slides.count) of the \(pictures) pictures.\n"
+        text += "Each area is x, y, width, height in the picture's pixels, from the top left corner. "
+        text += "The attached files are the marked pictures, with the numbered marks drawn on them, in this order.\n"
+        for slide in slides {
+            text += "\n" + (pictures == 1 ? "" : "Picture \(slide.number), ") + "\(Int(slide.pixelSize.width))×\(Int(slide.pixelSize.height)) pixels:\n"
+            for (index, mark) in slide.marks.enumerated() {
+                let area = mark.area.integral
+                let remark = mark.text.replacingOccurrences(of: "\n", with: "\n   ")
+                text += "\(index + 1). Area \(Int(area.minX)), \(Int(area.minY)), \(Int(area.width)), \(Int(area.height))\n   \(remark)\n"
+            }
+        }
         return text
     }
 
@@ -195,6 +254,8 @@ struct ImageMarksLayout {
     static let footerHeight: CGFloat = 66
     /// The footer with only the marker, before there is anything to send.
     static let barHeight: CGFloat = 38
+    /// Between the picture and the pen under it.
+    static let footerGap: CGFloat = 8
     static let balloon = CGSize(width: 310, height: 146)
     static let gap: CGFloat = 10
     static let tab = CGSize(width: 24, height: 18)
@@ -211,7 +272,7 @@ struct ImageMarksLayout {
     /// The overlay in the card's coordinates.
     var frame: CGRect {
         CGRect(x: 0, y: ImageRecord.titleHeight, width: picture.width + Self.gap + Self.balloon.width + 4,
-               height: picture.height + Self.footerHeight + Self.balloon.height)
+               height: picture.height + Self.footerGap + Self.footerHeight + Self.balloon.height)
     }
 
     var scale: CGFloat { picture.width / max(pixelSize.width, 1) }
@@ -229,8 +290,10 @@ struct ImageMarksLayout {
     /// The nib a mark was painted with, in overlay points.
     func nib(of mark: ImageMark) -> CGFloat { mark.nib.map { $0 * scale } ?? nib }
     /// Under the picture, in the card's frame: the marker alone, or with the marks and Send when `open`.
-    func footer(open: Bool) -> CGRect {
-        CGRect(x: 0, y: picture.height, width: picture.width, height: open ? Self.footerHeight : Self.barHeight)
+    @MainActor func footer(_ state: ImageMarks) -> CGRect {
+        guard state.footerShown else { return .null }
+        return CGRect(x: 0, y: picture.height + Self.footerGap, width: state.footerIdle ? Self.barHeight : picture.width,
+                      height: state.footerOpen ? Self.footerHeight : Self.barHeight)
     }
 
     func rect(of mark: ImageMark) -> CGRect {
@@ -264,7 +327,7 @@ struct ImageMarksLayout {
 
     /// Whether the annotation chrome takes a click at `point`; elsewhere it goes to the board.
     @MainActor func catches(_ point: CGPoint, _ state: ImageMarks) -> Bool {
-        if footer(open: state.footerOpen).contains(point) { return true }
+        if footer(state).contains(point) { return true }
         if state.marking, CGRect(origin: .zero, size: picture).contains(point) { return true }
         for mark in state.marks {
             if rect(of: mark).contains(point) || tab(of: mark).contains(point) { return true }
@@ -299,7 +362,7 @@ final class ImageMarksHost: ZoomedView {
 
 // MARK: The chrome
 
-private struct MarkButtonStyle: ButtonStyle {
+struct MarkButtonStyle: ButtonStyle {
     enum Kind { case plain, on, prominent }
     var kind = Kind.plain
     @Environment(\.isEnabled) private var isEnabled
@@ -328,6 +391,11 @@ struct ImageMarksView: View {
     let state: ImageMarks
     let id: UUID
     let addAgent: (any AgentProvider) -> Void
+    /// In the gallery: the picture's size on screen, its pixels and the room to its right for a
+    /// balloon. The gallery has its own footer, so none shows here.
+    var shown: CGSize?
+    var pixels: CGSize?
+    var space: CGFloat?
     /// The marker's path while it is being dragged, in overlay points.
     @State private var drawing: [CGPoint]?
     /// Where the pointer is over the picture while marking: the nib's outline shows there.
@@ -335,28 +403,34 @@ struct ImageMarksView: View {
 
     var body: some View {
         if let record = store.image(id) {
-            let layout = ImageMarksLayout(card: record.frame.size, pixelSize: record.pixelSize)
+            let layout = shown.map { ImageMarksLayout(card: CGSize(width: $0.width, height: $0.height + ImageRecord.titleHeight), pixelSize: pixels ?? record.pixelSize) }
+                ?? ImageMarksLayout(card: record.frame.size, pixelSize: record.pixelSize)
             ZStack(alignment: .topLeading) {
                 surface(layout)
                 ForEach(Array(state.marks.enumerated()), id: \.element.id) { index, mark in
                     markView(mark, number: index + 1, layout)
                 }
                 if let drawing { drawn(drawing, layout) }
-                footer(record, layout)
+                if shown == nil { footer(record, layout) }
                 if let index = state.marks.firstIndex(where: { $0.id == state.selected }) {
                     let mark = state.marks[index]
+                    let room = space ?? state.room
                     MarkBalloon(state: state, mark: mark, number: index + 1)
                         .frame(width: ImageMarksLayout.balloon.width, height: ImageMarksLayout.balloon.height)
-                        .offset(x: layout.balloon(of: mark, room: state.room).minX, y: layout.balloon(of: mark, room: state.room).minY)
+                        .offset(x: layout.balloon(of: mark, room: room).minX, y: layout.balloon(of: mark, room: room).minY)
                         .id(mark.id)
                 }
             }
             .frame(width: layout.frame.width, height: layout.frame.height, alignment: .topLeading)
             .coordinateSpace(name: "marks")
             .animation(.snappy, value: state.footerOpen)
+            .animation(.snappy, value: state.footerShown)
             .animation(.snappy, value: state.selected)
         }
     }
+
+    /// The board's zoom on a card; the gallery shows the picture at its own size.
+    private var zoom: CGFloat { shown == nil ? state.zoom : 1 }
 
     private func toggleMarker() {
         state.marking.toggle()
@@ -414,7 +488,7 @@ struct ImageMarksView: View {
             let nib = layout.nib * state.size.factor
             Circle()
                 .fill(Theme.accent.opacity(0.18))
-                .strokeBorder(Theme.ink.opacity(0.85), lineWidth: 1.5 / max(state.zoom, 0.1))
+                .strokeBorder(Theme.ink.opacity(0.85), lineWidth: 1.5 / max(zoom, 0.1))
                 .frame(width: nib, height: nib)
                 .offset(x: hover.x - nib / 2, y: hover.y - nib / 2)
                 .allowsHitTesting(false)
@@ -426,7 +500,7 @@ struct ImageMarksView: View {
         let area = layout.area(ofStroke: points, nib: nib)
         let rect = layout.rect(of: ImageMark(area: area))
         return ZStack(alignment: .topLeading) {
-            MarkerInk(points: points, nib: nib, scale: state.zoom)
+            MarkerInk(points: points, nib: nib, scale: zoom)
             Color.clear
                 .frame(width: rect.width, height: rect.height)
                 .overlay(alignment: .bottomTrailing) {
@@ -447,7 +521,7 @@ struct ImageMarksView: View {
         let rect = layout.rect(of: mark)
         let selected = mark.id == state.selected
         MarkerInk(points: mark.path(nib: layout.nib(of: mark) / layout.scale).map { CGPoint(x: $0.x * layout.scale, y: $0.y * layout.scale) },
-                  nib: layout.nib(of: mark), scale: state.zoom, key: mark.id)
+                  nib: layout.nib(of: mark), scale: zoom, key: mark.id)
             .opacity(selected ? 1 : 0.8)
         Color.clear
             .frame(width: rect.width, height: rect.height)
@@ -469,11 +543,29 @@ struct ImageMarksView: View {
 
     // MARK: Footer
 
-    private func footer(_ record: ImageRecord, _ layout: ImageMarksLayout) -> some View {
-        let agents = store.agents(in: record.worktree).filter { $0.runner == nil }
-        let connected = store.connections.compactMap { $0.other(than: id) }.filter { peer in agents.contains { $0.id == peer } }
-        let recommended = ImageMarks.recommended(connected: connected, last: store.lastMarkedAgent, all: agents.map(\.id))
-        let target = agents.first { $0.id == state.agent } ?? agents.first { $0.id == recommended }
+    /// Under the picture, apart from it: the pen alone on hover, the whole bar while marking or with marks to send.
+    @ViewBuilder private func footer(_ record: ImageRecord, _ layout: ImageMarksLayout) -> some View {
+        if state.footerShown && state.footerIdle {
+            Button { toggleMarker() } label: {
+                Image(systemName: "highlighter").font(.system(size: 13, weight: .semibold))
+                    .frame(width: ImageMarksLayout.barHeight, height: ImageMarksLayout.barHeight)
+                    .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                    .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Theme.ink)
+            .help(L("Drag over the picture to mark an area and say what should change there."))
+            .accessibilityLabel(L("Mark"))
+            .offset(y: layout.picture.height + ImageMarksLayout.footerGap)
+            .transition(.scale(scale: 0.85, anchor: .topLeading).combined(with: .opacity))
+        } else if state.footerShown {
+            bar(record, layout)
+                .transition(.opacity)
+        }
+    }
+
+    private func bar(_ record: ImageRecord, _ layout: ImageMarksLayout) -> some View {
+        let (agents, connected, recommended, target) = store.markTarget(of: record, state)
         let count = state.kept.count
         return VStack(alignment: .leading, spacing: 5) {
             if let sent = state.sent {
@@ -528,7 +620,7 @@ struct ImageMarksView: View {
                     }
                     if state.footerOpen {
                         Button(L("Send")) {
-                            if let target { Task { await store.sendMarks(of: id, to: target.id) } }
+                            if let target { Task { await store.sendMarks(of: id, to: target.id, remember: target.id == recommended) } }
                         }
                         .buttonStyle(MarkButtonStyle(kind: .prominent))
                         .disabled(target == nil || state.sending)
@@ -549,10 +641,10 @@ struct ImageMarksView: View {
         }
         .lineLimit(1)
         .padding(.horizontal, 10)
-        .frame(width: layout.picture.width, height: layout.footer(open: state.footerOpen).height, alignment: .leading)
-        .background(Theme.surfaceDeep, in: UnevenRoundedRectangle(bottomLeadingRadius: Theme.Radius.card, bottomTrailingRadius: Theme.Radius.card))
-        .clipped()
-        .offset(y: layout.picture.height)
+        .frame(width: layout.picture.width, height: layout.footer(state).height, alignment: .leading)
+        .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+        .offset(y: layout.picture.height + ImageMarksLayout.footerGap)
     }
 
     @ViewBuilder private var addAgentButton: some View {
@@ -571,6 +663,22 @@ struct ImageMarksView: View {
             .buttonStyle(MarkButtonStyle())
             .fixedSize()
         }
+    }
+}
+
+extension AgentStore {
+    /// Who an image's annotations can go to: the board's agents, those connected to the image, the
+    /// recommended one and the one Send goes to (the user's pick, else the recommended).
+    func markTarget(of record: ImageRecord, _ state: ImageMarks) -> (agents: [AgentRecord], connected: [UUID], recommended: UUID?, target: AgentRecord?) {
+        // A chat's pictures go back to the agent that sent them, and only to it.
+        if let gallery = chatGalleries[record.id] {
+            let sender = gallery.sender.flatMap { self.record($0) }
+            return (sender.map { [$0] } ?? [], sender.map { [$0.id] } ?? [], sender?.id, sender)
+        }
+        let agents = agents(in: record.worktree).filter { $0.runner == nil }
+        let connected = connections.compactMap { $0.other(than: record.id) }.filter { peer in agents.contains { $0.id == peer } }
+        let recommended = ImageMarks.recommended(connected: connected, last: lastMarkedAgent, all: agents.map(\.id), oneOff: state.oneOff)
+        return (agents, connected, recommended, agents.first { $0.id == state.agent } ?? agents.first { $0.id == recommended })
     }
 }
 

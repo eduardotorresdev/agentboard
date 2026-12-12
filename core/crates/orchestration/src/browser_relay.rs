@@ -9,7 +9,7 @@ use crate::orchestrator::Turn;
 pub(crate) struct BrowserRelay;
 
 fn target_argument() -> Value {
-    json!({"type": "string", "description": "A ref from the latest browser_snapshot (e.g. e12), or a Playwright selector."})
+    json!({"type": "string", "description": "A ref from the latest browser_snapshot (e.g. e12), or a CSS selector."})
 }
 
 fn schema(mut properties: Value, required: &[&str]) -> Value {
@@ -36,7 +36,7 @@ impl<'a> ToolProvider<Turn<'a>> for BrowserRelay {
                 "browser_open",
                 "Adds a browser card to the board next to you, connected to you, and opens a URL in it when given. Needs the board open.",
                 json!({"type": "object", "properties": {
-                    "device": {"type": "string", "enum": ["desktop", "phone", "tablet"], "description": "Screen it emulates: desktop (1280 × 720, default), phone (iPhone 17) or tablet (iPad Pro 11)."},
+                    "device": {"type": "string", "enum": ["desktop", "phone", "tablet"], "description": "Screen size it uses: desktop (1280 × 720, default), phone (iPhone 17 size and user agent, no touch) or tablet (iPad Pro 11, likewise)."},
                     "name": {"type": "string", "description": "Card name. Named after the device when left out."},
                     "url": {"type": "string", "description": "Page to open. A bare host gets https:// (http:// for localhost)."},
                 }, "required": []}),
@@ -58,7 +58,7 @@ impl<'a> ToolProvider<Turn<'a>> for BrowserRelay {
                 "The page's accessibility tree as text, with a ref per element to act on. Cheaper and more precise than a screenshot.",
                 schema(
                     json!({
-                        "target": {"type": "string", "description": "Only this element's subtree (a ref or a selector)."},
+                        "target": {"type": "string", "description": "Only this element's subtree (a ref or a CSS selector)."},
                         "depth": {"type": "integer", "description": "How many levels deep to go."},
                     }),
                     &[],
@@ -71,7 +71,7 @@ impl<'a> ToolProvider<Turn<'a>> for BrowserRelay {
             ),
             tool(
                 "browser_click",
-                "Clicks an element (a tap on touch devices), or a point in CSS pixels.",
+                "Clicks an element, or a point in CSS pixels.",
                 schema(
                     json!({
                         "target": target_argument(),

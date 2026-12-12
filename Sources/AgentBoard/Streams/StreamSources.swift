@@ -32,15 +32,20 @@ extension SimulatorStore: StreamSource {
     }
 }
 
-/// Browser cards: the page's screencast, input as the card's own.
+/// Browser cards: the page as H.264 (encoded here only while someone watches), input as the
+/// card's own.
 extension BrowserStore: StreamSource {
     func stream(_ card: UUID, to sink: @escaping StreamTaps.Sink) -> (() -> Void)? {
         guard pages[card] != nil else { return nil }
+        let first = !taps.watched(card)
+        // A stale header from an earlier stream would reach the first watcher before the new one.
+        if first { taps.reset(card) }
         let id = taps.add(card, sink)
-        Task { _ = try? await call("screencast", on: card, ["on": true]) }
+        // A later watcher got the cached header from `add`; it only needs a key frame.
+        if first { resumeStream(card) } else { requestKeyFrame(card) }
         return { [weak self] in
-            guard let self, self.taps.remove(card, id), self.pages[card]?.phase == .open else { return }
-            self.host.post("screencast", ["block": card.uuidString, "on": false])
+            guard let self, self.taps.remove(card, id) else { return }
+            self.tabs[card]?.stopStream()
         }
     }
 
@@ -56,12 +61,10 @@ extension BrowserStore: StreamSource {
         }
     }
 
-    /// Every JPEG stands alone.
-    func requestKeyFrame(_ card: UUID) {}
+    func requestKeyFrame(_ card: UUID) { tabs[card]?.requestKeyFrame() }
 
-    /// A watched page that failed (its sidecar stopped, the page crashed) opens again by itself,
-    /// whether or not the Mac board shows the card; `resumeStream` then restarts its stream. A
-    /// sidecar that keeps failing is tried every 2 s while someone watches.
+    /// A watched page that failed (it crashed) opens again by itself, whether or not the Mac
+    /// board shows the card; `resumeStream` then restarts its stream.
     func recoverStream(_ card: UUID) {
         guard taps.watched(card), case .failed = pages[card]?.phase else { return }
         Task { @MainActor in
@@ -71,11 +74,13 @@ extension BrowserStore: StreamSource {
         }
     }
 
-    /// The card's page opened again (its sidecar restarted, its profile changed): a stream
-    /// watching it starts over on the new page, header first.
+    /// The card's page is open (again: its profile or device changed): a stream watching it
+    /// starts over on it, header first.
     func resumeStream(_ card: UUID) {
-        guard taps.watched(card) else { return }
+        guard taps.watched(card), let tab = tabs[card], pages[card]?.phase == .open else { return }
         taps.reset(card)
-        host.post("screencast", ["block": card.uuidString, "on": true])
+        taps.send(card, .header(.init(kind: "h264", width: tab.size.width, height: tab.size.height, units: "points")))
+        let taps = taps
+        tab.startStream { taps.send(card, .video($0)) }
     }
 }
