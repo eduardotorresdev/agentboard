@@ -1887,14 +1887,19 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
             }
             return syncLayers()
         }
-        guard let interaction, let frame = frame(of: interaction.id) else { return }
-        for id in interaction.group?.keys.filter({ $0 != interaction.id }) ?? [] {
-            if let moved = self.frame(of: id) { setFrame(moved, for: id, persist: true) }
+        guard let interaction, var frame = frame(of: interaction.id) else { return }
+        // A press the pointer barely moved from is a click: the cards stay where they were. The
+        // frames can't tell, a drag of a fraction of a point rounds them (`integral`).
+        let point = convert(event.locationInWindow, from: nil)
+        let clicked = interaction.kind == .move && hypot(point.x - interaction.start.x, point.y - interaction.start.y) < 3
+        if clicked { frame = interaction.frame }
+        for (id, original) in interaction.group ?? [:] where id != interaction.id {
+            if let moved = clicked ? original : self.frame(of: id) { setFrame(moved, for: id, persist: true) }
         }
         setFrame(frame, for: interaction.id, persist: true)
         self.interaction = nil
         // A click on a gallery's picture, not a drag: the gallery opens.
-        if interaction.kind == .move, frame == interaction.frame, let record = store.image(interaction.id), record.pictures.count > 1,
+        if clicked, let record = store.image(interaction.id), record.pictures.count > 1,
            local(world(convert(event.locationInWindow, from: nil)), in: frame).y > ImageRecord.titleHeight {
             openGallery(record.id)
         }
