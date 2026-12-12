@@ -286,6 +286,8 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
     private var markHosts: [UUID: ImageMarksHost] = [:]
     /// A gallery open in its lightbox, over the window.
     private var galleryHost: GalleryHost?
+    /// `AGENTBOARD_SHOW=gallery` opens the first picture's gallery once, to look at it.
+    private var showsSampleGallery = DebugShow.items.contains("gallery")
     /// The runner control under the pointer.
     private var hoveredRunnerControl: (card: UUID, control: RunnerControl)?
     private var browserCards: [UUID: BrowserCardLayer] = [:]
@@ -3832,6 +3834,8 @@ extension BoardView {
         let model = GalleryModel(store: store, id: id)
         let host = GalleryHost(model: model) { [weak self] in self?.addAgent($0) }
         model.close = { [weak self] in self?.closeGallery() }
+        // Sized by its frame: the window's layout never asks for its ideal sizes.
+        host.sizingOptions = []
         host.frame = content.bounds
         host.autoresizingMask = [.width, .height]
         content.addSubview(host)
@@ -3850,6 +3854,10 @@ extension BoardView {
     /// Images sit above the post-its and below the browsers, in their own stacking order.
     fileprivate func syncImages(scale: CGFloat) {
         let records = store.images(in: worktree)
+        if showsSampleGallery, let first = records.first {
+            showsSampleGallery = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.openGallery(first.id) }
+        }
         let ids = Set(records.map(\.id))
         for (id, card) in imageCards where !ids.contains(id) {
             card.video?.pause()
