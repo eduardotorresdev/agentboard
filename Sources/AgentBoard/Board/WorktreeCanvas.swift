@@ -23,6 +23,8 @@ struct WorktreeCanvas: View {
     /// The stores of the hosts opened here: each keeps its board built, for `hiddenBoardsTTL`
     /// after the last switch between hosts.
     @State private var opened: [AgentStore] = []
+    /// The canvas tools' own width: their scroll view is never wider.
+    @State private var toolsWidth: CGFloat?
     private static let hiddenBoardsTTL: Duration = .seconds(30 * 60)
 
     /// One board per host opened, only `agents`' on show: going back to a host doesn't build
@@ -58,11 +60,13 @@ struct WorktreeCanvas: View {
             HStack(alignment: .bottom, spacing: 12) {
                 Color.clear.frame(width: 0, height: 0)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                // Narrow windows scroll the tools: nothing overlaps.
-                ViewThatFits(in: .horizontal) {
+                // Narrow windows scroll the tools: nothing overlaps. Never wider than the tools, so they
+                // stay centered; a ViewThatFits here built both rows again at every layout.
+                ScrollView(.horizontal, showsIndicators: false) {
                     CanvasToolbar(board: board, hasFiles: title == nil, onHost: worktree.host != nil, hostName: agents.host?.name)
-                    ScrollView(.horizontal, showsIndicators: false) { CanvasToolbar(board: board, hasFiles: title == nil, onHost: worktree.host != nil, hostName: agents.host?.name) }
+                        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { toolsWidth = $0 }
                 }
+                .frame(maxWidth: toolsWidth)
                 .layoutPriority(1)
                 VStack(alignment: .trailing, spacing: 8) {
                     if !board.isZen {
