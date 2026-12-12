@@ -298,6 +298,9 @@ struct CatalogRelayHostIDTests {
         let organization = UUID()
         try mac.database.saveOrganization(Organization(id: organization, name: "Team", color: 1))
         try mac.database.insertProject(name: "app", path: "/p/app", organization: organization)
+        // Only workspaces go up: the second worktree is the user's.
+        let project = try #require(mac.database.projects(in: organization).first)
+        try mac.database.addWorkspace(Worktree(path: "/p/app-fix", branch: nil).id, to: project.id)
         let catalog = FakeCatalog()
         _ = try await mac.sync(catalog, host: id) { [Worktree(path: $0, branch: "main", host: nil), Worktree(path: $0 + "-fix", branch: "fix", host: nil)] }
         #expect(catalog.current.worktrees.map(\.host) == [id, id])
