@@ -32,7 +32,10 @@ class ZoomedView: NSView {
 
     init(content: some View) {
         super.init(frame: .zero)
-        addSubview(NSHostingView(rootView: Zoomed(host: host) { content }))
+        let hosting = NSHostingView(rootView: Zoomed(host: host) { content })
+        // Sized by its frame: its ideal sizes are never asked for.
+        hosting.sizingOptions = []
+        addSubview(hosting)
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }

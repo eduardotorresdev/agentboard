@@ -182,6 +182,12 @@ struct Board: NSViewRepresentable {
         if controller.pendingReveal != nil { DispatchQueue.main.async { view.revealPending() } }
     }
 
+    /// The board fills what it is given: without this, every layout of the window measures the
+    /// board's whole view tree through Auto Layout.
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: BoardView, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
     static func dismantleNSView(_ view: BoardView, coordinator: ()) {
         view.closeStaleForwards(leaving: true)
         view.releaseTerminals()
@@ -3659,8 +3665,10 @@ extension BoardView {
                 let content = NSHostingView(rootView: Zoomed(host: host) {
                     FileTreeView(store: fileTrees, id: record.id, model: fileTrees.browser(for: record))
                 })
+                content.sizingOptions = []
                 let barHost = FileTreeHost()
                 let bar = NSHostingView(rootView: Zoomed(host: barHost) { SendAnnotationsBar(store: fileTrees, id: record.id) })
+                bar.sizingOptions = []
                 let views = (host: host, content: content as NSView, bar: bar as NSView, barHost: barHost)
                 fileTreeViews[record.id] = views
                 return views
@@ -3744,6 +3752,7 @@ extension BoardView {
             let views = chatViews[record.id] ?? {
                 let host = FileTreeHost()
                 let content = NSHostingView(rootView: Zoomed(host: host) { ChatView(chats: chats, id: record.id) })
+                content.sizingOptions = []
                 let views = (host: host, content: content as NSView)
                 chatViews[record.id] = views
                 return views
@@ -4103,6 +4112,7 @@ extension BoardView {
             let views = eventSourceViews[record.id] ?? {
                 let host = FileTreeHost()
                 let content = NSHostingView(rootView: Zoomed(host: host) { EventSourceView(store: store, id: record.id) })
+                content.sizingOptions = []
                 let views = (host: host, content: content as NSView)
                 eventSourceViews[record.id] = views
                 return views

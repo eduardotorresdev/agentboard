@@ -19,7 +19,10 @@ struct SidebarFooter: View {
                 CaffeinateButton()
                 ZenButton(board: board).frame(width: 86)
             }
-            AppGauges(agents: hosts.local, projects: projects)
+            // The gauges animate every two seconds: in the window's graph each of those frames
+            // lays the whole window out again.
+            OwnGraph(takesClicks: true) { AppGauges(agents: hosts.local, projects: projects) }
+                .frame(height: AppGauge.height)
             HostsControl(hosts: hosts)
             AgentUsageBlock(organization: organization)
         }
@@ -405,6 +408,7 @@ private struct AppGauge: View {
     let symbol: String
     let value: String?
     let points: [Double]
+    static let height: CGFloat = 32
 
     var body: some View {
         HStack(spacing: 6) {
@@ -419,7 +423,7 @@ private struct AppGauge: View {
         .font(Theme.Font.caption.weight(.semibold).monospacedDigit())
         .padding(.horizontal, 10)
         .frame(maxWidth: .infinity)
-        .frame(height: 32)
+        .frame(height: Self.height)
         .background(alignment: .bottom) { chart.padding(.top, 10) }
         .background(Theme.surface, in: blockShape)
         .clipShape(blockShape)

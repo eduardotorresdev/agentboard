@@ -1,0 +1,15 @@
+# Tests the Mac app (Swift), the same way a Mac does, so a change can be checked without
+# loading the developer's machine.
+name: app
+on:
+  push:
+    paths: ["Sources/**", "Tests/**", "Package.swift", "Package.resolved", "scripts/test-safe", ".github/workflows/app.yml"]
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift --version
+      - run: scripts/test-safe

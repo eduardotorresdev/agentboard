@@ -25,11 +25,13 @@ struct SkyBlobEmptyState: View {
 /// each of its frames has the whole window laid out, rendered and committed. Built once: what
 /// it shows doesn't follow later changes of the view that holds it.
 struct OwnGraph<Content: View>: NSViewRepresentable {
+    /// Whether its content takes clicks; otherwise they go to what is under it.
+    var takesClicks = false
     @ViewBuilder var content: Content
 
     func makeNSView(context: Context) -> NSView {
         // A plain view around the hosting view, so its updates never mark the window's graph.
-        let container = Passthrough()
+        let container = takesClicks ? NSView() : Passthrough()
         let host = NSHostingView(rootView: content)
         // Sized by its frame: its ideal sizes are never asked for.
         host.sizingOptions = []
@@ -41,7 +43,6 @@ struct OwnGraph<Content: View>: NSViewRepresentable {
     func updateNSView(_ view: NSView, context: Context) {}
 
     private final class Passthrough: NSView {
-        // Clicks go to what is under it.
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
 }
