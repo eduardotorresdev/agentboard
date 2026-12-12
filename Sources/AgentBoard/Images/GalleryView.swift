@@ -116,6 +116,27 @@ final class GalleryHost: NSHostingView<GalleryView> {
     }
 }
 
+/// The lightbox in the window's root view, where it gets its clicks and takes the keys.
+struct GalleryLayer: NSViewRepresentable {
+    let model: GalleryModel
+    let addAgent: (any AgentProvider) -> Void
+
+    func makeNSView(context: Context) -> GalleryHost {
+        let host = GalleryHost(model: model, addAgent: addAgent)
+        // Sized by its frame: the window's layout never asks for its ideal sizes.
+        host.sizingOptions = []
+        // Once it is in the window.
+        DispatchQueue.main.async { [weak host] in host?.window?.makeFirstResponder(host) }
+        return host
+    }
+
+    func updateNSView(_ host: GalleryHost, context: Context) {}
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: GalleryHost, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
+}
+
 /// A gallery in a lightbox: one picture at a time, like slides, each marked with the pen; Send
 /// delivers every picture's marks in one message.
 struct GalleryView: View {
