@@ -12,4 +12,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: swift --version
+      # The tests that launch the core look for the binary a plain build leaves in .build/debug.
+      - run: swift build --product AgentBoardCore
       - run: scripts/test-safe
