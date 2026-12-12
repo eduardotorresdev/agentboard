@@ -144,7 +144,9 @@ final class AgentLinks {
         guard let other = link.other(than: end) else { return "" }
         let current = store(other.host)?.record(other.agent)?.name ?? other.name
         let elsewhere = other.host != end.host ? " on \(other.hostName)" : ""
-        return "\(current) (\(other.place)\(elsewhere))"
+        // As the board registers it: a long machine name is cut to the cap.
+        let name = "\(current) (\(other.place)\(elsewhere))"
+        return BoardName.clean(name) ?? name
     }
 
     /// The relays on `host`'s boards.

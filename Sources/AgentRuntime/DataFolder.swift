@@ -39,7 +39,12 @@ public enum DataFolder {
     }
 
     // The volume is case-insensitive: compare resolved paths without case.
-    private static func key(_ url: URL) -> String { url.resolvingSymlinksInPath().standardizedFileURL.path.lowercased() }
+    private static func key(_ url: URL) -> String {
+        // A link to a folder that isn't there yet isn't resolved: follow it by hand.
+        let url = (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path))
+            .map { URL(fileURLWithPath: $0, relativeTo: url.deletingLastPathComponent()) } ?? url
+        return url.resolvingSymlinksInPath().standardizedFileURL.path.lowercased()
+    }
 
     static func isReal(_ folder: URL) -> Bool { realFolders.map(key).contains(key(folder)) }
 
