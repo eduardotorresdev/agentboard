@@ -1,3 +1,4 @@
+import ChatMarkup
 import PhotosUI
 import QuickLook
 import SwiftUI
@@ -32,86 +33,28 @@ struct ChatMessage: Codable, Hashable, Identifiable {
     }
 }
 
-/// Naming an agent in a group chat, as the Mac does (`ChatMention`, Sources/Orchestration/Chat.swift).
-enum ChatMention {
-    /// What follows the `@` the user is typing at the end of `draft`, if any.
-    static func query(in draft: String) -> String? {
-        guard let at = draft.lastIndex(of: "@") else { return nil }
-        let typed = draft[draft.index(after: at)...]
-        guard at == draft.startIndex || draft[draft.index(before: at)].isWhitespace,
-              !typed.contains("\n"), typed.count <= 40 else { return nil }
-        return String(typed)
-    }
+/// A message's text, markdown and HTML alike, as `ChatMarkup` lays it out (the Mac shows the same),
+/// each agent it names as a tag. Its own view, so typing in the field doesn't lay every message out again.
+private struct ChatText: View {
+    let text: String
+    let mine: Bool
+    /// The group's agents: `@Name` shows as a tag, their mark and name.
+    var tags: [ChatTag] = []
+    /// The message a reply answers: small and tight.
+    var quote = false
 
-    /// The names that fit what is typed after the `@`.
-    static func matches(_ query: String, in names: [String]) -> [String] {
-        names.filter { $0.lowercased().hasPrefix(query.lowercased()) && $0.count > query.count }
-    }
-
-    /// The name `text` ends with as a whole `@Name` (case ignored), the longest that fits: typing a
-    /// space after it makes it a tag. Its range covers the `@`.
-    static func finished(_ text: String, names: [String]) -> (range: Range<String.Index>, name: String)? {
-        for name in names.sorted(by: { $0.count > $1.count }) where !name.isEmpty {
-            let needle = "@" + name
-            guard text.count >= needle.count else { continue }
-            let start = text.index(text.endIndex, offsetBy: -needle.count)
-            guard text[start...].caseInsensitiveCompare(needle) == .orderedSame,
-                  start == text.startIndex || text[text.index(before: start)].isWhitespace else { continue }
-            return (start..<text.endIndex, name)
+    var body: some View {
+        let style = ChatMarkup.Style(muted: mine ? Theme.onAccent : Theme.inkMuted, code: Theme.ink, codeFill: Theme.surface,
+                                     tagFill: mine ? Theme.accentText.opacity(0.35) : Theme.accentSoft,
+                                     size: quote ? Theme.Font.captionSize : Theme.Font.bodySize,
+                                     codeSize: quote ? Theme.Font.captionSize : Theme.Font.labelSize, compact: quote)
+        ChatMarkup.tagged(ChatMarkup.attributed(text, style: style), names: tags.map(\.name), style: style) { name in
+            tags.first { $0.name == name }?.icon.map { Image(uiImage: $0) }
         }
-        return nil
-    }
-
-    /// `text` cut where it names an agent with `@Name` (case ignored, a whole word, the longest name
-    /// first): the plain pieces with nil, each mention with the agent's name as written in `names`.
-    static func segments(_ text: String, names: [String]) -> [(text: String, name: String?)] {
-        let sorted = names.filter { !$0.isEmpty }.sorted { $0.count > $1.count }
-        var parts: [(text: String, name: String?)] = []
-        var plain = "", index = text.startIndex
-        while index < text.endIndex {
-            let atWordStart = index == text.startIndex || !text[text.index(before: index)].isLetter && !text[text.index(before: index)].isNumber
-            if text[index] == "@", atWordStart, let name = sorted.first(where: { name in
-                guard let end = text.index(index, offsetBy: name.count + 1, limitedBy: text.endIndex) else { return false }
-                let next = end < text.endIndex ? text[end] : nil
-                return text[text.index(after: index)..<end].caseInsensitiveCompare(name) == .orderedSame
-                    && next.map { !$0.isLetter && !$0.isNumber } ?? true
-            }) {
-                if !plain.isEmpty { parts.append((plain, nil)) }
-                plain = ""
-                parts.append((String(text[index..<text.index(index, offsetBy: name.count + 1)]), name))
-                index = text.index(index, offsetBy: name.count + 1)
-            } else {
-                plain.append(text[index])
-                index = text.index(after: index)
-            }
-        }
-        if !plain.isEmpty { parts.append((plain, nil)) }
-        return parts
-    }
-
-    /// `draft` with the `@` being typed completed to `name`.
-    static func complete(_ draft: String, with name: String) -> String {
-        guard let at = draft.lastIndex(of: "@") else { return draft }
-        return String(draft[..<at]) + "@" + name + " "
-    }
-}
-
-/// A reply carries the message it answers as a markdown quote ahead of the text, so the agent
-/// reads it too; the bubble shows it apart.
-enum ChatQuote {
-    static func compose(_ text: String, quoting quoted: String) -> String {
-        let short = quoted.count > 300 ? String(quoted.prefix(300)) + "…" : quoted
-        return short.split(separator: "\n", omittingEmptySubsequences: false).map { "> " + $0 }.joined(separator: "\n") + "\n\n" + text
-    }
-
-    /// The leading quote, if any, and the rest.
-    static func split(_ text: String) -> (quote: String?, body: String) {
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
-        let quoted = lines.prefix { $0.hasPrefix(">") }
-        guard !quoted.isEmpty, quoted.count < lines.count else { return (nil, text) }
-        let quote = quoted.map { line in line.dropFirst().drop(while: { $0 == " " }) }.joined(separator: "\n")
-        let body = lines.dropFirst(quoted.count).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        return (quote, body)
+        .font(.system(size: style.size))
+        .foregroundStyle(mine ? Theme.onAccent : Theme.ink)
+        .tint(mine ? Theme.onAccent : Theme.accentText)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -134,6 +77,8 @@ struct ChatPage: View {
     @State private var swipe: (id: UUID, x: CGFloat)?
     /// A message's file the system shows full screen (Quick Look), to read, share or open elsewhere.
     @State private var opened: URL?
+    /// A message's HTML page open full screen, live.
+    @State private var page: URL?
     /// A message's pictures opened large, to zoom, move and mark.
     @State private var gallery: Media?
 
@@ -166,6 +111,10 @@ struct ChatPage: View {
         .animation(.smooth, value: link.chatMessages)
         .animation(.snappy, value: replying)
         .quickLookPreview($opened)
+        .navigationDestination(item: $page) { url in
+            ChatWebPage(url: url).ignoresSafeArea(edges: .bottom).background(Theme.canvas)
+                .navigationTitle(url.lastPathComponent).navigationBarTitleDisplayMode(.inline)
+        }
     }
 
     private var title: some View {
@@ -219,29 +168,9 @@ struct ChatPage: View {
 
     private static let bottom = "bottom"
 
-    /// `text` as markdown, each agent it names as a tag: the agent's mark, then its name on a soft fill.
-    private func tagged(_ text: String, mine: Bool) -> Text {
-        let parts = ChatMention.segments(text, names: tags.map(\.name))
-        guard parts.contains(where: { $0.name != nil }) else { return Text(LocalizedStringKey(text)) }
-        var result = Text(verbatim: "")
-        for part in parts {
-            guard let name = part.name, let tag = tags.first(where: { $0.name == name }) else {
-                result = Text("\(result)\(Text(LocalizedStringKey(part.text)))")
-                continue
-            }
-            if let icon = tag.icon { result = Text("\(result)\(Image(uiImage: icon)) ") }
-            var label = AttributedString(tag.name)
-            label.font = Theme.Font.body.weight(.semibold)
-            label.backgroundColor = mine ? Theme.accentText.opacity(0.35) : Theme.accentSoft
-            result = Text("\(result)\(label)")
-        }
-        return result
-    }
-
     /// `forcing`: under the last held message, the agents whose held messages Force send delivers.
     private func bubble(_ message: ChatMessage, sender: String?, held: Bool, forcing: [UUID]) -> some View {
         let parts = ChatQuote.split(message.text)
-        let ink = message.mine ? Theme.onAccent : Theme.ink
         return VStack(alignment: .trailing, spacing: 6) { HStack {
             if message.mine { Spacer(minLength: 48) }
             VStack(alignment: .trailing, spacing: 4) {
@@ -250,8 +179,7 @@ struct ChatPage: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 if let quote = parts.quote {
-                    Text(quote).font(Theme.Font.caption).foregroundStyle(ink).lineLimit(3)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    ChatText(text: quote, mine: message.mine, tags: tags, quote: true).lineLimit(3)
                         .padding(.horizontal, 8).padding(.vertical, 6)
                         .background(Theme.surface.opacity(message.mine ? 0.35 : 1), in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                 }
@@ -264,14 +192,11 @@ struct ChatPage: View {
                     }
                 }
                 ForEach(files.filter { !ChatPictures.isPicture($0.element) }, id: \.offset) { index, path in
-                    ChatFile(link: link, path: path, copy: ChatFile.copy(of: message, index: index, path: path)) { opened = $0 }
+                    ChatFile(link: link, path: path, copy: ChatFile.copy(of: message, index: index, path: path)) { url in
+                        if ChatFile.isPage(path) { page = url } else { opened = url }
+                    }
                 }
-                if !parts.body.isEmpty {
-                    tagged(parts.body, mine: message.mine).font(Theme.Font.body)
-                        .foregroundStyle(ink)
-                        .tint(message.mine ? Theme.onAccent : Theme.accentText)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
+                if !parts.body.isEmpty { ChatText(text: parts.body, mine: message.mine, tags: tags) }
                 HStack(spacing: 4) {
                     if held { Image(systemName: "clock").accessibilityLabel("Sending") }
                     Text(message.time, format: .dateTime.hour().minute())
@@ -322,7 +247,7 @@ struct ChatPage: View {
                         if group, let name = agents.first(where: { $0.id == quoted.agent })?.name {
                             Text("To \(name) only").font(Theme.Font.caption.weight(.semibold)).foregroundStyle(Theme.accentText).lineLimit(1)
                         }
-                        Text(ChatQuote.split(quoted.text).body).font(Theme.Font.caption).foregroundStyle(Theme.inkMuted).lineLimit(2)
+                        ChatText(text: ChatQuote.split(quoted.text).body, mine: false, quote: true).foregroundStyle(Theme.inkMuted).lineLimit(2)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     Button { withAnimation(.snappy) { replying = nil } } label: {
@@ -482,7 +407,8 @@ struct ChatPage: View {
 
 /// A file in a chat message, as messaging apps show one: a picture as a preview, any other file
 /// as a row with its icon, name, kind and size. A tap brings it from the host (once) and shows it
-/// in Quick Look, where the share button opens it in another app.
+/// in Quick Look, where the share button opens it in another app. An HTML page shows live, as the
+/// agent wrote it (`ChatWebPage`, the Mac's too), and a tap opens it full screen, to scroll and use.
 struct ChatFile: View {
     let link: HostLink
     let path: String
@@ -493,6 +419,15 @@ struct ChatFile: View {
     @State private var loading = false
     @State private var missing = false
     @State private var size: Int?
+    /// The page's copy on the phone, and how tall it lays out; the message shows it up to `pageLimit`.
+    @State private var page: URL?
+    @State private var pageHeight: CGFloat = 160
+    private static let pageLimit: CGFloat = 360
+
+    /// An HTML page: shown live in the message, and opened as a page rather than in Quick Look.
+    static func isPage(_ path: String) -> Bool {
+        UTType(filenameExtension: (path as NSString).pathExtension)?.conforms(to: .html) == true
+    }
 
     /// The largest file brought from the host.
     static let limit = 256 * 1024 * 1024
@@ -513,6 +448,14 @@ struct ChatFile: View {
                 Image(uiImage: picture).resizable().scaledToFill()
                     .frame(width: 220, height: min(220, 220 * picture.size.height / max(picture.size.width, 1)))
                     .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+            } else if let page {
+                // Not for the finger: the conversation scrolls over it, and a tap opens it.
+                VStack(spacing: 0) {
+                    ChatWebPage(url: page, height: $pageHeight).frame(height: min(pageHeight, Self.pageLimit)).allowsHitTesting(false)
+                    row
+                }
+                .frame(width: 240)
+                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
             } else {
                 row
             }
@@ -521,9 +464,9 @@ struct ChatFile: View {
         .accessibilityLabel(name)
         .task(id: path) {
             if FileManager.default.fileExists(atPath: copy.path) { size = Self.size(of: copy) }
-            // A picture shows what it holds, so it comes at once; other files on a tap.
-            guard isPicture, let url = await fetch() else { return }
-            picture = UIImage(contentsOfFile: url.path)
+            // A picture or a page shows what it holds, so it comes at once; other files on a tap.
+            guard isPicture || Self.isPage(path), let url = await fetch() else { return }
+            if isPicture { picture = UIImage(contentsOfFile: url.path) } else { page = url }
         }
     }
 

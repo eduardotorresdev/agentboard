@@ -64,6 +64,9 @@ final class BoardController {
     /// The board's current zoom, 1 = actual size.
     fileprivate(set) var zoom: CGFloat = 1
 
+    /// The gallery open in its lightbox; the window's root view shows it over everything.
+    var gallery: GalleryModel?
+
     func add(_ provider: any AgentProvider) { view?.addAgent(provider) }
     /// The provider of the agent last added to a board, which `addLastAgent` adds again.
     static let lastAgentKey = "lastAgentProvider"
@@ -284,8 +287,6 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
     private var balloons: [UUID: (view: ZoomedView, model: DecisionBalloonModel)] = [:]
     /// The annotation chrome over each picture.
     private var markHosts: [UUID: ImageMarksHost] = [:]
-    /// A gallery open in its lightbox, over the window.
-    private var galleryHost: GalleryHost?
     /// `AGENTBOARD_SHOW=gallery` opens the first picture's gallery once, to look at it.
     private var showsSampleGallery = DebugShow.items.contains("gallery")
     /// The runner control under the pointer.
@@ -1887,14 +1888,19 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
             }
             return syncLayers()
         }
-        guard let interaction, let frame = frame(of: interaction.id) else { return }
-        for id in interaction.group?.keys.filter({ $0 != interaction.id }) ?? [] {
-            if let moved = self.frame(of: id) { setFrame(moved, for: id, persist: true) }
+        guard let interaction, var frame = frame(of: interaction.id) else { return }
+        // A press the pointer barely moved from is a click: the cards stay where they were. The
+        // frames can't tell, a drag of a fraction of a point rounds them (`integral`).
+        let point = convert(event.locationInWindow, from: nil)
+        let clicked = interaction.kind == .move && hypot(point.x - interaction.start.x, point.y - interaction.start.y) < 3
+        if clicked { frame = interaction.frame }
+        for (id, original) in interaction.group ?? [:] where id != interaction.id {
+            if let moved = clicked ? original : self.frame(of: id) { setFrame(moved, for: id, persist: true) }
         }
         setFrame(frame, for: interaction.id, persist: true)
         self.interaction = nil
         // A click on a gallery's picture, not a drag: the gallery opens.
-        if interaction.kind == .move, frame == interaction.frame, let record = store.image(interaction.id), record.pictures.count > 1,
+        if clicked, let record = store.image(interaction.id), record.pictures.count > 1,
            local(world(convert(event.locationInWindow, from: nil)), in: frame).y > ImageRecord.titleHeight {
             openGallery(record.id)
         }
@@ -3827,26 +3833,17 @@ extension BoardView {
         syncLayers()
     }
 
-    /// Opens a gallery's lightbox over the whole window, at its top picture.
+    /// Opens a gallery's lightbox over the whole window, at its top picture. The window's root
+    /// view shows it: a view added to the window's content from here gets no clicks.
     fileprivate func openGallery(_ id: UUID) {
-        closeGallery()
-        guard let content = window?.contentView else { return }
         let model = GalleryModel(store: store, id: id)
-        let host = GalleryHost(model: model) { [weak self] in self?.addAgent($0) }
         model.close = { [weak self] in self?.closeGallery() }
-        // Sized by its frame: the window's layout never asks for its ideal sizes.
-        host.sizingOptions = []
-        host.frame = content.bounds
-        host.autoresizingMask = [.width, .height]
-        content.addSubview(host)
-        galleryHost = host
-        window?.makeFirstResponder(host)
+        controller?.gallery = model
     }
 
     fileprivate func closeGallery() {
-        guard let host = galleryHost else { return }
-        galleryHost = nil
-        host.removeFromSuperview()
+        guard controller?.gallery != nil else { return }
+        controller?.gallery = nil
         window?.makeFirstResponder(self)
         syncLayers()
     }

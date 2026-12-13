@@ -242,9 +242,9 @@ impl<'a> ToolProvider<Turn<'a>> for ChatTools {
     fn tools(&self, _turn: &mut Turn<'a>, _caller: Uuid) -> Vec<ToolDefinition> {
         vec![ToolDefinition::with_schema(
             "chat_send",
-            "Writes to a chat card connected to you, where the user reads it formatted as markdown (headings, lists, code, links). When a message comes from a chat, answer it with this, not in your terminal. In a chat joined to more agents, write @Name to reach one of them too. Send pictures, PDFs or any other file with `files`: the user sees them in the message and opens them with a tap. Be brief: at most 2000 characters; the user reads it at a glance. `chat` names the card, needed only when more than one is connected to you.",
+            "Writes to a chat card connected to you, where the user reads it formatted: write it in markdown or HTML (headings, lists, tables, code, links). When a message comes from a chat, answer it with this, not in your terminal. In a chat joined to more agents, write @Name to reach one of them too. Send pictures, PDFs or any other file with `files`: the user sees them in the message and opens them with a tap. An .html file there is a page: the user sees it live in the message, its styles and scripts running, and opens it large; send one for what a message can't hold (a report, a chart, a mockup), self-contained in the one file. Be brief: at most 2000 characters; the user reads it at a glance. `chat` names the card, needed only when more than one is connected to you.",
             json!({"type": "object", "properties": {
-                "text": {"type": "string", "description": "The message, in markdown; may be empty when sending files."},
+                "text": {"type": "string", "description": "The message, in markdown or HTML; may be empty when sending files."},
                 "chat": {"type": "string", "description": "Name or id of the chat card."},
                 "files": {"type": "array", "items": {"type": "string"}, "description": "Absolute paths of files to send with the message."},
             }, "required": []}),

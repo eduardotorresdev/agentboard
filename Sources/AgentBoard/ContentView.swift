@@ -120,6 +120,11 @@ struct ContentView: View {
                 restoreSelection()
             }
         }
+        .overlay {
+            if let gallery = boardController.gallery {
+                GalleryLayer(model: gallery) { boardController.add($0) }.id(ObjectIdentifier(gallery))
+            }
+        }
         .onAppear {
             if let path = DebugShow.worktree {
                 #if DEBUG

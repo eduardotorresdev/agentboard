@@ -37,6 +37,8 @@ targets:
         product: AgentRuntime
       - package: AgentBoard
         product: Connections
+      - package: AgentBoard
+        product: ChatMarkup
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.agentboard.phone
