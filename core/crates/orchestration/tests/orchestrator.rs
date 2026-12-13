@@ -1024,6 +1024,11 @@ fn the_tools_are_listed_with_their_instructions() {
     assert_eq!(names, expected.split_whitespace().collect::<Vec<_>>());
     let open = tools.as_array().unwrap().iter().find(|tool| tool["name"] == "simulator_open").unwrap();
     assert_eq!(open["inputSchema"]["properties"]["platform"]["enum"], json!(["ios", "android"]));
+    let build = &tools.as_array().unwrap().iter().find(|tool| tool["name"] == "mac_build").unwrap()["inputSchema"];
+    assert_eq!(build["properties"]["destination"]["enum"], json!(["device", "macos", "simulator"]));
+    assert_eq!(build["properties"]["simulator"]["type"], "string");
+    assert_eq!(build["properties"]["app"]["type"], "string");
+    assert_eq!(build["required"], json!(["action", "scheme"]));
     let start = &tools[3]["inputSchema"];
     assert_eq!(start["required"], json!(["command"]));
     assert_eq!(start["properties"].as_object().unwrap().keys().collect::<Vec<_>>(), ["command", "directory", "name", "timeout", "wait"]);

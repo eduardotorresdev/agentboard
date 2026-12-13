@@ -22,14 +22,16 @@ impl<'a> ToolProvider<Turn<'a>> for MacBuildRelay {
         vec![
             tool(
                 "mac_build",
-                "Builds, tests or archives your worktree's Xcode project on the Mac: the pushed base plus your uncommitted changes. Answers at once with the build's id; the result (exit, diagnostics, failing tests, artifacts) comes to you as a message when it ends. No need to poll.",
+                "Builds, tests or archives your worktree's Xcode project on the Mac: the pushed base plus your uncommitted changes. Answers at once with the build's id; the result (exit, diagnostics, failing tests, artifacts, and with destination simulator whether the app is running) comes to you as a message when it ends. No need to poll.",
                 json!({"type": "object", "properties": {
                     "action": {"type": "string", "enum": ["build", "test", "archive"], "description": "build checks that it compiles, test runs the tests, archive makes a release archive for mac_sign."},
                     "scheme": {"type": "string"},
                     "project": {"type": "string", "description": "Path of the .xcodeproj in the repo. Found when there is only one."},
                     "workspace": {"type": "string", "description": "Path of the .xcworkspace in the repo, instead of project."},
-                    "destination": {"type": "string", "enum": ["device", "macos"], "description": "device by default; test runs on a hidden simulator unless macos."},
+                    "destination": {"type": "string", "enum": ["device", "macos", "simulator"], "description": "device by default; test runs on a hidden simulator unless macos. simulator builds for your iOS simulator card, then installs and launches it there; only with action build."},
                     "configuration": {"type": "string", "description": "Debug by default, Release for archive."},
+                    "simulator": {"type": "string", "description": "Which connected simulator card, by name or id. Needed only when several are connected."},
+                    "app": {"type": "string", "description": "The product to take (Name.app) when the build leaves more than one."},
                 }, "required": ["action", "scheme"]}),
             ),
             tool(

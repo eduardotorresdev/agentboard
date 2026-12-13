@@ -49,7 +49,7 @@ agent (host)            host core                  Mac app (board)            Ma
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `mac_build` | `action`: build, test, archive; `scheme`; `project?` or `workspace?` (path in the repo; found when only one); `destination?` (device, macos; device by default; `test` uses the hidden simulator unless macos); `configuration?` (Debug; Release for archive) | `id`, `exit`, `diagnostics[]`, `tests[]`, `artifacts[]`, `command`, `state` |
+| `mac_build` | `action`: build, test, archive; `scheme`; `project?` or `workspace?` (path in the repo; found when only one); `destination?` (device, macos, simulator; device by default; `test` uses the hidden simulator unless macos; simulator builds for the caller's iOS simulator card, then installs and launches it there, `build` only); `configuration?` (Debug; Release for archive); `simulator?` (which connected card, when several); `app?` (the `Name.app` to take when the build leaves several) | `id`, `exit`, `diagnostics[]`, `tests[]`, `artifacts[]`, `command`, `state` |
 | `mac_sign` | `archive` (an archive id); `method`: development, ad-hoc, app-store | `id`, `exit`, `artifacts[]` (the `.ipa`) |
 | `mac_build_status` | `id?` | queue position or running, last 200 log lines |
 | `mac_build_cancel` | `id` | — |
