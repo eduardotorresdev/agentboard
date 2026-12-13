@@ -35,12 +35,17 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
     let id = args.id.as_deref().unwrap_or_default();
     let remote = args.remote.as_deref().ok_or_else(|| invalid("Missing “remote”."))?;
     let base = args.base.as_deref().ok_or_else(|| invalid("Missing “base”."))?;
+    let owner = owner(args)?;
     let slot_number = args.slot.unwrap_or(0);
-    let mirror = data.join("build-mirrors").join(hex(&Sha256::digest(remote.as_bytes())));
+    let mirror = mirror_folder(data, remote, owner);
     let slot = mirror.join("slots").join(slot_number.to_string());
-    prune(&data.join("build-outputs"), std::time::SystemTime::now());
-    let out = data.join("build-outputs").join(id);
-    std::fs::create_dir_all(&out).map_err(|error| failed(error.to_string()))?;
+    let outputs = data.join("build-outputs");
+    prune(&outputs, std::time::SystemTime::now());
+    let out = outputs.join(id);
+    std::fs::create_dir_all(&outputs).map_err(|error| failed(error.to_string()))?;
+    // A reused id would hand this build another one's folder, and so its archive to sign.
+    std::fs::create_dir(&out).map_err(|error| if error.kind() == std::io::ErrorKind::AlreadyExists { invalid("This build id was already used.") } else { failed(error.to_string()) })?;
+    std::fs::write(out.join("owner"), owner).map_err(|error| failed(error.to_string()))?;
 
     let say = |step: &str, line: String| progress(IntentProgress { step: step.into(), share: None, line: Some(line) });
     say("sync", format!("Syncing {base}"));
@@ -124,12 +129,27 @@ fn prune(outputs: &Path, now: std::time::SystemTime) {
     }
 }
 
+/// Who asked for a build or a signature: a host's id or `local`. It names a mirror folder.
+pub(crate) fn owner(args: &IntentArgs) -> Result<&str, IntentError> {
+    let owner = args.owner.as_deref().ok_or_else(|| invalid("Missing “owner”."))?;
+    let fine = (1..=64).contains(&owner.len()) && owner.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    fine.then_some(owner).ok_or_else(|| invalid("Invalid “owner”."))
+}
+
+/// The owner's clone of `remote`, so two owners share no clone, slot or DerivedData; `local`
+/// keeps the folder it had before owners.
+fn mirror_folder(data: &Path, remote: &str, owner: &str) -> PathBuf {
+    let key = hex(&Sha256::digest(remote.as_bytes()));
+    data.join("build-mirrors").join(if owner == "local" { key } else { format!("{key}-{owner}") })
+}
+
 /// The fields that become paths or arguments, checked before anything runs.
 fn validate(args: &IntentArgs) -> Result<(), IntentError> {
     let id = args.id.as_deref().ok_or_else(|| invalid("Missing “id”."))?;
     if id.is_empty() || id.starts_with('.') || !id.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
         return Err(invalid("Invalid “id”."));
     }
+    owner(args)?;
     let scheme = args.scheme.as_deref().ok_or_else(|| invalid("Missing “scheme”."))?;
     for (name, value) in [("scheme", Some(scheme)), ("configuration", args.configuration.as_deref()), ("project", args.project.as_deref()), ("workspace", args.workspace.as_deref())] {
         if value.is_some_and(|value| !plain(value)) {
@@ -509,7 +529,41 @@ mod tests {
     }
 
     fn args(action: &str) -> IntentArgs {
-        IntentArgs { id: Some("b1".into()), action: Some(action.into()), scheme: Some("App".into()), remote: Some("git@github.com:a/b.git".into()), ..Default::default() }
+        IntentArgs { id: Some("b1".into()), action: Some(action.into()), scheme: Some("App".into()), remote: Some("git@github.com:a/b.git".into()), owner: Some("local".into()), ..Default::default() }
+    }
+
+    #[test]
+    fn owner_is_required_and_plain() {
+        let with = |owner: Option<&str>| validate(&IntentArgs { owner: owner.map(String::from), ..args("build") });
+        assert!(with(Some("335281a9-9d21-4878-a39f-5672160334d9")).is_ok());
+        let long = "a".repeat(65);
+        for bad in [None, Some(""), Some("Host"), Some("a/b"), Some("../x"), Some("a_b"), Some(long.as_str())] {
+            assert_eq!(with(bad).unwrap_err().code, "invalid", "{bad:?}");
+        }
+        assert!(with(Some(&long[..64])).is_ok());
+    }
+
+    #[test]
+    fn local_keeps_the_old_mirror_and_another_owner_gets_its_own() {
+        let data = Path::new("/d");
+        let remote = "git@github.com:a/b.git";
+        let local = mirror_folder(data, remote, "local");
+        let name = local.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(local.parent(), Some(Path::new("/d/build-mirrors")));
+        assert_eq!(name, Sha256::digest(remote.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect::<String>());
+        assert_eq!(mirror_folder(data, remote, "host-a"), Path::new("/d/build-mirrors").join(format!("{name}-host-a")));
+        assert_ne!(mirror_folder(data, remote, "host-a"), mirror_folder(data, remote, "host-b"));
+    }
+
+    #[test]
+    fn a_used_build_id_is_refused() {
+        let data = std::env::temp_dir().join(format!("mac-build-reuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(data.join("build-outputs/b1")).unwrap();
+        let error = run(&IntentArgs { base: Some("abc".into()), ..args("build") }, &data, &|_| {}).unwrap_err();
+        assert_eq!((error.code.as_str(), error.message.as_str()), ("invalid", "This build id was already used."));
+        assert!(!data.join("build-mirrors").exists());
+        let _ = std::fs::remove_dir_all(data);
     }
 
     #[test]

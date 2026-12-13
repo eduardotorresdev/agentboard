@@ -121,12 +121,22 @@ impl Drop for PrivateDir {
 pub fn perform(args: &IntentArgs, data_folder: &Path, progress: &dyn Fn(IntentProgress)) -> Result<IntentResult, IntentError> {
     let id = checked_id(&args.id, "id")?;
     let archive_id = checked_id(&args.archive, "archive")?;
+    let owner = crate::mac_build::owner(args)?;
     let given = args.method.as_deref().unwrap_or_default();
     let method = export_method(given).ok_or_else(|| invalid(format!("“{given}” isn't a signing method: development, ad-hoc or app-store.")))?;
     let outputs = data_folder.join("build-outputs");
     let archive = outputs.join(archive_id).join("App.xcarchive");
     if !archive.is_dir() {
         return Err(invalid(format!("No archive “{archive_id}” on this Mac.")));
+    }
+    // An archive with no owner file was built before owners, by this Mac's own agents.
+    let built_for = match fs::read_to_string(outputs.join(archive_id).join("owner")) {
+        Ok(text) => text.trim().to_string(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "local".into(),
+        Err(error) => return Err(failed(format!("Could not read the archive's owner: {error}"))),
+    };
+    if built_for != owner {
+        return Err(invalid("That archive belongs to another machine."));
     }
     // The Mac's key comes with the intent, from the app's Keychain; a host keeps its own.
     let key = match &args.app_store_key {
@@ -277,7 +287,7 @@ mod tests {
     fn build_sign_intent_key_is_checked() {
         let root = folder("intentkey");
         let blank = AppStoreKey { p8: " ".into(), ..key() };
-        let args = IntentArgs { id: Some("s1".into()), archive: Some("a1".into()), method: Some("app-store".into()), app_store_key: Some(blank), ..Default::default() };
+        let args = IntentArgs { id: Some("s1".into()), archive: Some("a1".into()), method: Some("app-store".into()), owner: Some("local".into()), app_store_key: Some(blank), ..Default::default() };
         assert_eq!(perform(&args, &root, &|_| {}).unwrap_err().message, NO_KEY);
         if cfg!(target_os = "macos") {
             let args = IntentArgs { app_store_key: None, ..args };
@@ -302,6 +312,27 @@ mod tests {
         for (id, archive) in [("s1", "../a1"), ("../x", "a1"), ("s1", "a/1"), ("", "a1")] {
             let args = IntentArgs { id: Some(id.into()), archive: Some(archive.into()), method: Some("app-store".into()), ..Default::default() };
             assert_eq!(perform(&args, &root, &|_| {}).unwrap_err().code, "invalid", "{id} {archive}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_sign_takes_only_its_owners_archive() {
+        let root = folder("owner");
+        // A blank key stops the call right after the owner check, before xcodebuild.
+        let sign = |owner: Option<&str>| {
+            let args = IntentArgs { id: Some("s1".into()), archive: Some("a1".into()), method: Some("app-store".into()), owner: owner.map(String::from), app_store_key: Some(AppStoreKey { p8: " ".into(), ..key() }), ..Default::default() };
+            perform(&args, &root, &|_| {}).unwrap_err()
+        };
+        // No owner file: built before owners, on this Mac.
+        assert_eq!(sign(Some("local")).message, NO_KEY);
+        assert_eq!(sign(Some("host-b")).message, "That archive belongs to another machine.");
+        fs::write(root.join("build-outputs/a1/owner"), "host-a").unwrap();
+        assert_eq!(sign(Some("host-a")).message, NO_KEY);
+        assert_eq!(sign(Some("host-b")).message, "That archive belongs to another machine.");
+        assert_eq!(sign(Some("local")).message, "That archive belongs to another machine.");
+        for bad in [None, Some("Host-A"), Some("a/b")] {
+            assert_eq!(sign(bad).code, "invalid", "{bad:?}");
         }
         let _ = fs::remove_dir_all(&root);
     }
