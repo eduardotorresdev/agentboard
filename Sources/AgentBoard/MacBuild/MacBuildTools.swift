@@ -40,16 +40,12 @@ final class MacBuildTools {
             if sign {
                 guard let archive = text("archive") else { return .error("mac_sign needs `archive` (an archive id).") }
                 guard let key = AppStoreConnectKey.load() else { return .error("Add an App Store Connect key in Settings.") }
-                args = IntentArgs(id: id, archive: archive, method: text("method") ?? "app-store", appStoreKey: key)
+                args = IntentArgs(id: id, archive: archive, method: text("method") ?? "app-store", owner: Self.owner(agents.host?.id), appStoreKey: key)
                 lane = .sign
             } else {
                 guard let remote = text("remote"), let state = text("state") else { return .error("This core sent no source with the build.") }
                 guard let scheme = text("scheme") else { return .error("mac_build needs `scheme`.") }
-                let action = text("action") ?? "build"
-                args = IntentArgs(project: text("project"), base: text("base"), id: id, remote: remote, state: state, action: action,
-                                  scheme: scheme, workspace: text("workspace"), destination: text("destination") ?? "device",
-                                  configuration: text("configuration") ?? (action == "archive" ? "Release" : "Debug"),
-                                  patch: Data((arguments["patch"] as? String ?? "").utf8))
+                args = Self.arguments(arguments, id: id, remote: remote, state: state, scheme: scheme, host: agents.host?.id)
                 lane = .build(remote: remote)
             }
             return await run(id, lane: lane, args: args, intent: sign ? "build.sign" : "build.run", caller: caller)
@@ -57,6 +53,20 @@ final class MacBuildTools {
             return .error("Unknown tool “\(name)”.")
         }
     }
+
+    /// `build.run`'s arguments (contract B2): only the build's own fields come from the tool's
+    /// arguments; `owner` is always the calling store's, `slot` the queue's.
+    static func arguments(_ arguments: [String: Any], id: String, remote: String, state: String, scheme: String, host: UUID?) -> IntentArgs {
+        let text = { (key: String) in (arguments[key] as? String)?.trimmingCharacters(in: .whitespaces).nonEmpty }
+        let action = text("action") ?? "build"
+        return IntentArgs(project: text("project"), base: text("base"), id: id, remote: remote, state: state, action: action,
+                          scheme: scheme, workspace: text("workspace"), destination: text("destination") ?? "device",
+                          configuration: text("configuration") ?? (action == "archive" ? "Release" : "Debug"),
+                          patch: Data((arguments["patch"] as? String ?? "").utf8), owner: owner(host))
+    }
+
+    /// Who asks for a build, as the Mac core keys its mirrors and archives by: a host's id, or `local`.
+    static func owner(_ host: UUID?) -> String { host?.uuidString.lowercased() ?? "local" }
 
     private func run(_ id: String, lane: MacBuildQueue.Lane, args: IntentArgs, intent: String, caller: UUID) async -> ToolResult {
         // A call whose agent goes away is cancelled.

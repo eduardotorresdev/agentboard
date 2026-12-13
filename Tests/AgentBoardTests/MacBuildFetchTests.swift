@@ -28,4 +28,15 @@ struct MacBuildFetchTests {
         #expect(shown.hasPrefix("…") && shown.hasSuffix(lines.last!))
         #expect(MacBuildTools.tail(["a", "b"]) == "a\nb")
     }
+
+    @Test @MainActor func buildArgumentsTakeTheOwnerFromTheStoreNotTheAgent() {
+        let host = UUID(uuidString: "335281A9-9D21-4878-A39F-5672160334D9")!
+        let sent: [String: Any] = ["scheme": "App", "action": "test", "owner": "local", "device": "8E2C1A40-5B7D-4C3E-9F10-2A6B7C8D9E0F", "slot": 3]
+        let remote = MacBuildTools.arguments(sent, id: "b1", remote: "r", state: "s", scheme: "App", host: host)
+        #expect(remote.owner == "335281a9-9d21-4878-a39f-5672160334d9")
+        #expect(remote.device == nil && remote.slot == nil)
+        #expect(remote.action == "test" && remote.scheme == "App")
+        let mine = MacBuildTools.arguments(["owner": host.uuidString], id: "b1", remote: "r", state: "s", scheme: "App", host: nil)
+        #expect(mine.owner == "local")
+    }
 }
