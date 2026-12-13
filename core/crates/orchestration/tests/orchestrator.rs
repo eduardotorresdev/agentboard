@@ -1011,7 +1011,8 @@ fn the_tools_are_listed_with_their_instructions() {
         assert!(part.starts_with(start) && !part.contains("  "), "{part}");
     }
     assert!(parts[4].contains("video_read gives its size, length and 4 frames sampled evenly through it."));
-    assert!(parts[6].contains("an iOS Simulator (on this Mac) or an Android emulator") && parts[6].contains("adb -s"), "{}", parts[6]);
+    assert!(parts[6].contains("an iOS Simulator (on the user's Mac) or an Android emulator") && parts[6].contains("adb -s")
+        && parts[6].contains("iOS, when your worktree is on the Mac: `xcrun simctl <verb> <udid>` (install, launch, terminate, openurl, privacy, location, push, status_bar, io recordVideo); the UDID simulator_list gives is what simctl and `xcodebuild -destination id=<udid>` take. iOS from another machine: your shell has no xcrun for it; simulator_open and simulator_list say how to build and run there."), "{}", parts[6]);
     let tools = rpc("tools/list")["tools"].clone();
     let names: Vec<&str> = tools.as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
     let expected = "list_peers list_foreign_agents send_message runner_start runner_list runner_logs runner_stop runner_restart runner_input runner_close postit_create postit_read postit_write postit_edit \
@@ -1024,6 +1025,10 @@ fn the_tools_are_listed_with_their_instructions() {
     assert_eq!(names, expected.split_whitespace().collect::<Vec<_>>());
     let open = tools.as_array().unwrap().iter().find(|tool| tool["name"] == "simulator_open").unwrap();
     assert_eq!(open["inputSchema"]["properties"]["platform"]["enum"], json!(["ios", "android"]));
+    assert_eq!(open["description"], "Adds a simulator card next to you, connected to you, and boots its device headless (a minute or more the first time). An iOS Simulator runs on the user's Mac; an Android emulator runs on the machine your worktree is on. The result has the UDID (iOS) or the adb serial (Android).");
+    assert_eq!(open["inputSchema"]["properties"]["platform"]["description"], "ios by default on a worktree on the Mac, android on another machine's worktree.");
+    let close = tools.as_array().unwrap().iter().find(|tool| tool["name"] == "simulator_close").unwrap();
+    assert_eq!(close["description"], "Shuts down a connected simulator's device and removes its card from the board (an iOS device is kept when your worktree is on the Mac and deleted otherwise; an Android card's emulator is deleted).");
     let build = &tools.as_array().unwrap().iter().find(|tool| tool["name"] == "mac_build").unwrap()["inputSchema"];
     assert_eq!(build["properties"]["destination"]["enum"], json!(["device", "macos", "simulator"]));
     assert_eq!(build["properties"]["simulator"]["type"], "string");
