@@ -49,6 +49,7 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
 
     let say = |step: &str, line: String| progress(IntentProgress { step: step.into(), share: None, line: Some(line) });
     say("sync", format!("Syncing {base}"));
+    own_folders(&mirror, slot_number)?;
     sync(remote, base, args.patch.as_ref().map(|patch| patch.0.as_slice()).unwrap_or_default(), &mirror, &slot, &out)?;
 
     let container = container(args, &slot)?;
@@ -71,7 +72,7 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
     if cfg!(target_os = "macos") {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
         let _ = std::fs::create_dir_all(&derived);
-        let profile = seatbelt(&home, data, &[&mirror, &out], &[&slot, &derived, &out], device.as_deref());
+        let profile = profile(&home, data, &mirror, slot_number, &out, device.as_deref())?;
         spec.arguments = ["-p".to_string(), profile, spec.executable].into_iter().chain(spec.arguments).collect();
         spec.executable = "/usr/bin/sandbox-exec".into();
     }
@@ -419,10 +420,39 @@ fn relative(path: &str, slot: &Path) -> String {
     [slot, real.as_path()].iter().find_map(|root| Path::new(path).strip_prefix(root).ok()).map(text).unwrap_or_else(|| path.to_string())
 }
 
+/// The real paths of the slot and its DerivedData, which the last build could write to: each,
+/// when it exists, must be the folder itself at `canonical(mirror)/slots/<n>` (and
+/// `…/DerivedData/<n>`), not a link the profile's write allow would follow elsewhere.
+fn own_folders(mirror: &Path, slot: i64) -> Result<[PathBuf; 2], IntentError> {
+    let real = mirror.canonicalize().unwrap_or_else(|_| mirror.to_path_buf());
+    let folders = ["slots", "DerivedData"].map(|kind| real.join(kind).join(slot.to_string()));
+    for folder in &folders {
+        let fine = match std::fs::symlink_metadata(folder) {
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+            Ok(meta) => meta.is_dir() && folder.canonicalize().ok().as_ref() == Some(folder),
+        };
+        if !fine {
+            return Err(failed("This build slot or its DerivedData was changed: it is no longer a folder of the build's mirror."));
+        }
+    }
+    Ok(folders)
+}
+
+/// The profile `run` builds on: it reads its mirror and output folder, and writes its slot,
+/// DerivedData and output folder, named by the real paths `own_folders` checked.
+fn profile(home: &Path, data: &Path, mirror: &Path, slot: i64, out: &Path, device: Option<&str>) -> Result<String, IntentError> {
+    let [slot, derived] = own_folders(mirror, slot)?;
+    // Neither can a build change: their parents are not writable to it.
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let (mirror, out) = (real(mirror), real(out));
+    Ok(seatbelt(home, data, &[&mirror, &out], &[&slot, &derived, &out], device))
+}
+
 /// The macOS sandbox (`sandbox-exec`) a build runs in: the project's own build scripts and
 /// packages run inside it, so it reads no secrets and nothing of the data folder but `readable`
-/// (its mirror and output folder), and writes only the build's own folders. `device` is the one
-/// simulator it may write to. Seatbelt's last matching rule wins, so each allow follows its deny.
+/// (its mirror and output folder), and writes only the build's own folders. `readable` and
+/// `writable` are real paths already. `device` is the one simulator it may write to. Seatbelt's
+/// last matching rule wins, so each allow follows its deny.
 fn seatbelt(home: &Path, data: &Path, readable: &[&Path], writable: &[&Path], device: Option<&str>) -> String {
     // A rule with no path in it would match every file.
     assert!(!readable.is_empty() && !writable.is_empty());
@@ -430,14 +460,17 @@ fn seatbelt(home: &Path, data: &Path, readable: &[&Path], writable: &[&Path], de
     let real = |path: &Path| text(&path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
     let quoted = |path: String| format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""));
     let subpaths = |paths: Vec<String>| paths.into_iter().map(|path| format!(" (subpath {})", quoted(path))).collect::<String>();
+    let literals = |paths: Vec<String>| paths.into_iter().map(|path| format!(" (literal {})", quoted(path))).collect::<String>();
     // The data folder holds the account token, the board, vault and tools keys, the database and other builds.
     let secret = [home.join("Library/Keychains"), home.join(".ssh"), home.join(".claude"), data.to_path_buf()].iter().map(|path| real(path)).collect();
-    let readable: Vec<String> = readable.iter().map(|path| real(path)).collect();
+    let readable: Vec<String> = readable.iter().map(|path| text(path)).collect();
     // Tools stat each folder above their working directory; a folder's metadata lists nothing in it.
-    let above: String = readable.iter().flat_map(|path| Path::new(path).ancestors().skip(1).map(text).collect::<Vec<_>>()).map(|path| format!(" (literal {})", quoted(path))).collect();
-    let own: Vec<String> = writable.iter().map(|path| real(path)).collect();
+    let above: String = literals(readable.iter().flat_map(|path| Path::new(path).ancestors().skip(1).map(text).collect::<Vec<_>>()).collect());
+    let own: Vec<String> = writable.iter().map(|path| text(path)).collect();
     let devices = PathBuf::from(real(&home.join("Library/Developer/CoreSimulator/Devices")));
     let derived_data = PathBuf::from(real(&home.join("Library/Developer/Xcode/DerivedData")));
+    // Moved away, a parent of those two would take its denied folder along, writable under the new name.
+    let parents: Vec<String> = ["Library/Developer", "Library/Developer/Xcode", "Library/Developer/CoreSimulator"].iter().map(|path| real(&home.join(path))).collect();
     // Another simulator's device or the user's own projects' DerivedData would be another app's code.
     let own_device = device.map(|udid| format!("(allow file-write*{})\n", subpaths(vec![text(&devices.join(udid))]))).unwrap_or_default();
     let mut allowed = own.clone();
@@ -449,7 +482,7 @@ fn seatbelt(home: &Path, data: &Path, readable: &[&Path], writable: &[&Path], de
         "/dev".into(),
         // Simulators (CoreSimulator devices, logs), Xcode's caches and module caches, and
         // xcodebuild's records of devices and archives.
-        real(&home.join("Library/Developer")),
+        parents[0].clone(),
         // SwiftPM's package caches and clang/Swift module caches.
         real(&home.join("Library/Caches")),
         real(&home.join("Library/org.swift.swiftpm")),
@@ -458,15 +491,18 @@ fn seatbelt(home: &Path, data: &Path, readable: &[&Path], writable: &[&Path], de
         real(&home.join("Library/Preferences")),
     ]);
     format!(
-        "(version 1)\n(allow default)\n(deny file-read* file-write*{})\n(allow file-read-metadata{above})\n(allow file-read*{})\n(allow file-write*{})\n(deny file-write* (require-not (require-any{})))\n(deny file-write*{})\n{own_device}(deny file-write*{})\n(allow file-write*{})\n(deny mach-lookup (global-name \"com.apple.SecurityServer\") (global-name \"com.apple.securityd\"))\n",
+        "(version 1)\n(allow default)\n(deny file-read* file-write*{})\n(allow file-read-metadata{above})\n(allow file-read*{})\n(allow file-write*{})\n(deny file-write* (require-not (require-any{})))\n(deny file-write*{})\n{own_device}(deny file-write*{})\n(allow file-write*{})\n(deny file-write-unlink{})\n(deny file-write-unlink{})\n(deny mach-lookup (global-name \"com.apple.SecurityServer\") (global-name \"com.apple.securityd\"))\n",
         subpaths(secret),
         subpaths(readable),
-        subpaths(own),
+        subpaths(own.clone()),
         subpaths(allowed),
         subpaths(vec![text(&devices)]),
         subpaths(vec![text(&derived_data)]),
         // Clang's shared module cache: only compiled system and package modules, rebuilt on a mismatch.
         subpaths(vec![text(&derived_data.join("ModuleCache.noindex"))]),
+        // Removed or renamed, one of the build's own folders could come back as a link the allows above would follow.
+        literals(own),
+        literals(parents),
     )
 }
 
@@ -531,6 +567,52 @@ mod tests {
         // With no device of its own, no simulator's folder is writable.
         let none = seatbelt(home, data, &[mirror, out], &[mirror, out], None);
         assert!(none.contains("CoreSimulator/Devices\"))") && !none.contains("Devices/"), "{none}");
+        // Neither those two folders' parents may move, or the denied folder goes along under a new name.
+        let parents = at("(deny file-write-unlink (literal \"/nowhere/u/Library/Developer\") (literal \"/nowhere/u/Library/Developer/Xcode\") (literal \"/nowhere/u/Library/Developer/CoreSimulator\"))");
+        assert!(lines.iter().rposition(|line| line.starts_with("(allow file-write*")).unwrap() < parents, "{profile}");
+    }
+
+    /// A fresh folder for one test, by its real path.
+    fn scratch(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("mac-build-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn the_profile_reads_its_mirror_and_output_and_writes_its_own_real_folders() {
+        let root = scratch("profile");
+        let (home, data) = (root.join("home"), root.join("data"));
+        let (mirror, out) = (data.join("build-mirrors/m"), data.join("build-outputs/b1"));
+        let (slot, derived) = (mirror.join("slots/0"), mirror.join("DerivedData/0"));
+        for folder in [&slot, &derived, &out] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let quoted = |path: &Path| format!("\"{}\"", path.display());
+        let made = profile(&home, &data, &mirror, 0, &out, None).unwrap();
+        let lines: Vec<&str> = made.lines().collect();
+        let at = |rule: String| lines.iter().position(|line| *line == rule).unwrap_or_else(|| panic!("no {rule} in {made}"));
+        at(format!("(allow file-read* (subpath {}) (subpath {}))", quoted(&mirror), quoted(&out)));
+        let writes = at(format!("(allow file-write* (subpath {}) (subpath {}) (subpath {}))", quoted(&slot), quoted(&derived), quoted(&out)));
+        // Its own folders cannot be removed or renamed, so none comes back as a link: after every write allow.
+        let kept = at(format!("(deny file-write-unlink (literal {}) (literal {}) (literal {}))", quoted(&slot), quoted(&derived), quoted(&out)));
+        assert!(writes < kept && lines.iter().rposition(|line| line.starts_with("(allow file-write*")).unwrap() < kept, "{made}");
+
+        // DerivedData made a link to the data folder, or the slot a link to an empty folder: no run.
+        std::fs::remove_dir(&derived).unwrap();
+        std::os::unix::fs::symlink(&data, &derived).unwrap();
+        assert_eq!(profile(&home, &data, &mirror, 0, &out, None).unwrap_err().code, "failed");
+        assert!(own_folders(&mirror, 0).is_err());
+        std::fs::remove_file(&derived).unwrap();
+        std::fs::remove_dir_all(&slot).unwrap();
+        std::fs::create_dir(root.join("empty")).unwrap();
+        std::os::unix::fs::symlink(root.join("empty"), &slot).unwrap();
+        assert!(own_folders(&mirror, 0).is_err());
+        // Not made yet is fine: the run makes them.
+        std::fs::remove_file(&slot).unwrap();
+        assert_eq!(own_folders(&mirror, 0).unwrap(), [slot, derived]);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     fn args(action: &str) -> IntentArgs {
