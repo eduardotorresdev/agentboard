@@ -424,6 +424,8 @@ fn execute(id: &str, spec: &LaunchSpec, line: &dyn Fn(String)) -> Result<i64, In
     lines.iter().for_each(line);
     readers.into_iter().for_each(|reader| drop(reader.join()));
     let status = child.wait();
+    // What the build left running keeps its sandbox profile and could write the next build's folders.
+    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
     RUNNING.lock().unwrap().as_mut().map(|running| running.remove(id));
     if CANCELLED.lock().unwrap().as_mut().is_some_and(|cancelled| cancelled.remove(id)) {
         return Err(IntentError { code: "cancelled".into(), message: "The build was cancelled.".into() });
@@ -1089,5 +1091,19 @@ mod tests {
             BuildTest { name: "MathTests/testAdd()".into(), file: "AppTests/MathTests.swift".into(), line: 7, message: "XCTAssertEqual failed: (\"1\") is not equal to (\"2\")".into(), screenshot: None },
             BuildTest { name: "UITests/testTap()".into(), file: "AppUITests/UITests.swift".into(), line: 3, message: "No button".into(), screenshot: Some("UITests/testTap()".into()) },
         ]);
+    }
+
+    #[test]
+    fn what_a_build_leaves_running_ends_with_it() {
+        let folder = scratch("left-running");
+        let late = folder.join("late");
+        // The leftover closes its output, as one that outlives its build must: the build waits for the pipe.
+        let script = format!("(sleep 1; touch '{}') >/dev/null 2>&1 & echo started", late.display());
+        let spec = LaunchSpec { executable: "/bin/sh".into(), arguments: vec!["-c".into(), script], environment: HashMap::new(), directory: text(&folder) };
+        let lines = std::sync::Mutex::new(Vec::new());
+        assert_eq!(execute("left-running", &spec, &|line| lines.lock().unwrap().push(line)).unwrap(), 0);
+        assert_eq!(*lines.lock().unwrap(), ["started"]);
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        assert!(!late.exists(), "what the build left running went on after it");
     }
 }
