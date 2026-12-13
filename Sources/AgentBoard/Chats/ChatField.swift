@@ -1,4 +1,5 @@
 import AppKit
+import ChatMarkup
 import Orchestration
 import SwiftUI
 

@@ -985,6 +985,10 @@
 "Connecting the project's VPN…" = "Conectando a VPN do projeto…";
 "Couldn't bring the file to this Mac." = "Não foi possível trazer o arquivo para este Mac.";
 "Opens %@ in its default app." = "Abre %@ no app padrão.";
+"Opens the page large, to scroll and use." = "Abre a página grande, para rolar e usar.";
+"Open in browser" = "Abrir no navegador";
+"Opens the page in your default browser." = "Abre a página no seu navegador padrão.";
+"Close" = "Fechar";
 "Unavailable" = "Indisponível";
 "%@ typing…" = "%@ digitando…";
 "Clears this conversation from the card. The agents keep their own." = "Limpa esta conversa do cartão. Os agentes mantêm a deles.";
