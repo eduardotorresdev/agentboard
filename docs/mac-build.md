@@ -187,6 +187,9 @@ runs more than 5 at once. `sign` refuses with "Signing is off on this Mac." unti
   worktrees, so two parallel runs of one repo never share a folder, DerivedData or simulator.
   `sign` has its own lane of one.
 - Cancel kills the process group; a call whose agent goes away is cancelled.
+- A build that ends takes its process group with it: what it left running would keep its
+  sandbox profile and could write the next build's folders. A process that left the group on
+  purpose is not reached.
 - Requests are accepted only from hosts of the signed-in account (the bus already authenticates
   them) and only while the setting is on; otherwise the answer is "Builds from other machines are
   off on this Mac."
