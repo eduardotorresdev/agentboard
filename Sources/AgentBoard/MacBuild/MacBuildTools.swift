@@ -1,3 +1,4 @@
+import AgentRuntime
 import Connections
 import Foundation
 import Orchestration
@@ -122,16 +123,30 @@ final class MacBuildTools {
     /// the answer at them, so `app_store_upload` on the host finds the .ipa by its id. Folders
     /// (.xcresult, .xcarchive) stay on the Mac: mac_sign reads the archive there, and the
     /// result bundle's findings are already in the answer.
-    static func fetch(_ result: IntentResult, into worktree: String, write: (Data, String) async -> Bool) async -> IntentResult {
+    static func fetch(_ result: IntentResult, into worktree: String, outputs: URL = DataFolder.url.appendingPathComponent("build-outputs"),
+                      write: (Data, String) async -> Bool) async -> IntentResult {
         var result = result
         for (index, artifact) in (result.artifacts ?? []).enumerated() where ["ipa", "screenshot"].contains(artifact.kind) {
             let target = worktree + "/.build-mac/" + artifact.id
             guard !artifact.id.contains(".."),
-                  let data = try? Data(contentsOf: URL(fileURLWithPath: artifact.path)),
+                  let file = artifactFile(artifact.path, outputs: outputs),
+                  let data = try? Data(contentsOf: URL(fileURLWithPath: file)),
                   await write(data, target) else { continue }
             result.artifacts?[index].path = target
         }
         return result
+    }
+
+    /// `path` with every symlink resolved, when that lies under `outputs` (resolved too); nil
+    /// otherwise: the finished build could have left a link to any file of this Mac in its output.
+    nonisolated static func artifactFile(_ path: String, outputs: URL) -> String? {
+        let resolve = { (path: String) -> String? in
+            guard let resolved = realpath(path, nil) else { return nil }
+            defer { free(resolved) }
+            return String(cString: resolved)
+        }
+        guard let file = resolve(path), let root = resolve(outputs.path), file.hasPrefix(root + "/") else { return nil }
+        return file
     }
 
     /// Wakes the calls whose entries just started.
