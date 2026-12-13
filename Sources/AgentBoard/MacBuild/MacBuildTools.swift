@@ -40,7 +40,7 @@ final class MacBuildTools {
             if sign {
                 guard let archive = text("archive") else { return .error("mac_sign needs `archive` (an archive id).") }
                 guard let key = AppStoreConnectKey.load() else { return .error("Add an App Store Connect key in Settings.") }
-                args = IntentArgs(id: id, archive: archive, method: text("method") ?? "app-store", owner: Self.owner(agents.host?.id), appStoreKey: key)
+                args = Self.signArguments(arguments, id: id, archive: archive, key: key, host: agents.host?.id)
                 lane = .sign
             } else {
                 guard let remote = text("remote"), let state = text("state") else { return .error("This core sent no source with the build.") }
@@ -63,6 +63,12 @@ final class MacBuildTools {
                           scheme: scheme, workspace: text("workspace"), destination: text("destination") ?? "device",
                           configuration: text("configuration") ?? (action == "archive" ? "Release" : "Debug"),
                           patch: Data((arguments["patch"] as? String ?? "").utf8), owner: owner(host))
+    }
+
+    /// `build.sign`'s arguments: like `build.run`'s, `owner` is always the calling store's.
+    static func signArguments(_ arguments: [String: Any], id: String, archive: String, key: AppStoreKey?, host: UUID?) -> IntentArgs {
+        let method = (arguments["method"] as? String)?.trimmingCharacters(in: .whitespaces).nonEmpty ?? "app-store"
+        return IntentArgs(id: id, archive: archive, method: method, owner: owner(host), appStoreKey: key)
     }
 
     /// Who asks for a build, as the Mac core keys its mirrors and archives by: a host's id, or `local`.

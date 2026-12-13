@@ -39,4 +39,13 @@ struct MacBuildFetchTests {
         let mine = MacBuildTools.arguments(["owner": host.uuidString], id: "b1", remote: "r", state: "s", scheme: "App", host: nil)
         #expect(mine.owner == "local")
     }
+
+    @Test @MainActor func signArgumentsTakeTheOwnerFromTheStoreNotTheAgent() {
+        let host = UUID(uuidString: "335281A9-9D21-4878-A39F-5672160334D9")!
+        let remote = MacBuildTools.signArguments(["owner": "local", "method": "ad-hoc"], id: "s1", archive: "b1", key: nil, host: host)
+        #expect(remote.owner == "335281a9-9d21-4878-a39f-5672160334d9")
+        #expect(remote.archive == "b1" && remote.method == "ad-hoc")
+        let mine = MacBuildTools.signArguments(["owner": host.uuidString], id: "s1", archive: "b1", key: nil, host: nil)
+        #expect(mine.owner == "local" && mine.method == "app-store")
+    }
 }
