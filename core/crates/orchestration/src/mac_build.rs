@@ -246,26 +246,29 @@ fn sync(remote: &str, base: &str, patch: &[u8], mirror: &Path, slot: &Path, out:
 }
 
 /// Git in a slot, which the last build could write to: its `.git` must still be this mirror's
-/// worktree file, and no hook or fsmonitor runs, so nothing the build left there runs here.
+/// worktree file, git is handed the folder it named rather than reading `.git` again, and no
+/// hook or fsmonitor runs, so nothing the build left there runs here.
 fn slot_git(mirror: &Path, slot: &Path, arguments: &[&str]) -> Result<String, String> {
-    linked(mirror, slot)?;
-    git(Some(slot), &hardened(arguments))
+    let git_dir = linked(mirror, slot)?;
+    let all = hardened(&git_dir, slot, arguments);
+    git(Some(slot), &all.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
-fn hardened<'a>(arguments: &[&'a str]) -> Vec<&'a str> {
-    ["-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null"].into_iter().chain(arguments.iter().copied()).collect()
+fn hardened(git_dir: &Path, slot: &Path, arguments: &[&str]) -> Vec<String> {
+    let flags = ["-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null"].map(String::from);
+    flags.into_iter().chain([format!("--git-dir={}", text(git_dir)), format!("--work-tree={}", text(slot))]).chain(arguments.iter().map(|argument| argument.to_string())).collect()
 }
 
-/// `slot/.git` is the one-line `gitdir:` file git wrote, naming a folder of `mirror/worktrees/`.
-fn linked(mirror: &Path, slot: &Path) -> Result<(), String> {
+/// `slot/.git` is the one-line `gitdir:` file git wrote, naming a folder of `mirror/worktrees/`:
+/// that folder, by its real path.
+fn linked(mirror: &Path, slot: &Path) -> Result<PathBuf, String> {
     let file = slot.join(".git");
     let content = std::fs::symlink_metadata(&file).ok().filter(|meta| meta.is_file()).and_then(|_| std::fs::read_to_string(&file).ok()).unwrap_or_default();
     let named = content.strip_suffix('\n').unwrap_or(&content).strip_prefix("gitdir: ").filter(|path| !path.is_empty() && !path.contains('\n'));
     let worktrees = mirror.join("worktrees").canonicalize().ok();
     // A relative gitdir is relative to the slot; joining an absolute one gives it back as is.
     let folder = named.and_then(|path| slot.join(path).canonicalize().ok());
-    let inside = worktrees.is_some() && folder.as_deref().and_then(Path::parent) == worktrees.as_deref();
-    inside.then_some(()).ok_or_else(|| "This build slot's .git was changed: it no longer names the build's mirror.".into())
+    folder.filter(|folder| worktrees.is_some() && folder.parent() == worktrees.as_deref()).ok_or_else(|| "This build slot's .git was changed: it no longer names the build's mirror.".into())
 }
 
 /// The hidden simulator of `remote`'s `slot`, made once on the newest iOS runtime.
@@ -714,40 +717,73 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_patch_that_does_not_apply_is_code_patch() {
-        let root = std::env::temp_dir().join(format!("mac-build-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+    /// A repository of one commit at `<root>/origin`, made with none of the machine's own git
+    /// config that could change it (signing, hooks): its path and that commit.
+    fn origin(root: &Path) -> (PathBuf, String) {
         let origin = root.join("origin");
         std::fs::create_dir_all(&origin).unwrap();
-        let run = |dir: &Path, list: &[&str]| git(Some(dir), list).unwrap();
-        run(&origin, &["init", "-q"]);
+        let run = |list: &[&str]| git(Some(&origin), list).unwrap();
+        run(&["init", "-q"]);
         std::fs::write(origin.join("a.txt"), "one\n").unwrap();
-        run(&origin, &["add", "."]);
-        run(&origin, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "a"]);
-        let base = run(&origin, &["rev-parse", "HEAD"]);
+        run(&["add", "."]);
+        run(&["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "a"]);
+        let base = run(&["rev-parse", "HEAD"]);
+        (origin, base)
+    }
+
+    #[test]
+    fn a_patch_that_does_not_apply_is_code_patch() {
+        let root = scratch("patch");
+        let (origin, base) = origin(&root);
         let (mirror, out) = (root.join("mirror"), root.join("out"));
+        let slot = mirror.join("slots/0");
         std::fs::create_dir_all(&out).unwrap();
         let patch = b"--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-nope\n+two\n";
-        let error = sync(&text(&origin), &base, patch, &mirror, &mirror.join("slots/0"), &out).unwrap_err();
+        let error = sync(&text(&origin), &base, patch, &mirror, &slot, &out).unwrap_err();
         assert_eq!(error.code, "patch", "{error:?}");
         let good = b"--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+two\n";
-        sync(&text(&origin), &base, good, &mirror, &mirror.join("slots/0"), &out).unwrap();
-        assert_eq!(std::fs::read_to_string(mirror.join("slots/0/a.txt")).unwrap(), "two\n");
-        // A hook in the mirror would run at the next checkout of the slot, were hooks on.
+        sync(&text(&origin), &base, good, &mirror, &slot, &out).unwrap();
+        assert_eq!(std::fs::read_to_string(slot.join("a.txt")).unwrap(), "two\n");
+        assert_eq!(slot_git(&mirror, &slot, &["ls-files"]).unwrap(), "a.txt");
+        // A hook in the mirror runs at a checkout of the slot when hooks are on, as plain git shows.
         use std::os::unix::fs::PermissionsExt;
-        let hook = mirror.join("hooks/post-checkout");
+        let (hook, hooked) = (mirror.join("hooks/post-checkout"), root.join("hooked"));
         std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-        std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", root.join("hooked").display())).unwrap();
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", hooked.display())).unwrap();
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        sync(&text(&origin), &base, good, &mirror, &mirror.join("slots/0"), &out).unwrap();
-        assert!(!root.join("hooked").exists());
+        let hooks = format!("core.hooksPath={}", mirror.join("hooks").display());
+        git(Some(&slot), &["-c", &hooks, "checkout", "--force", "--detach", &base]).unwrap();
+        assert!(hooked.exists(), "the hook never runs here, so its absence below would prove nothing");
+        std::fs::remove_file(&hooked).unwrap();
+        sync(&text(&origin), &base, good, &mirror, &slot, &out).unwrap();
+        assert!(!hooked.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_dot_git_changed_after_a_build_stops_the_next_sync() {
+        let root = scratch("dotgit");
+        let (origin, base) = origin(&root);
+        let (mirror, out) = (root.join("mirror"), root.join("out"));
+        let slot = mirror.join("slots/0");
+        std::fs::create_dir_all(&out).unwrap();
+        sync(&text(&origin), &base, &[], &mirror, &slot, &out).unwrap();
+        // The build points the slot at a git folder of its own, whose config could run a filter.
+        let elsewhere = root.join("other/worktrees/0");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(slot.join(".git"), format!("gitdir: {}\n", elsewhere.display())).unwrap();
+        let error = sync(&text(&origin), &base, &[], &mirror, &slot, &out).unwrap_err();
+        assert!(error.message.contains(".git was changed"), "{error:?}");
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
     fn slot_git_is_hardened_and_refuses_a_changed_dot_git() {
-        assert_eq!(hardened(&["checkout", "--force"]), ["-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null", "checkout", "--force"]);
+        // Git is told its folder and work tree, so it never reads the slot's .git after `linked` did.
+        assert_eq!(
+            hardened(Path::new("/m/worktrees/0"), Path::new("/m/slots/0"), &["checkout", "--force"]),
+            ["-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null", "--git-dir=/m/worktrees/0", "--work-tree=/m/slots/0", "checkout", "--force"]
+        );
         let root = std::env::temp_dir().join(format!("mac-build-slot-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (mirror, slot, elsewhere) = (root.join("mirror"), root.join("mirror/slots/0"), root.join("other/worktrees/0"));
@@ -759,8 +795,9 @@ mod tests {
             std::fs::write(&dot_git, content).unwrap();
             linked(&mirror, &slot)
         };
-        assert_eq!(with(format!("gitdir: {}\n", mirror.join("worktrees/0").display())), Ok(()));
-        assert_eq!(with("gitdir: ../../worktrees/0\n".into()), Ok(()));
+        let real = mirror.join("worktrees/0").canonicalize().unwrap();
+        assert_eq!(with(format!("gitdir: {}\n", mirror.join("worktrees/0").display())), Ok(real.clone()));
+        assert_eq!(with("gitdir: ../../worktrees/0\n".into()), Ok(real));
         for content in [
             format!("gitdir: {}\n", elsewhere.display()),
             format!("gitdir: {}\n", mirror.join("worktrees").display()),
@@ -780,6 +817,11 @@ mod tests {
         std::fs::remove_file(&dot_git).unwrap();
         std::fs::create_dir(&dot_git).unwrap();
         assert!(linked(&mirror, &slot).is_err());
+        // A mirror with no worktrees folder and a .git that names nothing: no folder matches.
+        let (bare, lone) = (root.join("bare"), root.join("bare/slots/0"));
+        std::fs::create_dir_all(&lone).unwrap();
+        std::fs::write(lone.join(".git"), "garbage\n").unwrap();
+        assert!(linked(&bare, &lone).is_err());
         let _ = std::fs::remove_dir_all(root);
     }
 
