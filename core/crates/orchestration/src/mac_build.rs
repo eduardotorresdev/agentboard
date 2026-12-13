@@ -172,7 +172,23 @@ fn validate(args: &IntentArgs) -> Result<(), IntentError> {
     if args.remote.as_deref().is_some_and(|remote| remote.starts_with('-') || remote.contains("::")) {
         return Err(invalid("Invalid “remote”."));
     }
+    // Another machine's remote as a path would clone one of this Mac's repositories (another
+    // owner's mirror, a private checkout) into its mirror; `local`'s agent is on this Mac already.
+    if owner(args)? != "local" && !args.remote.as_deref().is_some_and(network) {
+        return Err(invalid("“remote” must be a network address."));
+    }
     Ok(())
+}
+
+/// A URL git fetches over the network, or the scp form `[user@]host:path`, which git reads as
+/// ssh only while no `/` comes before the first `:` and no `://` makes it a URL (`file://`).
+fn network(remote: &str) -> bool {
+    if ["https://", "http://", "ssh://", "git://"].iter().any(|scheme| remote.starts_with(scheme)) {
+        return true;
+    }
+    let Some((login, path)) = remote.split_once(':') else { return false };
+    let host = login.rsplit_once('@').map_or(login, |(_, host)| host);
+    !remote.starts_with(['-', '/', '.', '~']) && !remote.contains("://") && !login.contains('/') && !path.is_empty() && !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c))
 }
 
 fn plain(value: &str) -> bool {
@@ -631,6 +647,25 @@ mod tests {
             assert_eq!(with(bad).unwrap_err().code, "invalid", "{bad:?}");
         }
         assert!(with(Some(&long[..64])).is_ok());
+        assert!(with(Some("a")).is_ok());
+    }
+
+    #[test]
+    fn a_remote_from_another_machine_is_a_network_address() {
+        let with = |owner: &str, remote: &str| validate(&IntentArgs { owner: Some(owner.into()), remote: Some(remote.into()), ..args("build") });
+        for good in ["https://github.com/a/b.git", "http://h.local/a/b", "ssh://git@github.com/a/b.git", "git://h/a/b", "git@github.com:a/b.git", "github.com:a/b", "u.ser@h-1.example.com:a"] {
+            assert!(with("host-a", good).is_ok(), "{good}");
+        }
+        // Paths on this Mac, in every spelling git takes for one.
+        let mirror = "/Users/u/Library/Application Support/x/build-mirrors/0f1e";
+        for bad in [mirror, "./repo", "../repo", "~/repo", "repo", "file:///Users/u/repo", "a/b@h:x", "dir/h:x", "h:", ":x", "h_x:y", "[::1]:x"] {
+            let error = with("host-a", bad).unwrap_err();
+            assert_eq!(error.code, "invalid", "{bad}");
+            assert!(error.message == "“remote” must be a network address." || error.message == "Invalid “remote”.", "{bad}: {error:?}");
+        }
+        // This Mac's own agents keep any remote; the tests clone from local paths.
+        assert!(with("local", mirror).is_ok());
+        assert!(with("local", "./repo").is_ok());
     }
 
     #[test]
