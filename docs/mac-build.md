@@ -20,8 +20,9 @@ an earlier stage's output by id, never by rebuilding.
 | `submit` | host | puts an uploaded build on a version and sends it to review | App Store Connect API key | review state |
 
 Usual order: `test` on every change, `archive` → `sign` → `upload` → `submit` for a release.
-`build` alone is the fast "does it compile" check. Dependencies (Swift packages, CocoaPods) resolve
-inside `build`/`test`/`archive`, cached per slot; they are not a stage.
+`build` alone is the fast "does it compile" check. Swift packages resolve inside
+`build`/`test`/`archive`, cached per slot; they are not a stage. CocoaPods do not resolve inside a
+build: a project that needs `pod install` doesn't build yet.
 
 ## Path of a call
 
@@ -77,20 +78,27 @@ about it:
 
 ```
 build.run     {id, remote, base, patch, state, action, scheme, project?, workspace?,
-               destination, configuration}
+               destination, configuration, slot, owner}
               progress {"step":"sync"|"build"|"test"|"collect", "line":"…"}
               ok {exit, diagnostics:[{file,line,column,severity,message}],
                   tests:[{name,file,line,message,screenshot?}], artifacts:[{id,kind,path,size}], command}
-build.sign    {id, archive, method}
+build.sign    {id, archive, method, owner}
               ok {exit, artifacts:[{id,kind:"ipa",path,size}], command, identity, profiles}
 build.cancel  {id}
 ```
 
 ### `build.run`, always the same steps
 
-1. **Mirror**: `<data>/build-mirrors/<sha256(remote)>/` holds a bare clone; each run gets a
-   worktree `<mirror>/slots/<n>` (one per parallel slot, reused). `git fetch origin <base>`,
-   `git checkout --force --detach <base>`, `git clean -ffdx -e DerivedData`, `git apply --binary`.
+0. **Owner and id**: `owner` is who asked, the calling host's id or `local` (1 to 64 of
+   `[a-z0-9-]`); missing or malformed is `invalid`. The output folder `<data>/build-outputs/<id>/`
+   must not exist yet ("This build id was already used."); the owner is written to `<out>/owner`.
+1. **Mirror**: `<data>/build-mirrors/<sha256(remote)>/` for `local`, `…/<sha256(remote)>-<owner>/`
+   for any other owner, so two owners share no clone, slot or DerivedData. It holds a bare clone;
+   each run gets a worktree `<mirror>/slots/<n>` (one per parallel slot, reused). `git fetch origin
+   <base>`, `git checkout --force --detach <base>`, `git clean -ffdx -e DerivedData`, `git apply
+   --binary`. The slot is the last build's to write, so git runs in it only while `slot/.git` is
+   still the one-line `gitdir:` file naming a folder of the mirror's `worktrees/` (else the run
+   fails), and always with `-c core.fsmonitor= -c core.hooksPath=/dev/null`.
    A patch that doesn't apply ends the run with code `patch` and git's message. Nothing is retried.
 2. **Command**: built from fields only, as an argument array (no shell):
    `xcodebuild <action> -scheme S [-project P | -workspace W] -configuration C -destination D
@@ -100,13 +108,14 @@ build.cancel  {id}
      the slot.
    - `destination`: device → `generic/platform=iOS`, macos → `platform=macOS`, and for `test` on
      iOS → `id=<udid>` of a hidden simulator the Mac core keeps per slot
-     (`xcrun simctl create agentboard-test-<slot>`, newest iPhone runtime, made once, booted by
+     (`xcrun simctl create agentboard-test-<first 8 hex of sha256(remote)>-<slot>`, newest iPhone
+     runtime, made once, booted by
      `xcodebuild` and shut down after; it never shows on the board).
    - Signing is off in this intent: `CODE_SIGNING_ALLOWED=NO` for device, macos and archive;
      ad hoc (`CODE_SIGN_IDENTITY=-`) for the simulator. No account or certificate is touched, so
      compiling and testing never wait on signing.
-3. **Run** inside the sandbox (`sandbox.rs`, same profile as agents, write access only to the
-   slot, its DerivedData and `<out>`). Each output line goes out as progress.
+3. **Run** inside the macOS sandbox, a profile of its own (`seatbelt` in `mac_build.rs`, not the
+   agents' sandbox; see Credentials for what it denies). Each output line goes out as progress.
 4. **Collect** from `xcrun xcresulttool get --format json` on the result bundle: diagnostics, and
    for `test` each failing test (name, file, line, message; a UI test also gets the screenshot
    the xcresult attached at the failure). Paths are made relative to the repo root so the host
@@ -122,6 +131,8 @@ build.cancel  {id}
 (`signingStyle: automatic`). With the App Store Connect key Xcode signs with cloud-managed
 certificates and creates or refreshes the profiles itself: no certificate in the keychain and no
 Apple ID in Xcode. The key file is written to a 0600 temp file for the call and deleted after.
+An archive is signed only for its owner (`<out>/owner`; none means `local`), else "That archive
+belongs to another machine."
 `sign` takes no source and touches no slot, so it never waits for a build slot. The answer names
 the identity and profiles used.
 
@@ -179,10 +190,14 @@ Where it lives, so no agent reads it:
   carries it there under the path `secrets/app-store-connect.json`, the one vault path outside
   `~/.claude`. Agents' sandboxes hide the data folder (tmpfs) and never bind `secrets/` back.
 - `build.run` runs `xcodebuild` under `sandbox-exec` (`seatbelt` in `mac_build.rs`): no reads of
-  `~/Library/Keychains`, `~/.ssh`, `~/.claude` or `secrets/`, and no mach lookup of the Keychain
+  `~/Library/Keychains`, `~/.ssh`, `~/.claude` or the whole data folder (account token, board,
+  vault and tools keys, the database, other builds) except the build's own mirror (its git
+  objects, slot and DerivedData) and `build-outputs/<id>`, and no mach lookup of the Keychain
   daemon (`com.apple.SecurityServer`, `com.apple.securityd`); writes only to the slot, its
   DerivedData, `build-outputs/<id>`, temp folders and what Xcode needs (`~/Library/Developer`,
-  `~/Library/Caches`, SwiftPM's folders, `~/Library/Preferences`). `build.sign` runs unsandboxed:
+  `~/Library/Caches`, SwiftPM's folders, `~/Library/Preferences`). Inside `~/Library/Developer` it
+  writes no simulator device but the run's own (`CoreSimulator/Devices/<udid>`) and nothing of
+  `Xcode/DerivedData` (the user's own projects) but `ModuleCache.noindex`. `build.sign` runs unsandboxed:
   it needs the key, which it hands to `xcodebuild` only as a 0600 file in a 0700 folder under
   `<data folder>/secrets/tmp/`, removed when the call ends.
 
