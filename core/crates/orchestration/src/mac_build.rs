@@ -74,7 +74,7 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
 
     say("collect", "Reading the result bundle".into());
     let bundle = out.join("result.xcresult");
-    let files = git(Some(&slot), &["ls-files"]).unwrap_or_default();
+    let files = slot_git(&mirror, &slot, &["ls-files"]).unwrap_or_default();
     let diagnostics = xcresult(&["get", "build-results"], &bundle).map(|json| diagnostics(&json, &slot)).unwrap_or_default();
     let mut artifacts = Vec::new();
     let mut tests = Vec::new();
@@ -214,14 +214,37 @@ fn sync(remote: &str, base: &str, patch: &[u8], mirror: &Path, slot: &Path, out:
         let _ = git(Some(mirror), &["worktree", "prune"]);
         git(Some(mirror), &["worktree", "add", "--force", "--detach", &text(slot), base]).map_err(failed)?;
     }
-    git(Some(slot), &["checkout", "--force", "--detach", base]).map_err(failed)?;
-    git(Some(slot), &["clean", "-ffdx", "-e", "DerivedData"]).map_err(failed)?;
+    slot_git(mirror, slot, &["checkout", "--force", "--detach", base]).map_err(failed)?;
+    slot_git(mirror, slot, &["clean", "-ffdx", "-e", "DerivedData"]).map_err(failed)?;
     if !patch.is_empty() {
         let file = out.join("patch.diff");
         std::fs::write(&file, patch).map_err(|error| failed(error.to_string()))?;
-        git(Some(slot), &["apply", "--binary", &text(&file)]).map_err(|message| IntentError { code: "patch".into(), message })?;
+        slot_git(mirror, slot, &["apply", "--binary", &text(&file)]).map_err(|message| IntentError { code: "patch".into(), message })?;
     }
     Ok(())
+}
+
+/// Git in a slot, which the last build could write to: its `.git` must still be this mirror's
+/// worktree file, and no hook or fsmonitor runs, so nothing the build left there runs here.
+fn slot_git(mirror: &Path, slot: &Path, arguments: &[&str]) -> Result<String, String> {
+    linked(mirror, slot)?;
+    git(Some(slot), &hardened(arguments))
+}
+
+fn hardened<'a>(arguments: &[&'a str]) -> Vec<&'a str> {
+    ["-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null"].into_iter().chain(arguments.iter().copied()).collect()
+}
+
+/// `slot/.git` is the one-line `gitdir:` file git wrote, naming a folder of `mirror/worktrees/`.
+fn linked(mirror: &Path, slot: &Path) -> Result<(), String> {
+    let file = slot.join(".git");
+    let content = std::fs::symlink_metadata(&file).ok().filter(|meta| meta.is_file()).and_then(|_| std::fs::read_to_string(&file).ok()).unwrap_or_default();
+    let named = content.strip_suffix('\n').unwrap_or(&content).strip_prefix("gitdir: ").filter(|path| !path.is_empty() && !path.contains('\n'));
+    let worktrees = mirror.join("worktrees").canonicalize().ok();
+    // A relative gitdir is relative to the slot; joining an absolute one gives it back as is.
+    let folder = named.and_then(|path| slot.join(path).canonicalize().ok());
+    let inside = worktrees.is_some() && folder.as_deref().and_then(Path::parent) == worktrees.as_deref();
+    inside.then_some(()).ok_or_else(|| "This build slot's .git was changed: it no longer names the build's mirror.".into())
 }
 
 /// The hidden simulator of `slot`, made once on the newest iOS runtime.
@@ -560,6 +583,52 @@ mod tests {
         let good = b"--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+two\n";
         sync(&text(&origin), &base, good, &mirror, &mirror.join("slots/0"), &out).unwrap();
         assert_eq!(std::fs::read_to_string(mirror.join("slots/0/a.txt")).unwrap(), "two\n");
+        // A hook in the mirror would run at the next checkout of the slot, were hooks on.
+        use std::os::unix::fs::PermissionsExt;
+        let hook = mirror.join("hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", root.join("hooked").display())).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        sync(&text(&origin), &base, good, &mirror, &mirror.join("slots/0"), &out).unwrap();
+        assert!(!root.join("hooked").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn slot_git_is_hardened_and_refuses_a_changed_dot_git() {
+        assert_eq!(hardened(&["checkout", "--force"]), ["-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null", "checkout", "--force"]);
+        let root = std::env::temp_dir().join(format!("mac-build-slot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (mirror, slot, elsewhere) = (root.join("mirror"), root.join("mirror/slots/0"), root.join("other/worktrees/0"));
+        for folder in [mirror.join("worktrees/0"), slot.clone(), elsewhere.clone()] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let dot_git = slot.join(".git");
+        let with = |content: String| {
+            std::fs::write(&dot_git, content).unwrap();
+            linked(&mirror, &slot)
+        };
+        assert_eq!(with(format!("gitdir: {}\n", mirror.join("worktrees/0").display())), Ok(()));
+        assert_eq!(with("gitdir: ../../worktrees/0\n".into()), Ok(()));
+        for content in [
+            format!("gitdir: {}\n", elsewhere.display()),
+            format!("gitdir: {}\n", mirror.join("worktrees").display()),
+            format!("gitdir: {}\n", mirror.display()),
+            format!("gitdir: {}\ngitdir: x\n", mirror.join("worktrees/0").display()),
+            format!("gitdir:{}\n", mirror.join("worktrees/0").display()),
+            String::new(),
+        ] {
+            assert!(with(content.clone()).is_err(), "{content}");
+        }
+        // A link to a good file, or a folder, is not the file git wrote.
+        let good = root.join("good");
+        std::fs::write(&good, format!("gitdir: {}\n", mirror.join("worktrees/0").display())).unwrap();
+        std::fs::remove_file(&dot_git).unwrap();
+        std::os::unix::fs::symlink(&good, &dot_git).unwrap();
+        assert!(linked(&mirror, &slot).is_err());
+        std::fs::remove_file(&dot_git).unwrap();
+        std::fs::create_dir(&dot_git).unwrap();
+        assert!(linked(&mirror, &slot).is_err());
         let _ = std::fs::remove_dir_all(root);
     }
 
