@@ -81,19 +81,48 @@ struct MacBuildQueueTests {
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set(true, forKey: "macBuild.acceptRemote")
+        defaults.set(true, forKey: "macBuild.perRepository")
         defaults.set(3, forKey: "macBuild.parallel")
+        defaults.set(true, forKey: "macBuild.allowSigning")
 
         // No file yet: the old values, written to it.
-        #expect(MacBuildSettings.load(file: file, defaults: defaults) == MacBuildSettings(acceptRemote: true, parallel: 3))
+        let old = MacBuildSettings(acceptRemote: true, perRepository: true, parallel: 3, allowSigning: true)
+        #expect(MacBuildSettings.load(file: file, defaults: defaults) == old)
         #expect(FileManager.default.fileExists(atPath: file.path))
 
         // What a build writes to the defaults afterwards changes nothing.
-        defaults.set(true, forKey: "macBuild.allowSigning")
-        #expect(MacBuildSettings.load(file: file, defaults: defaults).allowSigning == false)
+        defaults.set(false, forKey: "macBuild.allowSigning")
+        #expect(MacBuildSettings.load(file: file, defaults: defaults).allowSigning == true)
 
         // Saved settings come back as saved.
         let saved = MacBuildSettings(acceptRemote: false, perRepository: true, parallel: 2, allowSigning: true)
         #expect(saved.save(to: file))
         #expect(MacBuildSettings.load(file: file, defaults: defaults) == saved)
+    }
+
+    @Test func aSettingsFileThatDoesNotReadIsEverythingOffAndStaysAsItIs() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("mac-build-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let suite = "MacBuildSettingsTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "macBuild.acceptRemote")
+        defaults.set(true, forKey: "macBuild.allowSigning")
+
+        for (name, text) in [("partial", #"{"acceptRemote":true}"#), ("garbage", "not json")] {
+            let file = folder.appendingPathComponent(name)
+            try Data(text.utf8).write(to: file)
+            #expect(MacBuildSettings.load(file: file, defaults: defaults) == MacBuildSettings(), "\(name)")
+            #expect(try String(contentsOf: file, encoding: .utf8) == text, "\(name)")
+        }
+
+        let unreadable = folder.appendingPathComponent("unreadable")
+        let saved = #"{"acceptRemote":false,"perRepository":false,"parallel":1,"allowSigning":false}"#
+        try Data(saved.utf8).write(to: unreadable)
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: unreadable.path)
+        #expect(MacBuildSettings.load(file: unreadable, defaults: defaults) == MacBuildSettings())
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: unreadable.path)
+        #expect(try String(contentsOf: unreadable, encoding: .utf8) == saved)
     }
 }

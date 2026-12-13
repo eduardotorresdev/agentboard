@@ -21,10 +21,12 @@ struct MacBuildSettings: Codable, Equatable {
 
     static var file: URL { DataFolder.url.appendingPathComponent("mac-build.json") }
 
-    /// The saved settings; with no file yet, the old `defaults`, moved into it. A file that doesn't
-    /// read is everything off.
+    /// The saved settings; with no file yet, the old `defaults`, moved into it. A file that exists
+    /// but doesn't read or decode is everything off, and is left as it is.
     static func load(file: URL = file, defaults: UserDefaults = AppDefaults.shared) -> MacBuildSettings {
-        if let data = try? Data(contentsOf: file) { return (try? JSONDecoder().decode(Self.self, from: data)) ?? MacBuildSettings() }
+        if FileManager.default.fileExists(atPath: file.path) {
+            return (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(Self.self, from: $0) } ?? MacBuildSettings()
+        }
         let old = MacBuildSettings(acceptRemote: defaults.bool(forKey: acceptKey), perRepository: defaults.bool(forKey: perRepositoryKey),
                                    parallel: max(1, defaults.integer(forKey: parallelKey)), allowSigning: defaults.bool(forKey: signingKey))
         old.save(to: file)
