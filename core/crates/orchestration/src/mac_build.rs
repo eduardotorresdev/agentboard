@@ -53,7 +53,7 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
     sync(remote, base, args.patch.as_ref().map(|patch| patch.0.as_slice()).unwrap_or_default(), &mirror, &slot, &out)?;
 
     let container = container(args, &slot)?;
-    let device = if args.action.as_deref() == Some("test") && args.destination.as_deref() != Some("macos") { Some(simulator(remote, slot_number)?) } else { None };
+    let device = if args.action.as_deref() == Some("test") && args.destination.as_deref() != Some("macos") { Some(simulator(&mirror, slot_number)?) } else { None };
     let destination = match (args.destination.as_deref(), &device) {
         (Some("macos"), _) => "platform=macOS".to_string(),
         (_, Some(udid)) => format!("id={udid}"),
@@ -281,9 +281,9 @@ fn linked(mirror: &Path, slot: &Path) -> Result<PathBuf, String> {
     folder.filter(|folder| worktrees.is_some() && folder.parent() == worktrees.as_deref()).ok_or_else(|| "This build slot's .git was changed: it no longer names the build's mirror.".into())
 }
 
-/// The hidden simulator of `remote`'s `slot`, made once on the newest iOS runtime.
-fn simulator(remote: &str, slot: i64) -> Result<String, IntentError> {
-    let name = test_device_name(remote, slot);
+/// The hidden simulator of `mirror`'s `slot`, made once on the newest iOS runtime.
+fn simulator(mirror: &Path, slot: i64) -> Result<String, IntentError> {
+    let name = test_device_name(mirror, slot);
     let json = |arguments: &[&str]| -> Result<Value, IntentError> {
         let output = Command::new("xcrun").args(arguments).output().map_err(|error| failed(error.to_string()))?;
         serde_json::from_slice(&output.stdout).map_err(|_| failed("simctl gave no list."))
@@ -304,9 +304,11 @@ fn simulator(remote: &str, slot: i64) -> Result<String, IntentError> {
     Ok(udid)
 }
 
-/// Named by repository too: two repositories testing in one slot would share a device.
-fn test_device_name(remote: &str, slot: i64) -> String {
-    format!("agentboard-test-{}-{slot}", &hex(&Sha256::digest(remote.as_bytes()))[..8])
+/// Named by the mirror folder, so by repository and by owner: two repositories, or two owners
+/// of one, testing in one slot would share a device the profile lets each write.
+fn test_device_name(mirror: &Path, slot: i64) -> String {
+    let folder = mirror.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    format!("agentboard-test-{}-{slot}", &hex(&Sha256::digest(folder.as_bytes()))[..8])
 }
 
 /// Runs `spec` in a process group of its own, each output line to `line`; its exit code.
@@ -681,13 +683,17 @@ mod tests {
     }
 
     #[test]
-    fn each_repository_tests_on_its_own_hidden_simulator() {
+    fn each_repository_and_owner_tests_on_its_own_hidden_simulator() {
+        let data = Path::new("/d");
         let (a, b) = ("git@github.com:a/b.git", "git@github.com:a/c.git");
-        assert_ne!(test_device_name(a, 0), test_device_name(b, 0));
-        assert_ne!(test_device_name(a, 0), test_device_name(a, 1));
-        let name = test_device_name(a, 3);
+        let device = |remote: &str, owner: &str, slot: i64| test_device_name(&mirror_folder(data, remote, owner), slot);
+        assert_ne!(device(a, "local", 0), device(b, "local", 0));
+        assert_ne!(device(a, "host-a", 0), device(a, "host-b", 0));
+        assert_ne!(device(a, "host-a", 0), device(a, "local", 0));
+        assert_ne!(device(a, "local", 0), device(a, "local", 1));
+        let name = test_device_name(Path::new("/d/build-mirrors/abc-host-a"), 3);
         let middle = name.strip_prefix("agentboard-test-").and_then(|rest| rest.strip_suffix("-3")).unwrap();
-        assert_eq!(middle, &Sha256::digest(a.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect::<String>()[..8]);
+        assert_eq!(middle, &Sha256::digest(b"abc-host-a").iter().map(|byte| format!("{byte:02x}")).collect::<String>()[..8]);
     }
 
     #[test]

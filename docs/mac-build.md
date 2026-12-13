@@ -107,9 +107,10 @@ build.cancel  {id}
    - `scheme`, `project` and `workspace` must match `[A-Za-z0-9 ._/-]+`; a path must stay inside
      the slot.
    - `destination`: device → `generic/platform=iOS`, macos → `platform=macOS`, and for `test` on
-     iOS → `id=<udid>` of a hidden simulator the Mac core keeps per slot
-     (`xcrun simctl create agentboard-test-<first 8 hex of sha256(remote)>-<slot>`, newest iPhone
-     runtime, made once, booted by
+     iOS → `id=<udid>` of a hidden simulator the Mac core keeps per mirror and slot, so per
+     repository and owner
+     (`xcrun simctl create agentboard-test-<first 8 hex of sha256(the mirror folder's name)>-<slot>`,
+     newest iPhone runtime, made once, booted by
      `xcodebuild` and shut down after; it never shows on the board).
    - Signing is off in this intent: `CODE_SIGNING_ALLOWED=NO` for device, macos and archive;
      ad hoc (`CODE_SIGN_IDENTITY=-`) for the simulator. No account or certificate is touched, so
