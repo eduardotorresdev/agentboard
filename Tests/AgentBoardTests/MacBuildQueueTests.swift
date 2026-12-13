@@ -73,4 +73,27 @@ struct MacBuildQueueTests {
         #expect(off.refusal(sign: true, remote: false) == "Signing is off on this Mac.")
         #expect(MacBuildSettings(acceptRemote: true, allowSigning: true).refusal(sign: true, remote: true) == nil)
     }
+
+    @Test func settingsLiveInAFileAndTakeTheOldDefaultsOnce() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("mac-build-\(UUID().uuidString)/settings.json")
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        let suite = "MacBuildSettingsTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "macBuild.acceptRemote")
+        defaults.set(3, forKey: "macBuild.parallel")
+
+        // No file yet: the old values, written to it.
+        #expect(MacBuildSettings.load(file: file, defaults: defaults) == MacBuildSettings(acceptRemote: true, parallel: 3))
+        #expect(FileManager.default.fileExists(atPath: file.path))
+
+        // What a build writes to the defaults afterwards changes nothing.
+        defaults.set(true, forKey: "macBuild.allowSigning")
+        #expect(MacBuildSettings.load(file: file, defaults: defaults).allowSigning == false)
+
+        // Saved settings come back as saved.
+        let saved = MacBuildSettings(acceptRemote: false, perRepository: true, parallel: 2, allowSigning: true)
+        #expect(saved.save(to: file))
+        #expect(MacBuildSettings.load(file: file, defaults: defaults) == saved)
+    }
 }

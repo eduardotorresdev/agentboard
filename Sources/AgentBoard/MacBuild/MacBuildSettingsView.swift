@@ -20,40 +20,39 @@ struct MacBuildSettingsView: View {
 }
 
 private struct MacBuildPane: View {
-    @AppStorage(MacBuildSettings.acceptKey, store: AppDefaults.shared) private var acceptRemote = false
-    @AppStorage(MacBuildSettings.perRepositoryKey, store: AppDefaults.shared) private var perRepository = false
-    @AppStorage(MacBuildSettings.parallelKey, store: AppDefaults.shared) private var parallel = 1
-    @AppStorage(MacBuildSettings.signingKey, store: AppDefaults.shared) private var allowSigning = false
+    @State private var settings = MacBuildSettings.load()
 
+    private var perRepository: Bool { settings.perRepository }
     private var maximum: Int { perRepository ? MacBuildSettings.repositoryCap : MacBuildSettings.machineCap }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             SettingRow(title: L("Accept builds from other machines"),
                        detail: L("Agents on your other computers build, test and archive here.")) {
-                FilledToggle(isOn: $acceptRemote)
+                FilledToggle(isOn: $settings.acceptRemote)
             }
             SettingRow(title: L("Limit"), detail: perRepository
                        ? L("Each repository gets its own builds at once; the Mac never runs more than 5.")
                        : L("Builds at once for the whole Mac, whatever the repository.")) {
                 HStack(spacing: 6) {
-                    Chip(title: L("Per machine"), isOn: !perRepository) { perRepository = false }
-                    Chip(title: L("Per repository"), isOn: perRepository) { perRepository = true }
+                    Chip(title: L("Per machine"), isOn: !perRepository) { settings.perRepository = false }
+                    Chip(title: L("Per repository"), isOn: perRepository) { settings.perRepository = true }
                 }
             }
             SettingRow(title: L("Parallel builds"), detail: L("More at once finishes sooner but shares the Mac's processors.")) {
                 HStack(spacing: 6) {
                     ForEach(1...maximum, id: \.self) { count in
-                        Chip(title: "\(count)", isOn: min(parallel, maximum) == count) { parallel = count }
+                        Chip(title: "\(count)", isOn: min(settings.parallel, maximum) == count) { settings.parallel = count }
                     }
                 }
             }
             SettingRow(title: L("Allow signing"), detail: L("Agents export signed apps here with your App Store Connect key.")) {
-                FilledToggle(isOn: $allowSigning)
+                FilledToggle(isOn: $settings.allowSigning)
             }
         }
         .padding(24)
         .animation(.snappy(duration: 0.2), value: perRepository)
+        .onChange(of: settings) { settings.save() }
     }
 }
 

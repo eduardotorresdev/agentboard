@@ -1,7 +1,11 @@
+import AgentRuntime
 import Foundation
 
-/// What this Mac lets other machines do with its Xcode (Settings → Mac build), in `AppDefaults`.
-struct MacBuildSettings: Equatable {
+/// What this Mac lets other machines do with its Xcode (Settings → Mac build), in a file of the
+/// data folder: a build can write `UserDefaults` through the preferences daemon, and so could
+/// turn on signing for itself, but its sandbox can't reach the data folder.
+struct MacBuildSettings: Codable, Equatable {
+    /// The keys the settings had in `AppDefaults`, read once to fill the file.
     static let acceptKey = "macBuild.acceptRemote"
     static let perRepositoryKey = "macBuild.perRepository"
     static let parallelKey = "macBuild.parallel"
@@ -15,9 +19,23 @@ struct MacBuildSettings: Equatable {
     var parallel = 1
     var allowSigning = false
 
-    static func load(_ defaults: UserDefaults = AppDefaults.shared) -> MacBuildSettings {
-        MacBuildSettings(acceptRemote: defaults.bool(forKey: acceptKey), perRepository: defaults.bool(forKey: perRepositoryKey),
-                         parallel: max(1, defaults.integer(forKey: parallelKey)), allowSigning: defaults.bool(forKey: signingKey))
+    static var file: URL { DataFolder.url.appendingPathComponent("mac-build.json") }
+
+    /// The saved settings; with no file yet, the old `defaults`, moved into it. A file that doesn't
+    /// read is everything off.
+    static func load(file: URL = file, defaults: UserDefaults = AppDefaults.shared) -> MacBuildSettings {
+        if let data = try? Data(contentsOf: file) { return (try? JSONDecoder().decode(Self.self, from: data)) ?? MacBuildSettings() }
+        let old = MacBuildSettings(acceptRemote: defaults.bool(forKey: acceptKey), perRepository: defaults.bool(forKey: perRepositoryKey),
+                                   parallel: max(1, defaults.integer(forKey: parallelKey)), allowSigning: defaults.bool(forKey: signingKey))
+        old.save(to: file)
+        return old
+    }
+
+    @discardableResult
+    func save(to file: URL = Self.file) -> Bool {
+        guard let data = try? JSONEncoder().encode(self) else { return false }
+        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        return (try? data.write(to: file, options: .atomic)) != nil
     }
 
     /// Builds at once on the whole machine and per repository.
