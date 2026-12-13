@@ -375,6 +375,8 @@ private struct Bubble: View {
     static let viewport = "chat-viewport"
     @State private var hover = false
     @State private var copied = false
+    /// Pictures and PDFs the text names, found and loaded once: not in `body`, which runs at every key typed in the field.
+    @State private var previews: [(path: String, image: NSImage)] = []
 
     private func copy() {
         NSPasteboard.general.clearContents()
@@ -408,13 +410,11 @@ private struct Bubble: View {
                 ForEach(files.filter { !ChatFile.isPicture($0.element) }, id: \.offset) { index, path in
                     ChatFile(path: path) { await chats.localFile(path, index: index, of: message) }
                 }
-                ForEach(Self.previewPaths(in: message.text), id: \.self) { path in
-                    if let image = Self.preview(of: path) {
-                        Image(nsImage: image).resizable().scaledToFit().frame(maxWidth: 240, maxHeight: 180)
-                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
-                            .onTapGesture { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
-                            .help(path)
-                    }
+                ForEach(previews, id: \.path) { path, image in
+                    Image(nsImage: image).resizable().scaledToFit().frame(maxWidth: 240, maxHeight: 180)
+                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                        .onTapGesture { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
+                        .help(path)
                 }
             }
             HStack(spacing: 4) {
@@ -464,6 +464,11 @@ private struct Bubble: View {
             }
         }
         .contentShape(Rectangle())
+        .task(id: message.text) {
+            let text = message.text
+            let paths = await Task.detached { Self.previewPaths(in: text) }.value
+            previews = paths.compactMap { path in Self.preview(of: path).map { (path, $0) } }
+        }
         .onHover { inside in
             hover = inside
             if !inside { copied = false }
@@ -478,7 +483,7 @@ private struct Bubble: View {
 
     /// Paths of pictures and PDFs the text names that exist on this Mac.
     // shortcut: files on another host show as their path only; fetch them over the host link to preview.
-    static func previewPaths(in text: String) -> [String] {
+    nonisolated static func previewPaths(in text: String) -> [String] {
         var seen = Set<String>()
         return MarkdownBlocks.localFiles(in: text).map(\.path).filter { path in
             ["png", "jpg", "jpeg", "gif", "webp", "heic", "tif", "tiff", "pdf"].contains((path as NSString).pathExtension.lowercased())
@@ -679,7 +684,7 @@ struct MarkdownBlocks: View {
     }
 
     /// Absolute paths in `text`, shell-escaped or not, of files that exist on this Mac.
-    static func localFiles(in text: String) -> [(range: Range<String.Index>, path: String)] {
+    nonisolated static func localFiles(in text: String) -> [(range: Range<String.Index>, path: String)] {
         guard let regex = try? NSRegularExpression(pattern: #"(?<![\w.])/(?:\\.|[^\s'"`()\[\]<>*])+"#) else { return [] }
         return regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { match in
             guard let range = Range(match.range, in: text) else { return nil }
