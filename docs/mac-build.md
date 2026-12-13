@@ -92,13 +92,19 @@ build.cancel  {id}
 0. **Owner and id**: `owner` is who asked, the calling host's id or `local` (1 to 64 of
    `[a-z0-9-]`); missing or malformed is `invalid`. The output folder `<data>/build-outputs/<id>/`
    must not exist yet ("This build id was already used."); the owner is written to `<out>/owner`.
+   For any owner but `local`, `remote` must be a network address (`https://`, `http://`, `ssh://`,
+   `git://` or `[user@]host:path`), else "“remote” must be a network address.": a path would clone
+   one of this Mac's repositories into the host's mirror.
 1. **Mirror**: `<data>/build-mirrors/<sha256(remote)>/` for `local`, `…/<sha256(remote)>-<owner>/`
    for any other owner, so two owners share no clone, slot or DerivedData. It holds a bare clone;
    each run gets a worktree `<mirror>/slots/<n>` (one per parallel slot, reused). `git fetch origin
    <base>`, `git checkout --force --detach <base>`, `git clean -ffdx -e DerivedData`, `git apply
    --binary`. The slot is the last build's to write, so git runs in it only while `slot/.git` is
    still the one-line `gitdir:` file naming a folder of the mirror's `worktrees/` (else the run
-   fails), and always with `-c core.fsmonitor= -c core.hooksPath=/dev/null`.
+   fails), always with `-c core.fsmonitor= -c core.hooksPath=/dev/null` and given that folder as
+   `--git-dir` and the slot as `--work-tree`, so git never reads `slot/.git` itself. Before the
+   sync and again before the sandbox profile, the slot and `<mirror>/DerivedData/<n>`, when they
+   exist, must be real folders (no link) at those exact real paths, else the run fails.
    A patch that doesn't apply ends the run with code `patch` and git's message. Nothing is retried.
 2. **Command**: built from fields only, as an argument array (no shell):
    `xcodebuild <action> -scheme S [-project P | -workspace W] -configuration C -destination D
@@ -122,7 +128,8 @@ build.cancel  {id}
    the xcresult attached at the failure). Paths are made relative to the repo root so the host
    maps them onto its worktree. Outputs stay in `<data>/build-outputs/<id>/` (kept 24 h; archives
    7 days) and travel to the host by `fs.read` when asked (into the caller's worktree under
-   `.build-mac/`).
+   `.build-mac/`). A screenshot, result bundle or archive is listed only when it is a file (or,
+   for a bundle or archive, a folder) of the output folder itself, not a link and not outside it.
 
 ### `build.sign`
 
@@ -133,7 +140,9 @@ build.cancel  {id}
 certificates and creates or refreshes the profiles itself: no certificate in the keychain and no
 Apple ID in Xcode. The key file is written to a 0600 temp file for the call and deleted after.
 An archive is signed only for its owner (`<out>/owner`; none means `local`), else "That archive
-belongs to another machine."
+belongs to another machine." The build wrote that folder, so the same answer comes when the
+archive is not a real folder at `build-outputs/<archive>/App.xcarchive`, when a link inside it
+resolves outside it, or when the owner file is a link, not a plain file, or longer than 64 bytes.
 `sign` takes no source and touches no slot, so it never waits for a build slot. The answer names
 the identity and profiles used.
 
@@ -198,7 +207,10 @@ Where it lives, so no agent reads it:
   DerivedData, `build-outputs/<id>`, temp folders and what Xcode needs (`~/Library/Developer`,
   `~/Library/Caches`, SwiftPM's folders, `~/Library/Preferences`). Inside `~/Library/Developer` it
   writes no simulator device but the run's own (`CoreSimulator/Devices/<udid>`) and nothing of
-  `Xcode/DerivedData` (the user's own projects) but `ModuleCache.noindex`. `build.sign` runs unsandboxed:
+  `Xcode/DerivedData` (the user's own projects) but `ModuleCache.noindex`. It can neither remove
+  nor rename its slot, DerivedData or output folder (one could come back as a link the write
+  allows would follow) nor `~/Library/Developer`, its `Xcode` or its `CoreSimulator` (moved, they
+  would take the denied folders along). `build.sign` runs unsandboxed:
   it needs the key, which it hands to `xcodebuild` only as a 0600 file in a 0700 folder under
   `<data folder>/secrets/tmp/`, removed when the call ends.
 
