@@ -332,7 +332,7 @@ pub struct IntentArgs {
     pub scheme: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
-    /// `device` or `macos`.
+    /// `device`, `macos` or `simulator`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -355,6 +355,22 @@ pub struct IntentArgs {
     /// `build.run`: the queue's slot (mirror worktree, DerivedData, simulator).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<i64>,
+    /// `build.run` with destination `simulator`: the UDID of the caller's simulator card, which
+    /// the build is made for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// `build.run` with destination `simulator`: the product to take (`Name.app`) when the build
+    /// leaves more than one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    /// `build.run`: who asked, a host's id or `local`; builds of different owners share no
+    /// mirror, slot or DerivedData.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// `build.run`: the app's folder inside the repository (where `package.json` or the Xcode
+    /// project is), the root when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<String>,
     /// `build.sign` on the Mac: the App Store Connect key the app read from its Keychain; only the
     /// app reads the Keychain, so the core never runs a tool an agent could also run to read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -518,6 +534,9 @@ pub struct IntentResult {
     pub state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xcode: Option<String>,
+    /// `build.run`: the build's last output lines, when it failed with no diagnostics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
