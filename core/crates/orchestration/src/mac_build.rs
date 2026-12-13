@@ -2,7 +2,8 @@
 //! caller's base and patch, one fixed `xcodebuild` command built from fields only, its lines as
 //! progress, and what the result bundle says as the answer.
 
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -53,12 +54,14 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
     sync(remote, base, args.patch.as_ref().map(|patch| patch.0.as_slice()).unwrap_or_default(), &mirror, &slot, &out)?;
 
     let container = container(args, &slot)?;
-    let device = if args.action.as_deref() == Some("test") && args.destination.as_deref() != Some("macos") { Some(simulator(&mirror, slot_number)?) } else { None };
-    let destination = match (args.destination.as_deref(), &device) {
-        (Some("macos"), _) => "platform=macOS".to_string(),
-        (_, Some(udid)) => format!("id={udid}"),
-        _ => "generic/platform=iOS".to_string(),
+    // A simulator build goes to the card's device, which the app booted: none is made or booted here.
+    let device = match args.destination.as_deref() {
+        Some("simulator") => args.device.clone(),
+        Some("macos") => None,
+        _ if args.action.as_deref() == Some("test") => Some(simulator(&mirror, slot_number)?),
+        _ => None,
     };
+    let destination = destination(args.destination.as_deref(), device.as_deref());
     let derived = mirror.join("DerivedData").join(slot_number.to_string());
     let command = command(args, container.as_ref().map(|(flag, path)| (*flag, path.as_str())), &destination, &derived, &out);
     let _ = std::fs::remove_dir_all(out.join("result.xcresult"));
@@ -72,11 +75,16 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
     if cfg!(target_os = "macos") {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
         let _ = std::fs::create_dir_all(&derived);
-        let profile = profile(&home, data, &mirror, slot_number, &out, device.as_deref())?;
+        // CoreSimulator names a device's folder by its uppercase UDID, and the sandbox matches paths as written.
+        let profile = profile(&home, data, &mirror, slot_number, &out, device.as_deref().map(str::to_uppercase).as_deref())?;
         spec.arguments = ["-p".to_string(), profile, spec.executable].into_iter().chain(spec.arguments).collect();
         spec.executable = "/usr/bin/sandbox-exec".into();
     }
-    let exit = execute(id, &spec, &|line| say(step, line))?;
+    let tail = RefCell::new(VecDeque::new());
+    let exit = execute(id, &spec, &|line| {
+        keep(&mut tail.borrow_mut(), &line);
+        say(step, line)
+    })?;
 
     say("collect", "Reading the result bundle".into());
     let bundle = out.join("result.xcresult");
@@ -84,6 +92,20 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
     let diagnostics = xcresult(&["get", "build-results"], &bundle).map(|json| diagnostics(&json, &slot)).unwrap_or_default();
     let mut artifacts = Vec::new();
     let mut tests = Vec::new();
+    let mut warning = None;
+    if args.destination.as_deref() == Some("simulator") && exit == 0 {
+        match product(&derived, args.configuration.as_deref().unwrap_or("Debug"), args.app.as_deref()) {
+            Ok(chosen) => {
+                let copy = out.join("App.app");
+                let copied = Command::new("cp").arg("-R").arg(&chosen).arg(&copy).status().is_ok_and(|status| status.success());
+                match copied.then(|| artifact(id, "app", &out, &copy)).flatten() {
+                    Some(app) => artifacts.push(app),
+                    None => warning = Some("The build left no app.".to_string()),
+                }
+            }
+            Err(message) => warning = Some(message),
+        }
+    }
     if step == "test" {
         let shots = screenshots(&bundle, &out);
         tests = xcresult(&["get", "test-results", "tests"], &bundle).map(|json| failing_tests(&json, &slot, &files)).unwrap_or_default();
@@ -97,6 +119,7 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
     artifacts.extend(artifact(id, "xcresult", &out, &bundle));
     artifacts.extend(artifact(id, "archive", &out, &out.join("App.xcarchive")));
     let xcode = Command::new("xcodebuild").arg("-version").output().ok().map(|output| String::from_utf8_lossy(&output.stdout).lines().next().unwrap_or_default().to_string());
+    let diagnostics_empty = diagnostics.is_empty();
     Ok(IntentResult {
         id: Some(id.into()),
         exit: Some(exit),
@@ -106,6 +129,8 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
         command: Some(command),
         state: args.state.clone(),
         xcode,
+        warning,
+        log: (exit != 0 && diagnostics_empty).then(|| tail.into_inner().into()),
         ..Default::default()
     })
 }
@@ -159,8 +184,22 @@ fn validate(args: &IntentArgs) -> Result<(), IntentError> {
     if !matches!(args.action.as_deref(), Some("build" | "test" | "archive")) {
         return Err(invalid("“action” must be build, test or archive."));
     }
-    if !matches!(args.destination.as_deref(), None | Some("device" | "macos")) {
-        return Err(invalid("“destination” must be device or macos."));
+    if !matches!(args.destination.as_deref(), None | Some("device" | "macos" | "simulator")) {
+        return Err(invalid("“destination” must be device, macos or simulator."));
+    }
+    if args.destination.as_deref() == Some("simulator") {
+        if args.action.as_deref() != Some("build") {
+            return Err(invalid("“simulator” only builds; use test or archive without it."));
+        }
+        if args.device.is_none() {
+            return Err(invalid("Missing “device”."));
+        }
+    }
+    if args.device.as_deref().is_some_and(|device| !udid(device)) {
+        return Err(invalid("Invalid “device”."));
+    }
+    if args.app.as_deref().is_some_and(|app| !plain(app) || app.contains('/') || !app.ends_with(".app") || app == ".app") {
+        return Err(invalid("Invalid “app”."));
     }
     // `ext::` and `fd::` run commands; a leading dash would be an option.
     if args.remote.as_deref().is_some_and(|remote| remote.starts_with('-') || remote.contains("::")) {
@@ -185,8 +224,22 @@ fn network(remote: &str) -> bool {
     !remote.starts_with(['-', '/', '.', '~']) && !remote.contains("://") && !login.contains('/') && !path.is_empty() && !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c))
 }
 
+/// A simulator's UDID: hex digits grouped 8-4-4-4-12, in either case.
+fn udid(value: &str) -> bool {
+    value.split('-').map(str::len).eq([8, 4, 4, 4, 12]) && value.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
 fn plain(value: &str) -> bool {
     !value.is_empty() && !value.starts_with('-') && value.chars().all(|c| c.is_ascii_alphanumeric() || " ._/-".contains(c))
+}
+
+/// The `-destination` for `destination` and the simulator the run builds for, if any.
+fn destination(destination: Option<&str>, device: Option<&str>) -> String {
+    match (destination, device) {
+        (Some("macos"), _) => "platform=macOS".into(),
+        (_, Some(udid)) => format!("id={udid}"),
+        _ => "generic/platform=iOS".into(),
+    }
 }
 
 /// `xcodebuild <action> …` as an argument array; `destination` is the resolved `-destination`.
@@ -309,6 +362,40 @@ fn simulator(mirror: &Path, slot: i64) -> Result<String, IntentError> {
 fn test_device_name(mirror: &Path, slot: i64) -> String {
     let folder = mirror.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     format!("agentboard-test-{}-{slot}", &hex(&Sha256::digest(folder.as_bytes()))[..8])
+}
+
+/// The app a simulator build left: a real folder `*.app` of `<configuration>-iphonesimulator`
+/// (not `*-Runner.app`, a UI test's host) whose real path stays under `<derived>/Build/Products`;
+/// the only one, else the one `app` names. Otherwise the warning the answer carries.
+fn product(derived: &Path, configuration: &str, app: Option<&str>) -> Result<PathBuf, String> {
+    let products = derived.canonicalize().map_err(|_| "The build left no app.")?.join("Build/Products");
+    let mut found: Vec<(String, PathBuf)> = std::fs::read_dir(products.join(format!("{configuration}-iphonesimulator")))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let real = entry.path().canonicalize().ok()?;
+            let fine = name.ends_with(".app") && !name.ends_with("-Runner.app") && entry.file_type().ok()?.is_dir() && real.starts_with(&products);
+            fine.then_some((name, real))
+        })
+        .collect();
+    found.sort();
+    let names = found.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
+    match (found.len(), app) {
+        (0, _) => Err("The build left no app.".into()),
+        (1, _) => Ok(found.remove(0).1),
+        (_, None) => Err(format!("Several apps were built: {names}. Name one with `app`.")),
+        (_, Some(app)) => found.into_iter().find(|(name, _)| name == app).map(|(_, real)| real).ok_or(format!("The build left no {app}; found: {names}.")),
+    }
+}
+
+/// Keeps the run's last 60 output lines, each cut at 2000 characters, for a failure with no diagnostics.
+fn keep(tail: &mut VecDeque<String>, line: &str) {
+    if tail.len() == 60 {
+        tail.pop_front();
+    }
+    tail.push_back(line.chars().take(2000).collect());
 }
 
 /// Runs `spec` in a process group of its own, each output line to `line`; its exit code.
@@ -756,6 +843,79 @@ mod tests {
         assert_eq!(archive.join(" "), "xcodebuild archive -scheme App -workspace App.xcworkspace -configuration Release -destination platform=macOS -derivedDataPath /d -resultBundlePath /o/result.xcresult -archivePath /o/App.xcarchive -IDEPackageSupportDisableManifestSandbox=YES OTHER_SWIFT_FLAGS=$(inherited) -disable-sandbox CODE_SIGNING_ALLOWED=NO");
         let test = command(&args("test"), None, "id=ABC", derived, out);
         assert_eq!(test.join(" "), "xcodebuild test -scheme App -configuration Debug -destination id=ABC -derivedDataPath /d -resultBundlePath /o/result.xcresult -IDEPackageSupportDisableManifestSandbox=YES OTHER_SWIFT_FLAGS=$(inherited) -disable-sandbox CODE_SIGN_IDENTITY=-");
+    }
+
+    #[test]
+    fn a_simulator_build_goes_to_the_card_device() {
+        let (derived, out) = (Path::new("/d"), Path::new("/o"));
+        let device = "8E2C1A40-5B7D-4C3E-9F10-2A6B7C8D9E0F";
+        let simulator = IntentArgs { destination: Some("simulator".into()), device: Some(device.into()), ..args("build") };
+        let to = destination(simulator.destination.as_deref(), simulator.device.as_deref());
+        assert_eq!(to, "id=8E2C1A40-5B7D-4C3E-9F10-2A6B7C8D9E0F");
+        let build = command(&simulator, Some(("-workspace", "ios/App.xcworkspace")), &to, derived, out);
+        assert_eq!(build.join(" "), "xcodebuild build -scheme App -workspace ios/App.xcworkspace -configuration Debug -destination id=8E2C1A40-5B7D-4C3E-9F10-2A6B7C8D9E0F -derivedDataPath /d -resultBundlePath /o/result.xcresult -IDEPackageSupportDisableManifestSandbox=YES OTHER_SWIFT_FLAGS=$(inherited) -disable-sandbox CODE_SIGN_IDENTITY=-");
+        assert_eq!(destination(None, None), "generic/platform=iOS");
+        assert_eq!(destination(Some("device"), None), "generic/platform=iOS");
+        assert_eq!(destination(Some("macos"), Some(device)), "platform=macOS");
+    }
+
+    #[test]
+    fn simulator_only_builds_for_a_device_named_by_its_udid() {
+        let udid = "8E2C1A40-5B7D-4C3E-9F10-2A6B7C8D9E0F";
+        let with = |action: &str, device: Option<&str>, app: Option<&str>| validate(&IntentArgs { destination: Some("simulator".into()), device: device.map(String::from), app: app.map(String::from), ..args(action) });
+        assert!(with("build", Some(udid), None).is_ok());
+        assert!(with("build", Some(&udid.to_lowercase()), Some("My App.app")).is_ok());
+        for action in ["test", "archive"] {
+            let error = with(action, Some(udid), None).unwrap_err();
+            assert_eq!((error.code.as_str(), error.message.as_str()), ("invalid", "“simulator” only builds; use test or archive without it."));
+        }
+        assert_eq!(with("build", None, None).unwrap_err().message, "Missing “device”.");
+        for device in ["", "booted", "8E2C1A40-5B7D-4C3E-9F10-2A6B7C8D9E0", "8E2C1A40-5B7D-4C3E-9F10-2A6B7C8D9E0G", "8E2C1A405B7D-4C3E-9F10-2A6B7C8D9E0F-", "../8E2C1A40-5B7D-4C3E-9F10-2A6B7C8D9E0F", "-8E2C1A40-5B7D-4C3E-9F10-2A6B7C8D9E0"] {
+            assert_eq!(with("build", Some(device), None).unwrap_err().message, "Invalid “device”.", "{device}");
+        }
+        for app in ["App", "a/App.app", "../App.app", ".app", "-App.app", "App;x.app", "App.app/x", ""] {
+            assert_eq!(with("build", Some(udid), Some(app)).unwrap_err().message, "Invalid “app”.", "{app}");
+        }
+    }
+
+    #[test]
+    fn a_simulator_build_takes_its_one_real_app_from_products() {
+        let root = scratch("products");
+        let derived = root.join("derived");
+        let products = derived.join("Build/Products");
+        let folder = products.join("Debug-iphonesimulator");
+        std::fs::create_dir_all(&folder).unwrap();
+        let take = |app: Option<&str>| product(&derived, "Debug", app);
+        assert_eq!(take(None).unwrap_err(), "The build left no app.");
+        // A UI test's runner, a link (even to an app inside Products) and a file are no product.
+        std::fs::create_dir_all(folder.join("AppUITests-Runner.app")).unwrap();
+        std::fs::create_dir_all(products.join("Hidden.app")).unwrap();
+        std::os::unix::fs::symlink(products.join("Hidden.app"), folder.join("Linked.app")).unwrap();
+        std::fs::write(folder.join("File.app"), "x").unwrap();
+        assert_eq!(take(None).unwrap_err(), "The build left no app.");
+        std::fs::create_dir_all(folder.join("A.app")).unwrap();
+        assert_eq!(take(None).unwrap(), folder.join("A.app"));
+        assert_eq!(take(Some("Other.app")).unwrap(), folder.join("A.app"));
+        std::fs::create_dir_all(folder.join("B.app")).unwrap();
+        assert_eq!(take(None).unwrap_err(), "Several apps were built: A.app, B.app. Name one with `app`.");
+        assert_eq!(take(Some("B.app")).unwrap(), folder.join("B.app"));
+        assert_eq!(take(Some("C.app")).unwrap_err(), "The build left no C.app; found: A.app, B.app.");
+        // A configuration folder linked out of Products holds real folders, but not the build's.
+        std::fs::create_dir_all(root.join("elsewhere/E.app")).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere"), products.join("Release-iphonesimulator")).unwrap();
+        assert_eq!(product(&derived, "Release", None).unwrap_err(), "The build left no app.");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_failure_keeps_the_last_sixty_lines_each_cut() {
+        let mut tail = VecDeque::new();
+        for n in 0..100 {
+            keep(&mut tail, &format!("line {n}"));
+        }
+        assert_eq!((tail.len(), tail.front().unwrap().as_str(), tail.back().unwrap().as_str()), (60, "line 40", "line 99"));
+        keep(&mut tail, &"é".repeat(2500));
+        assert_eq!((tail.len(), tail.front().unwrap().as_str(), tail.back().unwrap().chars().count()), (60, "line 41", 2000));
     }
 
     #[test]

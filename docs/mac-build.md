@@ -12,7 +12,7 @@ an earlier stage's output by id, never by rebuilding.
 
 | Stage | Where | Does | Needs | Output |
 |---|---|---|---|---|
-| `build` | Mac | compiles for device or macOS, unsigned | Xcode | `build id`, diagnostics |
+| `build` | Mac | compiles for device or macOS, unsigned, or for the caller's iOS simulator card, which the app then installs and launches | Xcode | `build id`, diagnostics, the app for a simulator |
 | `test` | Mac | every test target of the scheme: unit, integration, UI (XCUITest) | Xcode, hidden simulator | failing tests, screenshots of UI failures |
 | `archive` | Mac | Release `.xcarchive`, unsigned | Xcode | `archive id` |
 | `sign` | Mac | exports a signed `.ipa` (or `.app`) from an archive | the App Store Connect key | `ipa id` |
@@ -78,10 +78,11 @@ about it:
 
 ```
 build.run     {id, remote, base, patch, state, action, scheme, project?, workspace?,
-               destination, configuration, slot, owner}
+               destination, configuration, slot, owner, device?, app?}
               progress {"step":"sync"|"build"|"test"|"collect", "line":"…"}
               ok {exit, diagnostics:[{file,line,column,severity,message}],
-                  tests:[{name,file,line,message,screenshot?}], artifacts:[{id,kind,path,size}], command}
+                  tests:[{name,file,line,message,screenshot?}], artifacts:[{id,kind,path,size}], command,
+                  warning?, log?}
 build.sign    {id, archive, method, owner}
               ok {exit, artifacts:[{id,kind:"ipa",path,size}], command, identity, profiles}
 build.cancel  {id}
@@ -112,7 +113,10 @@ build.cancel  {id}
    [-archivePath <out>/App.xcarchive]`.
    - `scheme`, `project` and `workspace` must match `[A-Za-z0-9 ._/-]+`; a path must stay inside
      the slot.
-   - `destination`: device → `generic/platform=iOS`, macos → `platform=macOS`, and for `test` on
+   - `destination`: device → `generic/platform=iOS`, macos → `platform=macOS`, simulator →
+     `id=<device>`, the UDID of the caller's simulator card, which the app booted (the Mac core
+     creates, boots and deletes no device for it; `device` is required and a UUID, `action` must be
+     `build`, else "“simulator” only builds; use test or archive without it."), and for `test` on
      iOS → `id=<udid>` of a hidden simulator the Mac core keeps per mirror and slot, so per
      repository and owner
      (`xcrun simctl create agentboard-test-<first 8 hex of sha256(the mirror folder's name)>-<slot>`,
@@ -128,8 +132,16 @@ build.cancel  {id}
    the xcresult attached at the failure). Paths are made relative to the repo root so the host
    maps them onto its worktree. Outputs stay in `<data>/build-outputs/<id>/` (kept 24 h; archives
    7 days) and travel to the host by `fs.read` when asked (into the caller's worktree under
-   `.build-mac/`). A screenshot, result bundle or archive is listed only when it is a file (or,
-   for a bundle or archive, a folder) of the output folder itself, not a link and not outside it.
+   `.build-mac/`). A screenshot, result bundle, archive or app is listed only when it is a file (or,
+   for a bundle, archive or app, a folder) of the output folder itself, not a link and not outside it.
+   - A simulator build that exits 0 takes its product from
+     `<derived>/Build/Products/<configuration>-iphonesimulator/*.app`: real folders only (no link),
+     never `*-Runner.app`, whose real path stays under `<derived>/Build/Products/`. The only one,
+     else the one `app` names, is copied to `<out>/App.app` and listed with kind `app`. Otherwise
+     no app and a `warning`: "The build left no app.", "Several apps were built: A.app, B.app. Name
+     one with `app`." or "The build left no <app>; found: A.app, B.app."
+   - Any run that exits non-zero with no diagnostics answers `log`: its last 60 output lines, each
+     cut at 2000 characters.
 
 ### `build.sign`
 
