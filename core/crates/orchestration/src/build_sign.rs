@@ -126,16 +126,12 @@ pub fn perform(args: &IntentArgs, data_folder: &Path, progress: &dyn Fn(IntentPr
     let method = export_method(given).ok_or_else(|| invalid(format!("“{given}” isn't a signing method: development, ad-hoc or app-store.")))?;
     let outputs = data_folder.join("build-outputs");
     let archive = outputs.join(archive_id).join("App.xcarchive");
-    if !archive.is_dir() {
+    if fs::symlink_metadata(&archive).is_err() {
         return Err(invalid(format!("No archive “{archive_id}” on this Mac.")));
     }
-    // An archive with no owner file was built before owners, by this Mac's own agents.
-    let built_for = match fs::read_to_string(outputs.join(archive_id).join("owner")) {
-        Ok(text) => text.trim().to_string(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "local".into(),
-        Err(error) => return Err(failed(format!("Could not read the archive's owner: {error}"))),
-    };
-    if built_for != owner {
+    // The build wrote its output folder, so the archive and the owner file may be links it left.
+    let own = outputs.canonicalize().map(|outputs| outputs.join(archive_id)).is_ok_and(|folder| contained(&archive, &folder));
+    if !own || built_for(&outputs.join(archive_id).join("owner")).as_deref() != Some(owner) {
         return Err(invalid("That archive belongs to another machine."));
     }
     // The Mac's key comes with the intent, from the app's Keychain; a host keeps its own.
@@ -176,6 +172,33 @@ pub fn perform(args: &IntentArgs, data_folder: &Path, progress: &dyn Fn(IntentPr
         profiles: Some(profiles),
         ..Default::default()
     })
+}
+
+/// `archive` is a real folder at `folder/App.xcarchive`, and no link inside it resolves outside it.
+fn contained(archive: &Path, folder: &Path) -> bool {
+    fn inside(path: &Path, root: &Path) -> bool {
+        let Ok(meta) = fs::symlink_metadata(path) else { return false };
+        if meta.file_type().is_symlink() {
+            return path.canonicalize().is_ok_and(|real| real.starts_with(root));
+        }
+        !meta.is_dir() || fs::read_dir(path).is_ok_and(|entries| entries.into_iter().all(|entry| entry.is_ok_and(|entry| inside(&entry.path(), root))))
+    }
+    let root = folder.join("App.xcarchive");
+    fs::symlink_metadata(archive).is_ok_and(|meta| meta.is_dir()) && archive.canonicalize().is_ok_and(|real| real == root) && inside(archive, &root)
+}
+
+/// Who an archive was built for, from the owner file `build.run` wrote: a plain file of at most
+/// 64 bytes, opened without following a link and never waiting on a pipe. None means `local`:
+/// built before owners, by this Mac's own agents.
+fn built_for(file: &Path) -> Option<String> {
+    use std::io::Read;
+    let opened = match fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(file) {
+        Ok(opened) => opened,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some("local".into()),
+        Err(_) => return None,
+    };
+    let mut text = String::new();
+    (opened.metadata().ok()?.is_file() && opened.take(65).read_to_string(&mut text).is_ok() && text.len() <= 64).then(|| text.trim().to_string())
 }
 
 /// The identity and profiles used, from the export's summary, else from xcodebuild's log.
@@ -334,6 +357,60 @@ mod tests {
         for bad in [None, Some("Host-A"), Some("a/b")] {
             assert_eq!(sign(bad).code, "invalid", "{bad:?}");
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_sign_refuses_links_and_odd_owner_files_the_build_could_leave() {
+        use std::os::unix::fs::symlink;
+        let root = folder("links");
+        let (output, archive) = (root.join("build-outputs/a1"), root.join("build-outputs/a1/App.xcarchive"));
+        let sign = |owner: &str| {
+            let args = IntentArgs { id: Some("s1".into()), archive: Some("a1".into()), method: Some("app-store".into()), owner: Some(owner.into()), app_store_key: Some(AppStoreKey { p8: " ".into(), ..key() }), ..Default::default() };
+            perform(&args, &root, &|_| {}).unwrap_err().message
+        };
+        let another = "That archive belongs to another machine.";
+        // A relative link that stays inside the archive is the archive's own.
+        fs::create_dir_all(archive.join("Products/Applications")).unwrap();
+        fs::write(archive.join("Info.plist"), "plist").unwrap();
+        symlink("../../Info.plist", archive.join("Products/Applications/info")).unwrap();
+        assert_eq!(sign("local"), NO_KEY);
+        // A link out of it, to a file or up to its folder.
+        fs::write(root.join("secret"), "key").unwrap();
+        symlink(root.join("secret"), archive.join("Products/secret")).unwrap();
+        assert_eq!(sign("local"), another);
+        fs::remove_file(archive.join("Products/secret")).unwrap();
+        symlink("../..", archive.join("Products/up")).unwrap();
+        assert_eq!(sign("local"), another);
+        fs::remove_file(archive.join("Products/up")).unwrap();
+        assert_eq!(sign("local"), NO_KEY);
+        // The archive itself a link to another build's archive.
+        fs::create_dir_all(root.join("build-outputs/b2/App.xcarchive")).unwrap();
+        fs::rename(&archive, root.join("kept.xcarchive")).unwrap();
+        symlink(root.join("build-outputs/b2/App.xcarchive"), &archive).unwrap();
+        assert_eq!(sign("local"), another);
+        fs::remove_file(&archive).unwrap();
+        fs::rename(root.join("kept.xcarchive"), &archive).unwrap();
+        // The owner file as a link, even one to a file that says the right owner, or to nothing.
+        let owner = output.join("owner");
+        fs::write(root.join("says-local"), "local").unwrap();
+        symlink(root.join("says-local"), &owner).unwrap();
+        assert_eq!(sign("local"), another);
+        fs::remove_file(&owner).unwrap();
+        symlink(root.join("nothing"), &owner).unwrap();
+        assert_eq!(sign("local"), another);
+        fs::remove_file(&owner).unwrap();
+        // At most 64 bytes.
+        let long = "a".repeat(64);
+        fs::write(&owner, &long).unwrap();
+        assert_eq!(sign(&long), NO_KEY);
+        fs::write(&owner, format!("{long}a")).unwrap();
+        assert_eq!(sign(&long), another);
+        fs::remove_file(&owner).unwrap();
+        // A pipe is refused at once, not waited on.
+        let path = std::ffi::CString::new(owner.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0);
+        assert_eq!(sign("local"), another);
         let _ = fs::remove_dir_all(&root);
     }
 
