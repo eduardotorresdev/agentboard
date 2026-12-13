@@ -47,9 +47,10 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
     sync(remote, base, args.patch.as_ref().map(|patch| patch.0.as_slice()).unwrap_or_default(), &mirror, &slot, &out)?;
 
     let container = container(args, &slot)?;
-    let destination = match (args.action.as_deref(), args.destination.as_deref()) {
-        (_, Some("macos")) => "platform=macOS".to_string(),
-        (Some("test"), _) => format!("id={}", simulator(slot_number)?),
+    let device = if args.action.as_deref() == Some("test") && args.destination.as_deref() != Some("macos") { Some(simulator(slot_number)?) } else { None };
+    let destination = match (args.destination.as_deref(), &device) {
+        (Some("macos"), _) => "platform=macOS".to_string(),
+        (_, Some(udid)) => format!("id={udid}"),
         _ => "generic/platform=iOS".to_string(),
     };
     let derived = mirror.join("DerivedData").join(slot_number.to_string());
@@ -65,7 +66,7 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
     if cfg!(target_os = "macos") {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
         let _ = std::fs::create_dir_all(&derived);
-        let profile = seatbelt(&home, data, &[&slot, &derived, &out]);
+        let profile = seatbelt(&home, data, &[&mirror, &out], &[&slot, &derived, &out], device.as_deref());
         spec.arguments = ["-p".to_string(), profile, spec.executable].into_iter().chain(spec.arguments).collect();
         spec.executable = "/usr/bin/sandbox-exec".into();
     }
@@ -371,14 +372,27 @@ fn relative(path: &str, slot: &Path) -> String {
 }
 
 /// The macOS sandbox (`sandbox-exec`) a build runs in: the project's own build scripts and
-/// packages run inside it, so it reads no secrets and writes only the build's own folders.
-fn seatbelt(home: &Path, data: &Path, writable: &[&Path]) -> String {
+/// packages run inside it, so it reads no secrets and nothing of the data folder but `readable`
+/// (its mirror and output folder), and writes only the build's own folders. `device` is the one
+/// simulator it may write to. Seatbelt's last matching rule wins, so each allow follows its deny.
+fn seatbelt(home: &Path, data: &Path, readable: &[&Path], writable: &[&Path], device: Option<&str>) -> String {
+    // A rule with no path in it would match every file.
+    assert!(!readable.is_empty() && !writable.is_empty());
     // The sandbox matches real paths: `/tmp` is `/private/tmp`, a home may sit behind a link.
     let real = |path: &Path| text(&path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
     let quoted = |path: String| format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""));
     let subpaths = |paths: Vec<String>| paths.into_iter().map(|path| format!(" (subpath {})", quoted(path))).collect::<String>();
-    let secret = [home.join("Library/Keychains"), home.join(".ssh"), home.join(".claude"), data.join("secrets")].iter().map(|path| real(path)).collect();
-    let mut allowed: Vec<String> = writable.iter().map(|path| real(path)).collect();
+    // The data folder holds the account token, the board, vault and tools keys, the database and other builds.
+    let secret = [home.join("Library/Keychains"), home.join(".ssh"), home.join(".claude"), data.to_path_buf()].iter().map(|path| real(path)).collect();
+    let readable: Vec<String> = readable.iter().map(|path| real(path)).collect();
+    // Tools stat each folder above their working directory; a folder's metadata lists nothing in it.
+    let above: String = readable.iter().flat_map(|path| Path::new(path).ancestors().skip(1).map(text).collect::<Vec<_>>()).map(|path| format!(" (literal {})", quoted(path))).collect();
+    let own: Vec<String> = writable.iter().map(|path| real(path)).collect();
+    let devices = PathBuf::from(real(&home.join("Library/Developer/CoreSimulator/Devices")));
+    let derived_data = PathBuf::from(real(&home.join("Library/Developer/Xcode/DerivedData")));
+    // Another simulator's device or the user's own projects' DerivedData would be another app's code.
+    let own_device = device.map(|udid| format!("(allow file-write*{})\n", subpaths(vec![text(&devices.join(udid))]))).unwrap_or_default();
+    let mut allowed = own.clone();
     allowed.extend([
         // Temporary files: the compiler, linker and xcodebuild's own.
         "/private/tmp".into(),
@@ -396,9 +410,15 @@ fn seatbelt(home: &Path, data: &Path, writable: &[&Path]) -> String {
         real(&home.join("Library/Preferences")),
     ]);
     format!(
-        "(version 1)\n(allow default)\n(deny file-read* file-write*{})\n(deny file-write* (require-not (require-any{})))\n(deny mach-lookup (global-name \"com.apple.SecurityServer\") (global-name \"com.apple.securityd\"))\n",
+        "(version 1)\n(allow default)\n(deny file-read* file-write*{})\n(allow file-read-metadata{above})\n(allow file-read*{})\n(allow file-write*{})\n(deny file-write* (require-not (require-any{})))\n(deny file-write*{})\n{own_device}(deny file-write*{})\n(allow file-write*{})\n(deny mach-lookup (global-name \"com.apple.SecurityServer\") (global-name \"com.apple.securityd\"))\n",
         subpaths(secret),
-        subpaths(allowed)
+        subpaths(readable),
+        subpaths(own),
+        subpaths(allowed),
+        subpaths(vec![text(&devices)]),
+        subpaths(vec![text(&derived_data)]),
+        // Clang's shared module cache: only compiled system and package modules, rebuilt on a mismatch.
+        subpaths(vec![text(&derived_data.join("ModuleCache.noindex"))]),
     )
 }
 
@@ -425,16 +445,44 @@ mod tests {
     #[test]
     fn mac_build_seatbelt_hides_secrets_and_bounds_writes() {
         let home = Path::new("/nowhere/u");
-        let profile = seatbelt(home, Path::new("/nowhere/data"), &[Path::new("/nowhere/slot"), Path::new("/nowhere/out\"x")]);
-        let deny = profile.lines().find(|line| line.starts_with("(deny file-read*")).unwrap();
-        for secret in ["/nowhere/u/Library/Keychains", "/nowhere/u/.ssh", "/nowhere/u/.claude", "/nowhere/data/secrets"] {
-            assert!(deny.contains(&format!("(subpath \"{secret}\")")), "{profile}");
+        let (mirror, slot, out) = (Path::new("/nowhere/data/build-mirrors/m"), Path::new("/nowhere/data/build-mirrors/m/slots/0"), Path::new("/nowhere/data/build-outputs/out\"x"));
+        let profile = seatbelt(home, Path::new("/nowhere/data"), &[mirror, out], &[slot, out], None);
+        let lines: Vec<&str> = profile.lines().collect();
+        let at = |rule: &str| lines.iter().position(|line| *line == rule).unwrap_or_else(|| panic!("no {rule} in {profile}"));
+        let deny = lines.iter().position(|line| line.starts_with("(deny file-read*")).unwrap();
+        for secret in ["/nowhere/u/Library/Keychains", "/nowhere/u/.ssh", "/nowhere/u/.claude", "/nowhere/data"] {
+            assert!(lines[deny].contains(&format!("(subpath \"{secret}\")")), "{profile}");
         }
+        // The build's own mirror and output come back after the data folder's deny, and nothing else of it.
+        let reads = at("(allow file-read* (subpath \"/nowhere/data/build-mirrors/m\") (subpath \"/nowhere/data/build-outputs/out\\\"x\"))");
+        assert!(reads > deny, "{profile}");
+        let metadata = lines.iter().position(|line| line.starts_with("(allow file-read-metadata")).unwrap();
+        assert!(metadata > deny && lines[metadata].contains("(literal \"/nowhere/data/build-mirrors\")") && !lines[metadata].contains("(subpath"), "{profile}");
+        assert!(at("(allow file-write* (subpath \"/nowhere/data/build-mirrors/m/slots/0\") (subpath \"/nowhere/data/build-outputs/out\\\"x\"))") > deny);
         let writes = profile.lines().find(|line| line.starts_with("(deny file-write* (require-not")).unwrap();
-        assert!(writes.contains("(subpath \"/nowhere/slot\")") && writes.contains("(subpath \"/nowhere/out\\\"x\")"), "{profile}");
+        assert!(writes.contains("(subpath \"/nowhere/data/build-mirrors/m/slots/0\")") && writes.contains("(subpath \"/nowhere/data/build-outputs/out\\\"x\")"), "{profile}");
         assert!(!writes.contains("/nowhere/data\"") && !writes.contains("\"/nowhere/u\""));
         // The Keychain answers over mach, not files: no lookup of its daemon.
         assert!(profile.contains("(deny mach-lookup (global-name \"com.apple.SecurityServer\") (global-name \"com.apple.securityd\"))"), "{profile}");
+    }
+
+    #[test]
+    fn mac_build_seatbelt_keeps_other_simulators_and_derived_data() {
+        let home = Path::new("/nowhere/u");
+        let (data, mirror, out) = (Path::new("/nowhere/data"), Path::new("/nowhere/data/m"), Path::new("/nowhere/data/o"));
+        let profile = seatbelt(home, data, &[mirror, out], &[mirror, out], Some("8E2C1A40-5B7D-4C3E-9F10-2A6B7C8D9E0F"));
+        let lines: Vec<&str> = profile.lines().collect();
+        let at = |rule: &str| lines.iter().position(|line| *line == rule).unwrap_or_else(|| panic!("no {rule} in {profile}"));
+        let general = lines.iter().position(|line| line.starts_with("(deny file-write* (require-not")).unwrap();
+        let devices = at("(deny file-write* (subpath \"/nowhere/u/Library/Developer/CoreSimulator/Devices\"))");
+        let own = at("(allow file-write* (subpath \"/nowhere/u/Library/Developer/CoreSimulator/Devices/8E2C1A40-5B7D-4C3E-9F10-2A6B7C8D9E0F\"))");
+        let derived = at("(deny file-write* (subpath \"/nowhere/u/Library/Developer/Xcode/DerivedData\"))");
+        let cache = at("(allow file-write* (subpath \"/nowhere/u/Library/Developer/Xcode/DerivedData/ModuleCache.noindex\"))");
+        // The last matching rule wins: each exception after its deny, both after the general one.
+        assert!(general < devices && devices < own && general < derived && derived < cache, "{profile}");
+        // With no device of its own, no simulator's folder is writable.
+        let none = seatbelt(home, data, &[mirror, out], &[mirror, out], None);
+        assert!(none.contains("CoreSimulator/Devices\"))") && !none.contains("Devices/"), "{none}");
     }
 
     fn args(action: &str) -> IntentArgs {
