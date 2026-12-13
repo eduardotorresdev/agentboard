@@ -88,20 +88,14 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
         let shots = screenshots(&bundle, &out);
         tests = xcresult(&["get", "test-results", "tests"], &bundle).map(|json| failing_tests(&json, &slot, &files)).unwrap_or_default();
         for test in &mut tests {
-            if let Some(file) = test.screenshot.take().and_then(|identifier| shots.get(&identifier).cloned()) {
-                let artifact = artifact(id, "screenshot", &out, &file);
+            if let Some(artifact) = test.screenshot.take().and_then(|identifier| shots.get(&identifier).and_then(|file| artifact(id, "screenshot", &out, file))) {
                 test.screenshot = Some(artifact.id.clone());
                 artifacts.push(artifact);
             }
         }
     }
-    if bundle.exists() {
-        artifacts.push(artifact(id, "xcresult", &out, &bundle));
-    }
-    let archive = out.join("App.xcarchive");
-    if archive.exists() {
-        artifacts.push(artifact(id, "archive", &out, &archive));
-    }
+    artifacts.extend(artifact(id, "xcresult", &out, &bundle));
+    artifacts.extend(artifact(id, "archive", &out, &out.join("App.xcarchive")));
     let xcode = Command::new("xcodebuild").arg("-version").output().ok().map(|output| String::from_utf8_lossy(&output.stdout).lines().next().unwrap_or_default().to_string());
     Ok(IntentResult {
         id: Some(id.into()),
@@ -420,9 +414,15 @@ fn screenshots(bundle: &Path, out: &Path) -> HashMap<String, PathBuf> {
     found
 }
 
-fn artifact(id: &str, kind: &str, out: &Path, path: &Path) -> BuildArtifact {
+/// What the build left at `path`, when it is its own: a file (or, for a bundle or an archive, a
+/// folder) that is no link and lies in `out`. The build wrote `out` and the attachments manifest,
+/// and the app reads what is listed here, so a link to a secret would carry it to the host.
+fn artifact(id: &str, kind: &str, out: &Path, path: &Path) -> Option<BuildArtifact> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    let real = path.canonicalize().ok()?;
+    let fine = (meta.is_file() || (kind != "screenshot" && meta.is_dir())) && real.starts_with(out.canonicalize().ok()?);
     let inside = path.strip_prefix(out).map(text).unwrap_or_default();
-    BuildArtifact { id: format!("{id}/{inside}"), kind: kind.into(), path: text(path), size: size(path) as i64 }
+    fine.then(|| BuildArtifact { id: format!("{id}/{inside}"), kind: kind.into(), path: text(path), size: size(path) as i64 })
 }
 
 fn size(path: &Path) -> u64 {
@@ -688,6 +688,36 @@ mod tests {
         let name = test_device_name(a, 3);
         let middle = name.strip_prefix("agentboard-test-").and_then(|rest| rest.strip_suffix("-3")).unwrap();
         assert_eq!(middle, &Sha256::digest(a.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect::<String>()[..8]);
+    }
+
+    #[test]
+    fn an_artifact_is_only_a_file_or_folder_of_the_output_itself() {
+        let root = scratch("artifacts");
+        let out = root.join("out");
+        std::fs::create_dir_all(out.join("attachments")).unwrap();
+        std::fs::create_dir_all(out.join("App.xcarchive")).unwrap();
+        std::fs::create_dir_all(root.join("elsewhere.xcarchive")).unwrap();
+        std::fs::write(out.join("attachments/shot.png"), "png").unwrap();
+        std::fs::write(root.join("secret"), "key").unwrap();
+        let shot = artifact("b1", "screenshot", &out, &out.join("attachments/shot.png")).unwrap();
+        assert_eq!((shot.id.as_str(), shot.kind.as_str(), shot.size), ("b1/attachments/shot.png", "screenshot", 3));
+        assert_eq!(artifact("b1", "archive", &out, &out.join("App.xcarchive")).unwrap().id, "b1/App.xcarchive");
+        // Links the build left, to a secret or even to its own file, and names reaching out of the folder.
+        std::os::unix::fs::symlink(root.join("secret"), out.join("attachments/x.png")).unwrap();
+        std::os::unix::fs::symlink(out.join("attachments/shot.png"), out.join("attachments/y.png")).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere.xcarchive"), out.join("Other.xcarchive")).unwrap();
+        for (kind, path) in [
+            ("screenshot", out.join("attachments/x.png")),
+            ("screenshot", out.join("attachments/y.png")),
+            ("screenshot", out.join("attachments/../../secret")),
+            ("screenshot", out.join(root.join("secret"))),
+            ("screenshot", out.join("attachments")),
+            ("archive", out.join("Other.xcarchive")),
+            ("xcresult", out.join("result.xcresult")),
+        ] {
+            assert!(artifact("b1", kind, &out, &path).is_none(), "{kind} {}", path.display());
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
