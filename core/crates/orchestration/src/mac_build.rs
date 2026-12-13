@@ -727,6 +727,16 @@ mod tests {
     }
 
     #[test]
+    fn a_run_writes_its_owner_before_anything_can_fail() {
+        let data = scratch("owner");
+        let remote = text(&data.join("missing"));
+        let error = run(&IntentArgs { id: Some("b2".into()), base: Some("abc".into()), remote: Some(remote), ..args("build") }, &data, &|_| {}).unwrap_err();
+        assert_eq!(error.code, "failed", "{error:?}");
+        assert_eq!(std::fs::read_to_string(data.join("build-outputs/b2/owner")).unwrap(), "local");
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
     fn a_used_build_id_is_refused() {
         let data = std::env::temp_dir().join(format!("mac-build-reuse-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
