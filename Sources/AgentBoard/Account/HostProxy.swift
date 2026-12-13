@@ -320,15 +320,20 @@ final class HostProxy: @unchecked Sendable {
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
     }
 
-    /// Connects to `name` from this Mac.
+    /// Connects to `name` from this Mac, never to this Mac itself: a host's page that reached the
+    /// Mac's own servers through a name resolving to them would read what only the user should.
     private static func dial(_ name: String, _ port: UInt16) -> Int32? {
         var hints = addrinfo()
         hints.ai_socktype = SOCK_STREAM
         var found: UnsafeMutablePointer<addrinfo>?
         guard getaddrinfo(name, String(port), &hints, &found) == 0 else { return nil }
         defer { freeaddrinfo(found) }
+        // Unknown own addresses: nothing can be told apart from this Mac.
+        guard let own = interfaces() else { return nil }
         var next = found
         while let info = next?.pointee {
+            next = info.ai_next
+            guard let address = numeric(info.ai_addr), !refuses(address: address, interfaces: own) else { continue }
             let fd = socket(info.ai_family, info.ai_socktype, info.ai_protocol)
             if fd >= 0 {
                 if Darwin.connect(fd, info.ai_addr, info.ai_addrlen) == 0 {
@@ -337,9 +342,50 @@ final class HostProxy: @unchecked Sendable {
                 }
                 close(fd)
             }
-            next = info.ai_next
         }
         return nil
+    }
+
+    /// Whether a page may not be dialled at `address` (numeric, v4 or v6): loopback, unspecified,
+    /// link-local, any of this Mac's `interfaces`, or anything that doesn't parse.
+    static func refuses(address: String, interfaces: [String]) -> Bool {
+        guard let bytes = bytes(address) else { return true }
+        if interfaces.contains(where: { Self.bytes($0) == bytes }) { return true }
+        if bytes.count == 4 { return [0, 127].contains(bytes[0]) || (bytes[0] == 169 && bytes[1] == 254) }
+        return bytes.allSatisfy { $0 == 0 } || bytes == [UInt8](repeating: 0, count: 15) + [1] || (bytes[0] == 0xfe && bytes[1] & 0xc0 == 0x80)
+    }
+
+    /// An address's bytes, an IPv4-mapped IPv6 one as its IPv4 four, so each rule covers both forms.
+    private static func bytes(_ address: String) -> [UInt8]? {
+        var v4 = in_addr(), v6 = in6_addr()
+        if inet_pton(AF_INET, address, &v4) == 1 { return withUnsafeBytes(of: &v4) { Array($0) } }
+        guard inet_pton(AF_INET6, address, &v6) == 1 else { return nil }
+        let bytes = withUnsafeBytes(of: &v6) { Array($0) }
+        return bytes.prefix(12) == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff] ? Array(bytes.suffix(4)) : bytes
+    }
+
+    /// A socket address in numeric form, nil for a family other than IPv4 and IPv6.
+    private static func numeric(_ address: UnsafePointer<sockaddr>?) -> String? {
+        guard let address, [AF_INET, AF_INET6].contains(Int32(address.pointee.sa_family)) else { return nil }
+        var text = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        let done: UnsafePointer<CChar>? = address.pointee.sa_family == sa_family_t(AF_INET)
+            ? address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { var a = $0.pointee.sin_addr; return inet_ntop(AF_INET, &a, &text, socklen_t(text.count)) }
+            : address.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { var a = $0.pointee.sin6_addr; return inet_ntop(AF_INET6, &a, &text, socklen_t(text.count)) }
+        return done == nil ? nil : String(cString: text)
+    }
+
+    /// The addresses of this Mac's own interfaces, in numeric form; nil when they can't be listed.
+    private static func interfaces() -> [String]? {
+        var first: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&first) == 0 else { return nil }
+        defer { freeifaddrs(first) }
+        var addresses: [String] = []
+        var next = first
+        while let interface = next?.pointee {
+            if let address = numeric(interface.ifa_addr) { addresses.append(address) }
+            next = interface.ifa_next
+        }
+        return addresses
     }
 
     /// Copies each way until either side ends, then ends both. The caller closes them.
