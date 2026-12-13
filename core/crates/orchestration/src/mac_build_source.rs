@@ -38,11 +38,25 @@ pub(crate) fn source(worktree: &Path) -> Result<Source, String> {
     source_capped(worktree, PATCH_CAP)
 }
 
+/// With no upstream: the newest ancestor of `HEAD` that a branch of origin contains, `HEAD`
+/// itself when pushed, so a branch never pushed builds from where it left origin.
+fn pushed(worktree: &Path) -> Option<String> {
+    let walk = git(worktree, &["rev-list", "--boundary", "HEAD", "--not", "--remotes=origin"], None).ok()?;
+    let walk = String::from_utf8_lossy(&walk);
+    if walk.trim().is_empty() {
+        return line(worktree, &["rev-parse", "HEAD"]);
+    }
+    // The boundary (`-<sha>`) is where the unpushed commits leave origin; none means nothing of HEAD is on it.
+    let edges: Vec<&str> = walk.lines().filter_map(|commit| commit.strip_prefix('-')).collect();
+    if edges.is_empty() {
+        return None;
+    }
+    line(worktree, &[&["rev-list", "-n1", "--no-walk"], edges.as_slice()].concat())
+}
+
 fn source_capped(worktree: &Path, cap: usize) -> Result<Source, String> {
     let remote = line(worktree, &["remote", "get-url", "origin"]).ok_or("The worktree has no origin remote.")?;
-    let base = line(worktree, &["merge-base", "HEAD", "@{upstream}"])
-        .or_else(|| line(worktree, &["for-each-ref", "--contains", "HEAD", "--count=1", "refs/remotes/origin"]).and_then(|_| line(worktree, &["rev-parse", "HEAD"])))
-        .ok_or("Push the branch first.")?;
+    let base = line(worktree, &["merge-base", "HEAD", "@{upstream}"]).or_else(|| pushed(worktree)).ok_or("Push the branch first.")?;
     // Untracked files join the diff through `add -N` on a copy of the index; the real one is never touched.
     let real_index = line(worktree, &["rev-parse", "--path-format=absolute", "--git-path", "index"]).ok_or("Not a git worktree.")?;
     let temp = std::env::temp_dir().join(format!("mac-build-index-{}-{:?}", std::process::id(), std::thread::current().id()));
@@ -71,8 +85,9 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    /// Git with none of the machine's own config that could change a test (signing, hooks).
     fn run(directory: &Path, arguments: &[&str]) {
-        let status = Command::new("git").arg("-C").arg(directory).args(arguments).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").output().unwrap();
+        let status = Command::new("git").arg("-C").arg(directory).args(["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]).args(arguments).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").output().unwrap();
         assert!(status.status.success(), "{arguments:?}: {}", String::from_utf8_lossy(&status.stderr));
     }
 
@@ -116,10 +131,20 @@ mod tests {
     }
 
     #[test]
-    fn mac_build_source_unpushed_branch_fails() {
+    fn mac_build_source_unpushed_branch_builds_from_where_it_left_origin() {
         let (root, work) = repo("unpushed");
+        let pushed = line(&work, &["rev-parse", "HEAD"]).unwrap();
         run(&work, &["checkout", "-b", "local", "--no-track"]);
-        run(&work, &["commit", "--allow-empty", "-m", "local"]);
+        assert_eq!(source(&work).unwrap().base, pushed);
+        std::fs::write(work.join("a.txt"), "local\n").unwrap();
+        run(&work, &["commit", "-am", "local"]);
+        run(&work, &["commit", "--allow-empty", "-m", "again"]);
+        let unpushed = source(&work).unwrap();
+        assert_eq!(unpushed.base, pushed);
+        assert!(unpushed.patch.contains("+local"), "the local commits travel in the patch: {}", unpushed.patch);
+        // Nothing of HEAD on origin: nothing to build from.
+        run(&work, &["checkout", "--orphan", "alone"]);
+        run(&work, &["commit", "-m", "alone"]);
         assert_eq!(source(&work).unwrap_err(), "Push the branch first.");
         let _ = std::fs::remove_dir_all(root);
     }

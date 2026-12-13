@@ -68,8 +68,10 @@ The host core builds the source part itself, from the caller's worktree, so the 
 about it:
 
 - `remote`: `git remote get-url origin`
-- `base`: the newest commit of `HEAD` that is on `origin` (`git merge-base HEAD @{upstream}`,
-  else `HEAD` if pushed). If none, the call fails with "Push the branch first."
+- `base`: the newest commit of `HEAD` that is on `origin` (`git merge-base HEAD @{upstream}`;
+  with no upstream, the newest ancestor of `HEAD` that a `refs/remotes/origin/*` branch contains,
+  `HEAD` itself when pushed), so a branch never pushed builds from where it left origin and its
+  local commits travel in the patch. If none, the call fails with "Push the branch first."
 - `patch`: `git diff --binary <base>` plus untracked files (`git add -N` on a temporary index,
   never the real one). Capped at 50 MB; above that the call fails.
 - `state`: sha256 of base + patch. It is the build's identity in logs and in the answer.
