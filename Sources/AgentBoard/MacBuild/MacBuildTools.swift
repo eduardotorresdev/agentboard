@@ -33,7 +33,7 @@ final class MacBuildTools {
             return .text("Cancelled \(id).")
         case "mac_build", "mac_sign":
             let sign = name == "mac_sign"
-            if let refusal = MacBuildSettings.load().refusal(sign: sign, remote: agents.host != nil) { return .error(refusal) }
+            if let refusal = MacBuildSettings.load().refusal(tool: name, remote: agents.host != nil) { return .error(refusal) }
             // The core names the stage (it tells the caller the result under that id); an older core doesn't.
             let id = text("id") ?? UUID().uuidString.lowercased()
             let args: IntentArgs

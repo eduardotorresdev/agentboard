@@ -66,12 +66,24 @@ struct MacBuildQueueTests {
         #expect(queue.entry("a")?.log.first == "50")
     }
 
-    @Test func settingsOffRefuse() {
+    /// The consent gates each tool that builds or runs another machine's code, and only from another machine.
+    @Test func theConsentRefusesEachToolThatRunsAnotherMachinesCode() {
         let off = MacBuildSettings()
-        #expect(off.refusal(sign: false, remote: true) == "Builds from other machines are off on this Mac.")
-        #expect(off.refusal(sign: false, remote: false) == nil)
-        #expect(off.refusal(sign: true, remote: false) == "Signing is off on this Mac.")
-        #expect(MacBuildSettings(acceptRemote: true, allowSigning: true).refusal(sign: true, remote: true) == nil)
+        let refused = "This Mac doesn't accept code from other machines. The user turns it on in Settings → Mac build."
+        for tool in ["mac_build", "mac_sign", "simulator_forward", "simulator_app"] {
+            #expect(off.refusal(tool: tool, remote: true) == refused, "\(tool)")
+        }
+        #expect(off.refusal(tool: "simulator_open", ios: true, remote: true) == refused)
+        #expect(off.refusal(tool: "simulator_open", ios: false, remote: true) == nil)
+        #expect(off.refusal(tool: "simulator_tap", remote: true) == nil)
+        #expect(off.refusal(tool: "mac_build", remote: false) == nil)
+        #expect(off.refusal(tool: "simulator_open", ios: true, remote: false) == nil)
+        #expect(off.refusal(tool: "mac_sign", remote: false) == "Signing is off on this Mac.")
+        let on = MacBuildSettings(acceptRemote: true)
+        for tool in ["mac_build", "simulator_forward", "simulator_app"] { #expect(on.refusal(tool: tool, remote: true) == nil) }
+        #expect(on.refusal(tool: "simulator_open", ios: true, remote: true) == nil)
+        #expect(on.refusal(tool: "mac_sign", remote: true) == "Signing is off on this Mac.")
+        #expect(MacBuildSettings(acceptRemote: true, allowSigning: true).refusal(tool: "mac_sign", remote: true) == nil)
     }
 
     @Test func settingsLiveInAFileAndTakeTheOldDefaultsOnce() throws {

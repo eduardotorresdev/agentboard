@@ -27,8 +27,8 @@ private struct MacBuildPane: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            SettingRow(title: L("Accept builds from other machines"),
-                       detail: L("Agents on your other computers build, test and archive here.")) {
+            SettingRow(title: L("Accept code from other machines"),
+                       detail: L("Code from your other computers is built and run on this Mac, with your user's access.")) {
                 FilledToggle(isOn: $settings.acceptRemote)
             }
             SettingRow(title: L("Limit"), detail: perRepository

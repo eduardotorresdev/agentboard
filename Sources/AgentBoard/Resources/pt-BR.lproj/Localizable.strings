@@ -1013,3 +1013,7 @@
 "Couldn't bring the pictures to this Mac." = "Não foi possível trazer as fotos para este Mac.";
 "Opens the pictures large: zoom, move and mark them for the agent." = "Abre as fotos grandes: aproxime, mova e marque para o agente.";
 "Picture" = "Foto";
+
+/* Mac build settings */
+"Accept code from other machines" = "Aceitar código de outras máquinas";
+"Code from your other computers is built and run on this Mac, with your user's access." = "O código dos seus outros computadores é compilado e executado neste Mac, com o acesso do seu usuário.";

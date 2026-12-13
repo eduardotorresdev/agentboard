@@ -44,10 +44,17 @@ struct MacBuildSettings: Codable, Equatable {
     var machineLimit: Int { perRepository ? Self.machineCap : min(max(parallel, 1), Self.machineCap) }
     var repositoryLimit: Int { perRepository ? min(max(parallel, 1), Self.repositoryCap) : Self.machineCap }
 
-    /// The refusal for a call, or nil when it may queue. `remote`: the call comes from another host.
-    func refusal(sign: Bool, remote: Bool) -> String? {
-        if remote, !acceptRemote { return "Builds from other machines are off on this Mac." }
-        if sign, !allowSigning { return "Signing is off on this Mac." }
+    /// The tools an agent on another machine calls only with `acceptRemote` on (B6), besides
+    /// `simulator_open` for iOS: each builds or runs that machine's code here.
+    static let consentTools: Set<String> = ["mac_build", "mac_sign", "simulator_forward", "simulator_app"]
+
+    /// The refusal for a call of `tool`, or nil when it may go on. `remote`: the call comes through
+    /// a host's store; `ios`: it opens an iOS simulator.
+    func refusal(tool: String, ios: Bool = false, remote: Bool) -> String? {
+        if remote, !acceptRemote, Self.consentTools.contains(tool) || (tool == "simulator_open" && ios) {
+            return "This Mac doesn't accept code from other machines. The user turns it on in Settings → Mac build."
+        }
+        if tool == "mac_sign", !allowSigning { return "Signing is off on this Mac." }
         return nil
     }
 }

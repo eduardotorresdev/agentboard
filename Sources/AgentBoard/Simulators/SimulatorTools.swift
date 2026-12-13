@@ -156,6 +156,7 @@ final class SimulatorTools {
         case "android": platform = .android
         case let other?: return .error("Unknown platform “\(other)”: use ios or android.")
         }
+        if let refusal = MacBuildSettings.load().refusal(tool: "simulator_open", ios: platform == .ios, remote: host != nil) { return .error(refusal) }
         if platform == .ios, let host {
             return .error("iOS Simulators run only on the Mac the board is on, and your worktree is on \(host.name). Use platform android here, or a worktree on this Mac for iOS.")
         }
