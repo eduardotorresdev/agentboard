@@ -102,6 +102,17 @@ impl<'a> ToolProvider<Turn<'a>> for SimulatorRelay {
                 ),
             ),
             tool(
+                "simulator_forward",
+                "Makes `localhost:<port>` inside an iOS simulator reach that port on your worktree's machine (a dev server, Metro).",
+                schema(
+                    json!({
+                        "port": {"type": "integer", "description": "The port, 1024 to 65535."},
+                        "close": {"type": "boolean", "description": "Stop forwarding the port."},
+                    }),
+                    &["port"],
+                ),
+            ),
+            tool(
                 "simulator_close",
                 "Shuts down a connected simulator's device and removes its card from the board (an iOS device is kept when your worktree is on the Mac and deleted otherwise; an Android card's emulator is deleted).",
                 schema(json!({}), &[]),
