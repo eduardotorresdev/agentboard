@@ -133,14 +133,10 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
     let mut warning = None;
     if args.destination.as_deref() == Some("simulator") && exit == 0 {
         match product(&derived, args.configuration.as_deref().unwrap_or("Debug"), args.app.as_deref()) {
-            Ok(chosen) => {
-                let copy = out.join("App.app");
-                let copied = Command::new("cp").arg("-R").arg(&chosen).arg(&copy).status().is_ok_and(|status| status.success());
-                match copied.then(|| artifact(id, "app", &out, &copy)).flatten() {
-                    Some(app) => artifacts.push(app),
-                    None => warning = Some("The build left no app.".to_string()),
-                }
-            }
+            Ok(chosen) => match copy_app(&chosen, &out, id) {
+                Ok(app) => artifacts.push(app),
+                Err(message) => warning = Some(message),
+            },
             Err(message) => warning = Some(message),
         }
     }
@@ -619,6 +615,27 @@ fn product(derived: &Path, configuration: &str, app: Option<&str>) -> Result<Pat
         (_, None) => Err(format!("Several apps were built: {names}. Name one with `app`.")),
         (_, Some(app)) => found.into_iter().find(|(name, _)| name == app).map(|(_, real)| real).ok_or(format!("The build left no {app}; found: {names}.")),
     }
+}
+
+/// Copies the chosen product to `<out>/App.app` through `build-outputs/.<id>.app`, which no id
+/// can name and so no build's profile reaches; `rename` then lands only on nothing or an empty
+/// folder, never through a link or into a folder the build filled. Its artifact, else the warning.
+fn copy_app(chosen: &Path, out: &Path, id: &str) -> Result<BuildArtifact, String> {
+    let staging = out.with_file_name(format!(".{id}.app"));
+    let copy = out.join("App.app");
+    remove(&staging);
+    let done = Command::new("cp").arg("-R").arg(chosen).arg(&staging).status().is_ok_and(|status| status.success()) && std::fs::rename(&staging, &copy).is_ok();
+    remove(&staging);
+    done.then(|| artifact(id, "app", out, &copy)).flatten().ok_or_else(|| "The build left no app.".into())
+}
+
+/// Removes `path` without following a link; nothing there is fine.
+fn remove(path: &Path) {
+    let _ = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(_) => Ok(()),
+    };
 }
 
 /// Keeps the run's last 60 output lines, each cut at 2000 characters, for a failure with no diagnostics.
@@ -1327,6 +1344,53 @@ mod tests {
         std::fs::create_dir_all(root.join("elsewhere/E.app")).unwrap();
         std::os::unix::fs::symlink(root.join("elsewhere"), products.join("Release-iphonesimulator")).unwrap();
         assert_eq!(product(&derived, "Release", None).unwrap_err(), "The build left no app.");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_product_is_copied_to_app_app_never_through_what_the_build_left() {
+        let root = scratch("copy");
+        let chosen = root.join("A.app");
+        std::fs::create_dir_all(chosen.join("A.app")).unwrap();
+        std::fs::write(chosen.join("A.app/x.plist"), "x").unwrap();
+        let outputs = root.join("build-outputs");
+        let target = root.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let fresh = |id: &str| {
+            let out = outputs.join(id);
+            std::fs::create_dir_all(&out).unwrap();
+            out
+        };
+        // A plain copy.
+        let out = fresh("b1");
+        let app = copy_app(&chosen, &out, "b1").unwrap();
+        assert_eq!((app.id.as_str(), app.kind.as_str()), ("b1/App.app", "app"));
+        assert!(out.join("App.app/A.app/x.plist").is_file() && !outputs.join(".b1.app").exists());
+        // An empty folder there is replaced.
+        let out = fresh("b2");
+        std::fs::create_dir(out.join("App.app")).unwrap();
+        assert_eq!(copy_app(&chosen, &out, "b2").unwrap().id, "b2/App.app");
+        assert!(out.join("App.app/A.app/x.plist").is_file());
+        // A link, a file or a folder holding a link: nothing is written through them.
+        let planted: [(&str, &dyn Fn(&Path)); 3] = [
+            ("b3", &|copy: &Path| std::os::unix::fs::symlink(&target, copy).unwrap()),
+            ("b4", &|copy: &Path| std::fs::write(copy, "x").unwrap()),
+            ("b5", &|copy: &Path| {
+                std::fs::create_dir(copy).unwrap();
+                std::os::unix::fs::symlink(&target, copy.join("A.app")).unwrap();
+            }),
+        ];
+        for (id, plant) in planted {
+            let out = fresh(id);
+            plant(&out.join("App.app"));
+            assert_eq!(copy_app(&chosen, &out, id).unwrap_err(), "The build left no app.", "{id}");
+            assert!(std::fs::read_dir(&target).unwrap().next().is_none(), "{id}");
+            assert!(std::fs::symlink_metadata(outputs.join(format!(".{id}.app"))).is_err(), "{id}");
+        }
+        // A copy that fails.
+        let out = fresh("b6");
+        assert_eq!(copy_app(&root.join("Missing.app"), &out, "b6").unwrap_err(), "The build left no app.");
+        assert!(std::fs::symlink_metadata(out.join("App.app")).is_err() && std::fs::symlink_metadata(outputs.join(".b6.app")).is_err());
         let _ = std::fs::remove_dir_all(root);
     }
 
