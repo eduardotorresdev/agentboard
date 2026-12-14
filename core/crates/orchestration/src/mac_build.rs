@@ -51,7 +51,7 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
     let say = |step: &str, line: String| progress(IntentProgress { step: step.into(), share: None, line: Some(line) });
     say("sync", format!("Syncing {base}"));
     own_folders(&mirror, slot_number)?;
-    sync(remote, base, args.patch.as_ref().map(|patch| patch.0.as_slice()).unwrap_or_default(), &mirror, &slot, &out)?;
+    sync(remote, base, args.patch.as_ref().map(|patch| patch.0.as_slice()).unwrap_or_default(), &mirror, &slot, &out, args.directory.as_deref())?;
 
     let folder = app_folder(&slot, args.directory.as_deref())?;
     // A simulator build goes to the card's device, which the app booted: none is made or booted here.
@@ -62,15 +62,19 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
         _ => None,
     };
     let derived = mirror.join("DerivedData").join(slot_number.to_string());
+    let package = own_file(&folder.join("package.json")).and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()).filter(|package| listed(package, "react-native") || listed(package, "expo"));
     let profile = if cfg!(target_os = "macos") {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
         let _ = std::fs::create_dir_all(&derived);
+        // Made here, outside the sandbox, which lets a build write in them but not make their parents.
+        if package.is_some() {
+            caches(&home).iter().for_each(|cache| drop(std::fs::create_dir_all(cache)));
+        }
         // CoreSimulator names a device's folder by its uppercase UDID, and the sandbox matches paths as written.
         Some(profile(&home, data, &mirror, slot_number, &out, device.as_deref().map(str::to_uppercase).as_deref())?)
     } else {
         None
     };
-    let package = own_file(&folder.join("package.json")).and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()).filter(|package| listed(package, "react-native") || listed(package, "expo"));
     let environment = if package.is_some() { javascript_environment() } else { HashMap::new() };
     // Every command of the run, the preparation's included, runs under the build's profile: install scripts are the repository's code.
     let launch = |command: &[String], directory: &Path| {
@@ -502,8 +506,8 @@ fn between_markers(printed: &str) -> Option<String> {
     (!path.is_empty()).then(|| path.to_string())
 }
 
-/// The slot checked out at `base` with `patch` applied.
-fn sync(remote: &str, base: &str, patch: &[u8], mirror: &Path, slot: &Path, out: &Path) -> Result<(), IntentError> {
+/// The slot checked out at `base` with `patch` applied. `directory` is the app's folder, as given.
+fn sync(remote: &str, base: &str, patch: &[u8], mirror: &Path, slot: &Path, out: &Path, directory: Option<&str>) -> Result<(), IntentError> {
     if base.starts_with('-') {
         return Err(invalid("Invalid “base”."));
     }
@@ -517,7 +521,16 @@ fn sync(remote: &str, base: &str, patch: &[u8], mirror: &Path, slot: &Path, out:
         git(Some(mirror), &["worktree", "add", "--force", "--detach", &text(slot), base]).map_err(failed)?;
     }
     slot_git(mirror, slot, &["checkout", "--force", "--detach", base]).map_err(failed)?;
-    slot_git(mirror, slot, &["clean", "-ffdx", "-e", "DerivedData"]).map_err(failed)?;
+    // Packages, pods and a prebuilt ios folder outlive the run, so the next one can skip their steps.
+    let inside = directory.map(|directory| Path::new(directory).components().filter_map(|part| if let std::path::Component::Normal(name) = part { Some(name.to_string_lossy()) } else { None }).collect::<Vec<_>>().join("/"));
+    let ios = ios_in(&inside.unwrap_or_default());
+    let anchored = format!("/{ios}");
+    let mut clean = vec!["clean", "-ffdx", "-e", "DerivedData", "-e", "node_modules", "-e", "Pods"];
+    // A tracked ios folder is cleaned like the rest: a file an earlier patch left there would be built.
+    if !tracked(mirror, slot, &ios) {
+        clean.extend(["-e", anchored.as_str()]);
+    }
+    slot_git(mirror, slot, &clean).map_err(failed)?;
     if !patch.is_empty() {
         let file = out.join("patch.diff");
         std::fs::write(&file, patch).map_err(|error| failed(error.to_string()))?;
@@ -818,6 +831,7 @@ fn seatbelt(home: &Path, data: &Path, readable: &[&Path], writable: &[&Path], de
         real(&home.join(".swiftpm")),
         real(&home.join("Library/Preferences")),
     ]);
+    allowed.extend(caches(home).iter().map(|cache| real(cache)));
     format!(
         "(version 1)\n(allow default)\n(deny file-read* file-write*{})\n(allow file-read-metadata{above})\n(allow file-read*{})\n(allow file-write*{})\n(deny file-write* (require-not (require-any{})))\n(deny file-write*{})\n{own_device}(deny file-write*{})\n(allow file-write*{})\n(deny file-write-unlink{})\n(deny file-write-unlink{})\n(deny mach-lookup (global-name \"com.apple.SecurityServer\") (global-name \"com.apple.securityd\"))\n",
         subpaths(secret),
@@ -832,6 +846,25 @@ fn seatbelt(home: &Path, data: &Path, readable: &[&Path], writable: &[&Path], de
         literals(own),
         literals(parents),
     )
+}
+
+/// The package managers' own folders a JavaScript app's preparation writes, beyond
+/// `~/Library/Caches` (Yarn 1, pnpm's metadata, CocoaPods' pods, node-gyp, corepack).
+fn caches(home: &Path) -> [PathBuf; 6] {
+    [
+        // npm's cache, and the packages npx fetches to run `expo prebuild`.
+        home.join(".npm"),
+        // Yarn 2 and later's global cache; ~/.yarn/bin, where Yarn installs programs, stays read-only.
+        home.join(".yarn/berry"),
+        // pnpm's package store; its programs, beside it in ~/Library/pnpm, stay read-only.
+        home.join("Library/pnpm/store"),
+        // Bun's package cache; ~/.bun/bin, where bun itself lives, stays read-only.
+        home.join(".bun/install/cache"),
+        // CocoaPods' spec repositories, which `pod install` updates.
+        home.join(".cocoapods"),
+        // Expo's command line state.
+        home.join(".expo"),
+    ]
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -874,6 +907,11 @@ mod tests {
         let writes = profile.lines().find(|line| line.starts_with("(deny file-write* (require-not")).unwrap();
         assert!(writes.contains("(subpath \"/nowhere/data/build-mirrors/m/slots/0\")") && writes.contains("(subpath \"/nowhere/data/build-outputs/out\\\"x\")"), "{profile}");
         assert!(!writes.contains("/nowhere/data\"") && !writes.contains("\"/nowhere/u\""));
+        // The package managers' caches, but not the folders their programs live in.
+        for cache in ["/nowhere/u/.npm", "/nowhere/u/.yarn/berry", "/nowhere/u/Library/pnpm/store", "/nowhere/u/.bun/install/cache", "/nowhere/u/.cocoapods", "/nowhere/u/.expo"] {
+            assert!(writes.contains(&format!("(subpath \"{cache}\")")), "{cache}: {writes}");
+        }
+        assert!(!writes.contains("\"/nowhere/u/.bun\"") && !writes.contains("\"/nowhere/u/.yarn\"") && !writes.contains("\"/nowhere/u/Library/pnpm\""), "{writes}");
         // The Keychain answers over mach, not files: no lookup of its daemon.
         assert!(profile.contains("(deny mach-lookup (global-name \"com.apple.SecurityServer\") (global-name \"com.apple.securityd\"))"), "{profile}");
     }
@@ -1365,10 +1403,10 @@ mod tests {
         let slot = mirror.join("slots/0");
         std::fs::create_dir_all(&out).unwrap();
         let patch = b"--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-nope\n+two\n";
-        let error = sync(&text(&origin), &base, patch, &mirror, &slot, &out).unwrap_err();
+        let error = sync(&text(&origin), &base, patch, &mirror, &slot, &out, None).unwrap_err();
         assert_eq!(error.code, "patch", "{error:?}");
         let good = b"--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+two\n";
-        sync(&text(&origin), &base, good, &mirror, &slot, &out).unwrap();
+        sync(&text(&origin), &base, good, &mirror, &slot, &out, None).unwrap();
         assert_eq!(std::fs::read_to_string(slot.join("a.txt")).unwrap(), "two\n");
         assert_eq!(slot_git(&mirror, &slot, &["ls-files"]).unwrap(), "a.txt");
         // A hook in the mirror runs at a checkout of the slot when hooks are on, as plain git shows.
@@ -1381,8 +1419,50 @@ mod tests {
         git(Some(&slot), &["-c", &hooks, "checkout", "--force", "--detach", &base]).unwrap();
         assert!(hooked.exists(), "the hook never runs here, so its absence below would prove nothing");
         std::fs::remove_file(&hooked).unwrap();
-        sync(&text(&origin), &base, good, &mirror, &slot, &out).unwrap();
+        sync(&text(&origin), &base, good, &mirror, &slot, &out, None).unwrap();
         assert!(!hooked.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn packages_pods_and_an_untracked_ios_folder_survive_the_sync() {
+        let root = scratch("survive");
+        let (origin, base) = origin(&root);
+        let (mirror, out) = (root.join("mirror"), root.join("out"));
+        let slot = mirror.join("slots/0");
+        std::fs::create_dir_all(&out).unwrap();
+        let sync_to = |base: &str, directory: Option<&str>| sync(&text(&origin), base, &[], &mirror, &slot, &out, directory).unwrap();
+        let write = |files: &[&str]| {
+            for file in files {
+                std::fs::create_dir_all(slot.join(file).parent().unwrap()).unwrap();
+                std::fs::write(slot.join(file), "x").unwrap();
+            }
+        };
+        sync_to(&base, Some("apps/mobile"));
+        let kept = ["apps/mobile/node_modules/a/index.js", "node_modules/b.js", "apps/mobile/ios/Pods/x", "apps/mobile/ios/App.xcworkspace/y"];
+        let gone = ["ios/stray", "stray.txt", "apps/mobile/stray.txt"];
+        write(&kept);
+        write(&gone);
+        // The folder as given, spelled loosely, is the same folder.
+        sync_to(&base, Some("./apps//mobile"));
+        for file in kept {
+            assert!(slot.join(file).exists(), "{file}");
+        }
+        for file in gone {
+            assert!(!slot.join(file).exists(), "{file}");
+        }
+        // An ios folder the repository tracks keeps only its Pods.
+        let commit = |list: &[&str]| git(Some(&origin), list).unwrap();
+        std::fs::create_dir_all(origin.join("ios")).unwrap();
+        std::fs::write(origin.join("ios/App.swift"), "x").unwrap();
+        commit(&["add", "."]);
+        commit(&["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "ios"]);
+        let tracked_base = commit(&["rev-parse", "HEAD"]);
+        sync_to(&tracked_base, None);
+        write(&["ios/Old.swift", "ios/Pods/x"]);
+        sync_to(&tracked_base, None);
+        assert!(slot.join("ios/App.swift").exists() && slot.join("ios/Pods/x").exists());
+        assert!(!slot.join("ios/Old.swift").exists());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1393,12 +1473,12 @@ mod tests {
         let (mirror, out) = (root.join("mirror"), root.join("out"));
         let slot = mirror.join("slots/0");
         std::fs::create_dir_all(&out).unwrap();
-        sync(&text(&origin), &base, &[], &mirror, &slot, &out).unwrap();
+        sync(&text(&origin), &base, &[], &mirror, &slot, &out, None).unwrap();
         // The build points the slot at a git folder of its own, whose config could run a filter.
         let elsewhere = root.join("other/worktrees/0");
         std::fs::create_dir_all(&elsewhere).unwrap();
         std::fs::write(slot.join(".git"), format!("gitdir: {}\n", elsewhere.display())).unwrap();
-        let error = sync(&text(&origin), &base, &[], &mirror, &slot, &out).unwrap_err();
+        let error = sync(&text(&origin), &base, &[], &mirror, &slot, &out, None).unwrap_err();
         assert!(error.message.contains(".git was changed"), "{error:?}");
         let _ = std::fs::remove_dir_all(root);
     }
