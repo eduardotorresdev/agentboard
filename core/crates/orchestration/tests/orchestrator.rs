@@ -1044,7 +1044,10 @@ fn the_tools_are_listed_with_their_instructions() {
     let build = &tools.as_array().unwrap().iter().find(|tool| tool["name"] == "mac_build").unwrap()["inputSchema"];
     assert_eq!(build["properties"]["destination"]["enum"], json!(["device", "macos", "simulator"]));
     assert_eq!(build["properties"]["simulator"]["type"], "string");
+    assert_eq!(build["properties"]["simulator"]["description"], "Which connected simulator card, by name or id. Needed only when several are connected.");
     assert_eq!(build["properties"]["app"]["type"], "string");
+    assert_eq!(build["properties"]["app"]["description"], "The product to take (`Name.app`); needed when the build leaves more than one.");
+    assert_eq!(build["properties"].as_object().unwrap().keys().collect::<Vec<_>>(), ["action", "app", "configuration", "destination", "directory", "project", "scheme", "simulator", "workspace"]);
     assert_eq!(build["properties"]["directory"]["description"], "The app's folder inside the repository (where `package.json` or the Xcode project is). The root when left out.");
     assert_eq!(build["required"], json!(["action", "scheme"]));
     let start = &tools[3]["inputSchema"];
