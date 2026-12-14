@@ -87,7 +87,12 @@ mod tests {
 
     /// Git with none of the machine's own config that could change a test (signing, hooks).
     fn run(directory: &Path, arguments: &[&str]) {
-        let status = Command::new("git").arg("-C").arg(directory).args(["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]).args(arguments).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").output().unwrap();
+        run_at(directory, arguments, "2026-01-01T00:00:00Z");
+    }
+
+    /// `run` with the commits it makes dated `date`.
+    fn run_at(directory: &Path, arguments: &[&str], date: &str) {
+        let status = Command::new("git").arg("-C").arg(directory).args(["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]).args(arguments).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").env("GIT_AUTHOR_DATE", date).env("GIT_COMMITTER_DATE", date).output().unwrap();
         assert!(status.status.success(), "{arguments:?}: {}", String::from_utf8_lossy(&status.stderr));
     }
 
@@ -142,6 +147,17 @@ mod tests {
         let unpushed = source(&work).unwrap();
         assert_eq!(unpushed.base, pushed);
         assert!(unpushed.patch.contains("+local"), "the local commits travel in the patch: {}", unpushed.patch);
+        // A newer origin/main merged in: two boundaries, the newest is the base.
+        let other = root.join("other");
+        run(&root, &["clone", "-b", "main", root.join("origin.git").to_str().unwrap(), other.to_str().unwrap()]);
+        std::fs::write(other.join("b.txt"), "newer\n").unwrap();
+        run(&other, &["add", "."]);
+        run_at(&other, &["commit", "-m", "newer"], "2026-03-01T00:00:00Z");
+        run(&other, &["push", "origin", "main"]);
+        let newer = line(&other, &["rev-parse", "HEAD"]).unwrap();
+        run(&work, &["fetch", "origin"]);
+        run_at(&work, &["merge", "--no-edit", "origin/main"], "2026-02-01T00:00:00Z");
+        assert_eq!(source(&work).unwrap().base, newer);
         // Nothing of HEAD on origin: nothing to build from.
         run(&work, &["checkout", "--orphan", "alone"]);
         run(&work, &["commit", "-m", "alone"]);
