@@ -18,17 +18,49 @@ use runtime::LaunchSpec;
 use crate::board_protocol::{BuildArtifact, BuildDiagnostic, BuildTest, IntentArgs, IntentError, IntentProgress, IntentResult};
 use crate::projects::git;
 
-/// Running builds by id: the process group `build.cancel` kills.
-static RUNNING: Mutex<Option<HashMap<String, i32>>> = Mutex::new(None);
+/// Running builds by id, for the whole run: the process group `build.cancel` kills, none between
+/// two processes.
+static RUNNING: Mutex<Option<HashMap<String, Option<i32>>>> = Mutex::new(None);
 static CANCELLED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
 pub fn cancel(args: &IntentArgs) -> Result<IntentResult, IntentError> {
     let id = args.id.as_deref().ok_or_else(|| invalid("Missing “id”."))?;
-    let group = RUNNING.lock().unwrap().as_ref().and_then(|running| running.get(id).copied()).ok_or_else(|| invalid("No such build is running."))?;
+    // RUNNING stays locked while the mark is set, so `execute` either sees the mark after it
+    // records its group or its group is seen here.
+    let running = RUNNING.lock().unwrap();
+    let Some(group) = running.as_ref().and_then(|running| running.get(id).copied()) else {
+        return Err(invalid("No such build is running."));
+    };
     CANCELLED.lock().unwrap().get_or_insert_with(HashSet::new).insert(id.to_string());
-    // SAFETY: signals a process group this core started.
-    unsafe { libc::kill(-group, libc::SIGKILL) };
+    // No group yet: a kill of 0 would signal the core's own group.
+    if let Some(group) = group.filter(|group| *group > 0) {
+        // SAFETY: signals a process group this core started.
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+    }
     Ok(IntentResult::default())
+}
+
+/// Registers `id` for the whole run; dropping it forgets the id in both maps, however the run ends.
+struct Registered<'a>(&'a str);
+
+fn register(id: &str) -> Registered<'_> {
+    RUNNING.lock().unwrap().get_or_insert_with(HashMap::new).insert(id.into(), None);
+    Registered(id)
+}
+
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        RUNNING.lock().unwrap().as_mut().map(|running| running.remove(self.0));
+        CANCELLED.lock().unwrap().as_mut().map(|cancelled| cancelled.remove(self.0));
+    }
+}
+
+fn cancelled(id: &str) -> bool {
+    CANCELLED.lock().unwrap().as_ref().is_some_and(|cancelled| cancelled.contains(id))
+}
+
+fn stopped() -> IntentError {
+    IntentError { code: "cancelled".into(), message: "The build was cancelled.".into() }
 }
 
 pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) -> Result<IntentResult, IntentError> {
@@ -47,6 +79,8 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
     // A reused id would hand this build another one's folder, and so its archive to sign.
     std::fs::create_dir(&out).map_err(|error| if error.kind() == std::io::ErrorKind::AlreadyExists { invalid("This build id was already used.") } else { failed(error.to_string()) })?;
     std::fs::write(out.join("owner"), owner).map_err(|error| failed(error.to_string()))?;
+    // After the id proved unused, so no other run's entry is dropped with this one.
+    let _registered = register(id);
 
     let say = |step: &str, line: String| progress(IntentProgress { step: step.into(), share: None, line: Some(line) });
     say("sync", format!("Syncing {base}"));
@@ -657,6 +691,9 @@ fn log(exit: i64, tail: VecDeque<String>) -> Option<Vec<String>> {
 
 /// Runs `spec` in a process group of its own, each output line to `line`; its exit code.
 fn execute(id: &str, spec: &LaunchSpec, line: &dyn Fn(String)) -> Result<i64, IntentError> {
+    if cancelled(id) {
+        return Err(stopped());
+    }
     let mut child = Command::new(&spec.executable)
         .args(&spec.arguments)
         .envs(&spec.environment)
@@ -667,7 +704,16 @@ fn execute(id: &str, spec: &LaunchSpec, line: &dyn Fn(String)) -> Result<i64, In
         .process_group(0)
         .spawn()
         .map_err(|error| failed(format!("{} didn't run: {error}", spec.executable)))?;
-    RUNNING.lock().unwrap().get_or_insert_with(HashMap::new).insert(id.into(), child.id() as i32);
+    let group = child.id() as i32;
+    // Only a registered run is cancellable; a test's bare `execute` leaves nothing behind.
+    if let Some(slot) = RUNNING.lock().unwrap().as_mut().and_then(|running| running.get_mut(id)) {
+        *slot = Some(group);
+    }
+    // A cancel that came between the check above and the line before found no group to kill.
+    if cancelled(id) {
+        // SAFETY: the child is not waited for yet, so its group id is still its own.
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+    }
     let (send, lines) = std::sync::mpsc::channel();
     let readers: Vec<_> = [child.stdout.take().map(|out| Box::new(out) as Box<dyn std::io::Read + Send>), child.stderr.take().map(|err| Box::new(err) as Box<dyn std::io::Read + Send>)]
         .into_iter()
@@ -682,10 +728,12 @@ fn execute(id: &str, spec: &LaunchSpec, line: &dyn Fn(String)) -> Result<i64, In
     readers.into_iter().for_each(|reader| drop(reader.join()));
     let status = child.wait();
     // What the build left running keeps its sandbox profile and could write the next build's folders.
-    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-    RUNNING.lock().unwrap().as_mut().map(|running| running.remove(id));
-    if CANCELLED.lock().unwrap().as_mut().is_some_and(|cancelled| cancelled.remove(id)) {
-        return Err(IntentError { code: "cancelled".into(), message: "The build was cancelled.".into() });
+    unsafe { libc::kill(-group, libc::SIGKILL) };
+    if let Some(slot) = RUNNING.lock().unwrap().as_mut().and_then(|running| running.get_mut(id)) {
+        *slot = None;
+    }
+    if cancelled(id) {
+        return Err(stopped());
     }
     Ok(status.map_err(|error| failed(error.to_string()))?.code().unwrap_or(-1) as i64)
 }
@@ -1656,5 +1704,28 @@ mod tests {
         assert_eq!(*lines.lock().unwrap(), ["started"]);
         std::thread::sleep(std::time::Duration::from_secs(3));
         assert!(!late.exists(), "what the build left running went on after it");
+    }
+
+    #[test]
+    fn a_cancel_between_two_processes_starts_no_later_one() {
+        let folder = scratch("cancel-idle");
+        let ran = folder.join("ran");
+        let spec = LaunchSpec { executable: "/usr/bin/touch".into(), arguments: vec![text(&ran)], environment: HashMap::new(), directory: text(&folder) };
+        let cancel_it = || cancel(&IntentArgs { id: Some("cancel-idle".into()), ..Default::default() });
+        assert_eq!(cancel_it().unwrap_err().message, "No such build is running.");
+        {
+            let _registered = register("cancel-idle");
+            // No process runs: nothing is killed (a group of 0 would be the core's own), the id is marked.
+            assert!(cancel_it().is_ok());
+            assert_eq!(execute("cancel-idle", &spec, &|_| {}).unwrap_err().code, "cancelled");
+            assert!(!ran.exists(), "a process started after the cancel");
+        }
+        // The run's end forgets the id and its mark.
+        assert_eq!(cancel_it().unwrap_err().message, "No such build is running.");
+        let _registered = register("cancel-idle");
+        assert_eq!(execute("cancel-idle", &spec, &|_| {}).unwrap(), 0);
+        assert!(ran.exists());
+        drop(_registered);
+        let _ = std::fs::remove_dir_all(folder);
     }
 }
