@@ -66,11 +66,75 @@ struct MacBuildQueueTests {
         #expect(queue.entry("a")?.log.first == "50")
     }
 
-    @Test func settingsOffRefuse() {
+    /// The consent gates each tool that builds or runs another machine's code, and only from another machine.
+    @Test func theConsentRefusesEachToolThatRunsAnotherMachinesCode() {
         let off = MacBuildSettings()
-        #expect(off.refusal(sign: false, remote: true) == "Builds from other machines are off on this Mac.")
-        #expect(off.refusal(sign: false, remote: false) == nil)
-        #expect(off.refusal(sign: true, remote: false) == "Signing is off on this Mac.")
-        #expect(MacBuildSettings(acceptRemote: true, allowSigning: true).refusal(sign: true, remote: true) == nil)
+        let refused = "This Mac doesn't accept code from other machines. The user turns it on in Settings → Mac build."
+        for tool in ["mac_build", "mac_sign", "simulator_forward", "simulator_app"] {
+            #expect(off.refusal(tool: tool, remote: true) == refused, "\(tool)")
+        }
+        #expect(off.refusal(tool: "simulator_open", ios: true, remote: true) == refused)
+        #expect(off.refusal(tool: "simulator_open", ios: false, remote: true) == nil)
+        #expect(off.refusal(tool: "simulator_tap", remote: true) == nil)
+        #expect(off.refusal(tool: "mac_build", remote: false) == nil)
+        #expect(off.refusal(tool: "simulator_open", ios: true, remote: false) == nil)
+        #expect(off.refusal(tool: "mac_sign", remote: false) == "Signing is off on this Mac.")
+        let on = MacBuildSettings(acceptRemote: true)
+        for tool in ["mac_build", "simulator_forward", "simulator_app"] { #expect(on.refusal(tool: tool, remote: true) == nil) }
+        #expect(on.refusal(tool: "simulator_open", ios: true, remote: true) == nil)
+        #expect(on.refusal(tool: "mac_sign", remote: true) == "Signing is off on this Mac.")
+        #expect(MacBuildSettings(acceptRemote: true, allowSigning: true).refusal(tool: "mac_sign", remote: true) == nil)
+    }
+
+    @Test func settingsLiveInAFileAndTakeTheOldDefaultsOnce() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("mac-build-\(UUID().uuidString)/settings.json")
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        let suite = "MacBuildSettingsTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "macBuild.acceptRemote")
+        defaults.set(true, forKey: "macBuild.perRepository")
+        defaults.set(3, forKey: "macBuild.parallel")
+        defaults.set(true, forKey: "macBuild.allowSigning")
+
+        // No file yet: the old values, written to it.
+        let old = MacBuildSettings(acceptRemote: true, perRepository: true, parallel: 3, allowSigning: true)
+        #expect(MacBuildSettings.load(file: file, defaults: defaults) == old)
+        #expect(FileManager.default.fileExists(atPath: file.path))
+
+        // What a build writes to the defaults afterwards changes nothing.
+        defaults.set(false, forKey: "macBuild.allowSigning")
+        #expect(MacBuildSettings.load(file: file, defaults: defaults).allowSigning == true)
+
+        // Saved settings come back as saved.
+        let saved = MacBuildSettings(acceptRemote: false, perRepository: true, parallel: 2, allowSigning: true)
+        #expect(saved.save(to: file))
+        #expect(MacBuildSettings.load(file: file, defaults: defaults) == saved)
+    }
+
+    @Test func aSettingsFileThatDoesNotReadIsEverythingOffAndStaysAsItIs() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("mac-build-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let suite = "MacBuildSettingsTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "macBuild.acceptRemote")
+        defaults.set(true, forKey: "macBuild.allowSigning")
+
+        for (name, text) in [("partial", #"{"acceptRemote":true}"#), ("garbage", "not json")] {
+            let file = folder.appendingPathComponent(name)
+            try Data(text.utf8).write(to: file)
+            #expect(MacBuildSettings.load(file: file, defaults: defaults) == MacBuildSettings(), "\(name)")
+            #expect(try String(contentsOf: file, encoding: .utf8) == text, "\(name)")
+        }
+
+        let unreadable = folder.appendingPathComponent("unreadable")
+        let saved = #"{"acceptRemote":false,"perRepository":false,"parallel":1,"allowSigning":false}"#
+        try Data(saved.utf8).write(to: unreadable)
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: unreadable.path)
+        #expect(MacBuildSettings.load(file: unreadable, defaults: defaults) == MacBuildSettings())
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: unreadable.path)
+        #expect(try String(contentsOf: unreadable, encoding: .utf8) == saved)
     }
 }

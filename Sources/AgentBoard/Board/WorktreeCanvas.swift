@@ -180,7 +180,7 @@ struct WorktreeCanvas: View {
 private struct CanvasToolbar: View {
     let board: BoardController
     var hasFiles = true
-    /// On a host's worktree: iOS Simulators run on this Mac only, so only Android is offered.
+    /// On a host's worktree: an event source's webhook listens on the host.
     var onHost = false
     /// The host's name, when known: an event source's webhook listens there, not on this Mac.
     var hostName: String?
@@ -244,26 +244,21 @@ private struct CanvasToolbar: View {
         return String(format: L("A local webhook on %@: programs running on %@ post events to it, and its channels wake the agents you draw lines to."), hostName, hostName)
     }
 
-    /// An iOS Simulator or an Android emulator; a host's worktree only runs Android.
-    @ViewBuilder private var addSimulator: some View {
-        let android = L("An Android emulator on the workspace's machine, which you and the connected agents can use.")
-        if onHost {
-            Button { board.addSimulator(.android) } label: { Image(systemName: "iphone") }
-                .help(android)
-        } else {
-            Menu {
-                Button { board.addSimulator(.ios) } label: {
-                    Text(L("iOS Simulator"))
-                    Text(L("An iOS Simulator device you and the connected agents can use."))
-                }
-                Button { board.addSimulator(.android) } label: {
-                    Text(L("Android emulator"))
-                    Text(android)
-                }
-            } label: { Image(systemName: "iphone") }
-                .menuIndicator(.hidden)
-                .help(L("Add a phone or tablet: an iOS Simulator or an Android emulator."))
-        }
+    /// An iOS Simulator, on this Mac, or an Android emulator, on the worktree's machine.
+    private var addSimulator: some View {
+        Menu {
+            Button { board.addSimulator(.ios) } label: {
+                Text(L("iOS Simulator"))
+                Text(onHost ? L("An iOS Simulator on this Mac. The connected agents use it only when this Mac accepts code from other machines.")
+                     : L("An iOS Simulator device you and the connected agents can use."))
+            }
+            Button { board.addSimulator(.android) } label: {
+                Text(L("Android emulator"))
+                Text(L("An Android emulator on the workspace's machine, which you and the connected agents can use."))
+            }
+        } label: { Image(systemName: "iphone") }
+            .menuIndicator(.hidden)
+            .help(L("Add a phone or tablet: an iOS Simulator or an Android emulator."))
     }
 
     /// A browser emulates one screen; the menu says what each gives.

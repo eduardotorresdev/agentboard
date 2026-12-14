@@ -63,14 +63,47 @@ final class HostProxy: @unchecked Sendable {
             let key = "\(host.uuidString):\(port)"
             if let local = forwards[key] { return local.port }
             let open = open
-            guard let made = Self.listen({ client in
-                defer { close(client) }
-                guard let upstream = open(host, port) else { return }
-                Self.pipe(client, upstream)
-                close(upstream)
-            }) else { return nil }
+            guard let made = Self.listen(Self.piping { open(host, port) }) else { return nil }
             forwards[key] = made
             return made.port
+        }
+    }
+
+    /// Listens on `port` of this Mac's loopback, `127.0.0.1` and `[::1]`, and pipes each
+    /// connection to what `open` gives, closing it at once when that is nil (a simulator's
+    /// forward, contract B9). Nil when either address can't be listened on; the result stops both.
+    static func relay(_ port: UInt16, open: @escaping @Sendable () -> Int32?) -> (() -> Void)? {
+        let listeners = ["127.0.0.1", "::1"].compactMap { listen(on: $0, port: port, piping(open)) }
+        let stop = {
+            listeners.forEach { $0.stop(waiting: false) }
+            listeners.forEach { _ = $0.ended.wait(timeout: .now() + 2) }
+        }
+        guard listeners.count == 2 else {
+            stop()
+            return nil
+        }
+        return stop
+    }
+
+    /// Whether something accepts a connection on `port` of this Mac's loopback, IPv4 or IPv6.
+    static func answers(_ port: UInt16) -> Bool {
+        ["127.0.0.1", "::1"].contains { address in
+            loopback(address, port) { info in
+                let fd = socket(info.ai_family, info.ai_socktype, info.ai_protocol)
+                guard fd >= 0 else { return false }
+                defer { close(fd) }
+                return Darwin.connect(fd, info.ai_addr, info.ai_addrlen) == 0
+            } ?? false
+        }
+    }
+
+    /// Each connection piped to a stream from `open`, or closed when it gives none.
+    private static func piping(_ open: @escaping @Sendable () -> Int32?) -> @Sendable (Int32) -> Void {
+        { client in
+            defer { close(client) }
+            guard let upstream = open() else { return }
+            pipe(client, upstream)
+            close(upstream)
         }
     }
 
@@ -258,8 +291,6 @@ final class HostProxy: @unchecked Sendable {
 
     // MARK: Sockets
 
-    /// Listens on a port of this Mac's loopback the system picks, never on another interface,
-    /// and hands each connection to `accepted` on a thread of its own.
     /// A port being listened on, until `stop`.
     private final class Listener: @unchecked Sendable {
         let port: UInt16
@@ -278,24 +309,32 @@ final class HostProxy: @unchecked Sendable {
         }
     }
 
-    private static func listen(_ accepted: @escaping @Sendable (Int32) -> Void) -> Listener? {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return nil }
-        var address = sockaddr_in()
-        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        address.sin_family = sa_family_t(AF_INET)
-        address.sin_addr.s_addr = inet_addr("127.0.0.1")
-        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let bound = withUnsafeMutablePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                bind(fd, $0, length) == 0 && Darwin.listen(fd, 64) == 0 && getsockname(fd, $0, &length) == 0
+    /// Listens on `port` of `address` on this Mac's loopback (0: one the system picks), never on
+    /// another interface, and hands each connection to `accepted` on a thread of its own.
+    private static func listen(on address: String = "127.0.0.1", port: UInt16 = 0, _ accepted: @escaping @Sendable (Int32) -> Void) -> Listener? {
+        let made = loopback(address, port) { info -> (Int32, UInt16)? in
+            let fd = socket(info.ai_family, info.ai_socktype, info.ai_protocol)
+            guard fd >= 0 else { return nil }
+            // A fixed port binds again right after a forward ends; never SO_REUSEPORT, which would share it with another program.
+            var on: Int32 = 1
+            if port != 0 { setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, socklen_t(MemoryLayout<Int32>.size)) }
+            var bound = sockaddr_storage()
+            var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
+            let listening = withUnsafeMutablePointer(to: &bound) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    bind(fd, info.ai_addr, info.ai_addrlen) == 0 && Darwin.listen(fd, 64) == 0 && getsockname(fd, $0, &length) == 0
+                }
             }
+            guard listening else {
+                close(fd)
+                return nil
+            }
+            // sin_port and sin6_port sit at the same offset.
+            return (fd, withUnsafeBytes(of: &bound) { UInt16(bigEndian: $0.load(fromByteOffset: 2, as: UInt16.self)) })
         }
-        guard bound else {
-            close(fd)
-            return nil
-        }
-        let listener = Listener(port: UInt16(bigEndian: address.sin_port))
+        guard let made = made ?? nil else { return nil }
+        let fd = made.0
+        let listener = Listener(port: made.1)
         Thread.detachNewThread {
             // The thread that accepts closes the port: closed from elsewhere, it would stay open
             // for as long as `accept` waits.
@@ -314,21 +353,37 @@ final class HostProxy: @unchecked Sendable {
         return listener
     }
 
+    /// `body` given the socket address of `address:port`, both numeric; nil when they don't parse.
+    private static func loopback<T>(_ address: String, _ port: UInt16, _ body: (addrinfo) -> T) -> T? {
+        var hints = addrinfo()
+        hints.ai_socktype = SOCK_STREAM
+        hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV
+        var found: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(address, String(port), &hints, &found) == 0, let info = found?.pointee else { return nil }
+        defer { freeaddrinfo(found) }
+        return body(info)
+    }
+
     /// A write to a connection the other end closed fails; it doesn't end the app.
     private static func quiet(_ fd: Int32) {
         var on: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
     }
 
-    /// Connects to `name` from this Mac.
+    /// Connects to `name` from this Mac, never to this Mac itself: a host's page that reached the
+    /// Mac's own servers through a name resolving to them would read what only the user should.
     private static func dial(_ name: String, _ port: UInt16) -> Int32? {
         var hints = addrinfo()
         hints.ai_socktype = SOCK_STREAM
         var found: UnsafeMutablePointer<addrinfo>?
         guard getaddrinfo(name, String(port), &hints, &found) == 0 else { return nil }
         defer { freeaddrinfo(found) }
+        // Unknown own addresses: nothing can be told apart from this Mac.
+        guard let own = interfaces() else { return nil }
         var next = found
         while let info = next?.pointee {
+            next = info.ai_next
+            guard let address = numeric(info.ai_addr), !refuses(address: address, interfaces: own) else { continue }
             let fd = socket(info.ai_family, info.ai_socktype, info.ai_protocol)
             if fd >= 0 {
                 if Darwin.connect(fd, info.ai_addr, info.ai_addrlen) == 0 {
@@ -337,9 +392,50 @@ final class HostProxy: @unchecked Sendable {
                 }
                 close(fd)
             }
-            next = info.ai_next
         }
         return nil
+    }
+
+    /// Whether a page may not be dialled at `address` (numeric, v4 or v6): loopback, unspecified,
+    /// link-local, any of this Mac's `interfaces`, or anything that doesn't parse.
+    static func refuses(address: String, interfaces: [String]) -> Bool {
+        guard let bytes = bytes(address) else { return true }
+        if interfaces.contains(where: { Self.bytes($0) == bytes }) { return true }
+        if bytes.count == 4 { return [0, 127].contains(bytes[0]) || (bytes[0] == 169 && bytes[1] == 254) }
+        return bytes.allSatisfy { $0 == 0 } || bytes == [UInt8](repeating: 0, count: 15) + [1] || (bytes[0] == 0xfe && bytes[1] & 0xc0 == 0x80)
+    }
+
+    /// An address's bytes, an IPv4-mapped IPv6 one as its IPv4 four, so each rule covers both forms.
+    private static func bytes(_ address: String) -> [UInt8]? {
+        var v4 = in_addr(), v6 = in6_addr()
+        if inet_pton(AF_INET, address, &v4) == 1 { return withUnsafeBytes(of: &v4) { Array($0) } }
+        guard inet_pton(AF_INET6, address, &v6) == 1 else { return nil }
+        let bytes = withUnsafeBytes(of: &v6) { Array($0) }
+        return bytes.prefix(12) == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff] ? Array(bytes.suffix(4)) : bytes
+    }
+
+    /// A socket address in numeric form, nil for a family other than IPv4 and IPv6.
+    private static func numeric(_ address: UnsafePointer<sockaddr>?) -> String? {
+        guard let address, [AF_INET, AF_INET6].contains(Int32(address.pointee.sa_family)) else { return nil }
+        var text = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        let done: UnsafePointer<CChar>? = address.pointee.sa_family == sa_family_t(AF_INET)
+            ? address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { var a = $0.pointee.sin_addr; return inet_ntop(AF_INET, &a, &text, socklen_t(text.count)) }
+            : address.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { var a = $0.pointee.sin6_addr; return inet_ntop(AF_INET6, &a, &text, socklen_t(text.count)) }
+        return done == nil ? nil : String(cString: text)
+    }
+
+    /// The addresses of this Mac's own interfaces, in numeric form; nil when they can't be listed.
+    private static func interfaces() -> [String]? {
+        var first: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&first) == 0 else { return nil }
+        defer { freeifaddrs(first) }
+        var addresses: [String] = []
+        var next = first
+        while let interface = next?.pointee {
+            if let address = numeric(interface.ifa_addr) { addresses.append(address) }
+            next = interface.ifa_next
+        }
+        return addresses
     }
 
     /// Copies each way until either side ends, then ends both. The caller closes them.

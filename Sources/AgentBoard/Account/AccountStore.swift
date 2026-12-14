@@ -201,11 +201,11 @@ final class AccountStore {
 
     /// The deployed account server.
     static let deployedServer = URL(string: "https://agentboard.eduardotorres.dev")!
-    static let serverKey = "accountServer"
 
-    /// `AGENTBOARD_SERVER`, else the `accountServer` preference, else the deployed server.
+    /// `AGENTBOARD_SERVER`, else the deployed server. Never a preference: a Mac build can write
+    /// those, and this is where the account token is sent.
     static var defaultServer: URL {
-        let named = ProcessInfo.processInfo.environment["AGENTBOARD_SERVER"] ?? AppDefaults.shared.string(forKey: serverKey)
+        let named = ProcessInfo.processInfo.environment["AGENTBOARD_SERVER"]
         return named.flatMap { $0.isEmpty ? nil : URL(string: $0) } ?? deployedServer
     }
 

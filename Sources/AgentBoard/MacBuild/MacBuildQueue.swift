@@ -1,7 +1,11 @@
+import AgentRuntime
 import Foundation
 
-/// What this Mac lets other machines do with its Xcode (Settings → Mac build), in `AppDefaults`.
-struct MacBuildSettings: Equatable {
+/// What this Mac lets other machines do with its Xcode (Settings → Mac build), in a file of the
+/// data folder: a build can write `UserDefaults` through the preferences daemon, and so could
+/// turn on signing for itself, but its sandbox can't reach the data folder.
+struct MacBuildSettings: Codable, Equatable {
+    /// The keys the settings had in `AppDefaults`, read once to fill the file.
     static let acceptKey = "macBuild.acceptRemote"
     static let perRepositoryKey = "macBuild.perRepository"
     static let parallelKey = "macBuild.parallel"
@@ -15,19 +19,43 @@ struct MacBuildSettings: Equatable {
     var parallel = 1
     var allowSigning = false
 
-    static func load(_ defaults: UserDefaults = AppDefaults.shared) -> MacBuildSettings {
-        MacBuildSettings(acceptRemote: defaults.bool(forKey: acceptKey), perRepository: defaults.bool(forKey: perRepositoryKey),
-                         parallel: max(1, defaults.integer(forKey: parallelKey)), allowSigning: defaults.bool(forKey: signingKey))
+    static var file: URL { DataFolder.url.appendingPathComponent("mac-build.json") }
+
+    /// The saved settings; with no file yet, the old `defaults`, moved into it. A file that exists
+    /// but doesn't read or decode is everything off, and is left as it is.
+    static func load(file: URL = file, defaults: UserDefaults = AppDefaults.shared) -> MacBuildSettings {
+        if FileManager.default.fileExists(atPath: file.path) {
+            return (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(Self.self, from: $0) } ?? MacBuildSettings()
+        }
+        let old = MacBuildSettings(acceptRemote: defaults.bool(forKey: acceptKey), perRepository: defaults.bool(forKey: perRepositoryKey),
+                                   parallel: max(1, defaults.integer(forKey: parallelKey)), allowSigning: defaults.bool(forKey: signingKey))
+        old.save(to: file)
+        return old
+    }
+
+    @discardableResult
+    func save(to file: URL = Self.file) -> Bool {
+        guard let data = try? JSONEncoder().encode(self) else { return false }
+        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        return (try? data.write(to: file, options: .atomic)) != nil
     }
 
     /// Builds at once on the whole machine and per repository.
     var machineLimit: Int { perRepository ? Self.machineCap : min(max(parallel, 1), Self.machineCap) }
     var repositoryLimit: Int { perRepository ? min(max(parallel, 1), Self.repositoryCap) : Self.machineCap }
 
-    /// The refusal for a call, or nil when it may queue. `remote`: the call comes from another host.
-    func refusal(sign: Bool, remote: Bool) -> String? {
-        if remote, !acceptRemote { return "Builds from other machines are off on this Mac." }
-        if sign, !allowSigning { return "Signing is off on this Mac." }
+    /// The tools an agent on another machine calls only with `acceptRemote` on (B6), besides
+    /// `simulator_open` for iOS: each builds or runs that machine's code here.
+    static let consentTools: Set<String> = ["mac_build", "mac_sign", "simulator_forward", "simulator_app"]
+
+    /// B6's one refusal for every call from another machine while consent is off.
+    static let noConsent = "This Mac doesn't accept code from other machines. The user turns it on in Settings → Mac build."
+
+    /// The refusal for a call of `tool`, or nil when it may go on. `remote`: the call comes through
+    /// a host's store; `ios`: it opens an iOS simulator.
+    func refusal(tool: String, ios: Bool = false, remote: Bool) -> String? {
+        if remote, !acceptRemote, Self.consentTools.contains(tool) || (tool == "simulator_open" && ios) { return Self.noConsent }
+        if tool == "mac_sign", !allowSigning { return "Signing is off on this Mac." }
         return nil
     }
 }

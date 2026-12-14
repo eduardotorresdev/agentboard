@@ -87,6 +87,11 @@ final class SimulatorStore {
     @ObservationIgnored private var opening: [UUID: Task<Void, Error>] = [:]
     /// Each card's refs from its latest snapshot: element frames in screen units.
     @ObservationIgnored private var refs: [UUID: [String: CGRect]] = [:]
+    /// Each card's last app launched by a simulator build, kept for the app's later tools (B7).
+    @ObservationIgnored var launches: [UUID: (bundle: String, pid: Int)] = [:]
+    /// Each card's ports forwarded to its host (B9), in the order asked, with what stops each
+    /// listener. Never persisted: they end with the card, on `close: true` and with the app.
+    @ObservationIgnored private var forwards: [UUID: [(port: UInt16, stop: () -> Void)]] = [:]
 
     private struct Board { weak var store: AgentStore? }
 
@@ -194,10 +199,12 @@ final class SimulatorStore {
         let organization = organization ?? agents(host)?.organizationID ?? OrganizationHome.defaultID
         let deviceType = platform == .android ? AndroidEmulators.deviceType(named: deviceType ?? "").name : deviceType ?? platform.defaultDeviceType
         let trimmed = name?.trimmingCharacters(in: .whitespaces) ?? ""
+        // An iOS device type is the agent's raw argument: cleaned like any name before it becomes one.
+        let fallback = platform == .ios ? BoardName.clean(deviceType) ?? platform.defaultDeviceType : deviceType
         let siblings = simulators.filter { $0.worktree == worktree && $0.organization == organization && $0.host == host }
         let size = platform == .android ? AndroidEmulators.deviceType(named: deviceType).size : platform.defaultSize
         let record = SimulatorRecord(id: UUID(), worktree: worktree,
-                                     name: Self.uniqueName(trimmed.isEmpty ? deviceType : trimmed, among: siblings),
+                                     name: Self.uniqueName(trimmed.isEmpty ? fallback : trimmed, among: siblings),
                                      udid: udid, deviceType: deviceType,
                                      frame: frame ?? Self.frame(for: size, at: origin, scale: Self.initialScale(for: size)),
                                      organization: organization, platform: platform, host: host)
@@ -207,8 +214,8 @@ final class SimulatorStore {
         return record
     }
 
-    /// Takes the card off the board and shuts its device down. An iOS device stays installed;
-    /// an Android card's AVD goes with it.
+    /// Takes the card off the board and shuts its device down. An iOS device stays installed,
+    /// but for the one a host's card owns; an Android card's AVD goes with it.
     func remove(_ id: UUID) {
         guard let record = record(id) else { return }
         agents(record.host)?.dropConnections(touching: id)
@@ -216,13 +223,70 @@ final class SimulatorStore {
         opening[id]?.cancel()
         opening[id] = nil
         refs[id] = nil
+        launches[id] = nil
+        forwards.removeValue(forKey: id)?.forEach { $0.stop() }
+        try? FileManager.default.removeItem(at: SimulatorTools.outputFolder(of: id))
         let backend = backend(record.platform)
-        // An Android card may have made an AVD without being opened in this run.
-        if screens.removeValue(forKey: id) != nil || record.platform == .android {
+        if Self.closesDevice(record, wasOpen: screens.removeValue(forKey: id) != nil) {
             Task { await backend.close(record, deleting: true) }
         }
         try? database?.deleteSimulator(id: id)
         agents(record.host)?.elementsChanged()
+    }
+
+    /// Whether taking a card off (or changing its device) closes its device: an Android card or a
+    /// host's card may have made one without being opened in this run.
+    nonisolated static func closesDevice(_ record: SimulatorRecord, wasOpen: Bool) -> Bool {
+        wasOpen || record.platform == .android || record.host != nil
+    }
+
+    // MARK: Forwards (B9)
+
+    /// Makes `port` on this Mac's loopback reach `port` on the card's host, or with `close` stops
+    /// that, and says so; throws the refusal. `answers` probes the Mac's port, `relay` listens and
+    /// `consent` is read at each connection; tests pass all three.
+    func forward(_ port: UInt16, for id: UUID, close: Bool = false, answers: (UInt16) -> Bool = HostProxy.answers,
+                 relay: (UInt16, @escaping @Sendable () -> Int32?) -> (() -> Void)? = HostProxy.relay,
+                 consent: @escaping @Sendable () -> Bool = { MacBuildSettings.load().acceptRemote }) throws -> String {
+        if close {
+            guard unforward(port, for: id) else { throw SimulatorHost.Failure(message: "Port \(port) isn't forwarded.") }
+            return "Stopped forwarding port \(port)."
+        }
+        if forwards[id]?.contains(where: { $0.port == port }) == true { return "Already forwarded." }
+        let name = record(id)?.name ?? "the simulator"
+        if forwards[id, default: []].count >= Self.forwardCap {
+            throw SimulatorHost.Failure(message: "“\(name)” already forwards \(Self.forwardCap) ports: close one with `close: true`.")
+        }
+        if let other = forwards.first(where: { $0.value.contains { $0.port == port } }) {
+            throw SimulatorHost.Failure(message: "Port \(port) is forwarded for “\(record(other.key)?.name ?? "another card")”.")
+        }
+        let busy = SimulatorHost.Failure(message: "Port \(port) is already in use on the Mac.")
+        guard !answers(port) else { throw busy }
+        let host = record(id)?.host, open = openStream
+        // Read at each connection: nil without consent or while the host can't be reached, and the connection closes.
+        guard let stop = relay(port, { consent() ? host.flatMap { open?($0, port) } : nil }) else { throw busy }
+        forwards[id, default: []].append((port, stop))
+        return "Forwarding port \(port): localhost:\(port) in “\(name)” reaches port \(port) on your machine."
+    }
+
+    /// Ports a card forwards at most (B9).
+    static let forwardCap = 8
+
+    /// Stops forwarding `port` for the card; false when it wasn't.
+    func unforward(_ port: UInt16, for id: UUID) -> Bool {
+        guard let index = forwards[id]?.firstIndex(where: { $0.port == port }) else { return false }
+        forwards[id]?.remove(at: index).stop()
+        return true
+    }
+
+    /// Ends every forward of the cards on `host`'s board: the host was forgotten.
+    func endForwards(on host: UUID) {
+        for record in simulators where record.host == host { forwards.removeValue(forKey: record.id)?.forEach { $0.stop() } }
+    }
+
+    /// The ports the card forwards, in the order asked.
+    func forwardedPorts(of id: UUID) -> [UInt16] {
+        forwards[id]?.map(\.port) ?? []
     }
 
     func raise(_ id: UUID) {
@@ -251,7 +315,9 @@ final class SimulatorStore {
         }
         try? database?.saveSimulator(simulators[index])
         agents(old.host)?.elementsChanged()
-        guard screens[id] != nil || old.platform == .android else { return }
+        launches[id] = nil
+        try? FileManager.default.removeItem(at: SimulatorTools.outputFolder(of: id))
+        guard Self.closesDevice(old, wasOpen: screens[id] != nil) else { return }
         let wasShown = screens[id] != nil
         opening[id]?.cancel()
         opening[id] = nil
@@ -260,7 +326,8 @@ final class SimulatorStore {
         onScreenChange?(id)
         let backend = backend(old.platform)
         Task {
-            await backend.close(old, deleting: old.platform == .android)
+            // Android's AVD and a host card's own iOS device go; another iOS device stays.
+            await backend.close(old, deleting: true)
             if wasShown { show(id) }
         }
     }
@@ -320,7 +387,15 @@ final class SimulatorStore {
         let task = Task { @MainActor in
             do {
                 let opened = try await backend.open(record, pixels: pixels)
-                guard screens[id] != nil else { return }
+                guard screens[id] != nil else {
+                    // A host's card removed while its device opened: that device goes too, by the UDID it got.
+                    if record.host != nil, self.record(id) == nil {
+                        var made = record
+                        made.udid = opened.persistent
+                        await backend.close(made, deleting: true)
+                    }
+                    return
+                }
                 screens[id]?.phase = .open
                 screens[id]?.device = opened.device
                 screens[id]?.runtime = opened.runtime

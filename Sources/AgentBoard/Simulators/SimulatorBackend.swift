@@ -83,10 +83,8 @@ final class IOSSimulators: SimulatorBackend {
 
     func open(_ record: SimulatorRecord, pixels: Int) async throws -> SimulatorOpened {
         if case .failed = host.state { host.retry() }
-        var params: [String: Any] = ["card": record.id.uuidString, "deviceType": record.deviceType]
-        if let udid = record.udid { params["udid"] = udid }
         cards.insert(record.id)
-        let result = try await host.request("open", params)
+        let result = try await host.request("open", Self.openParameters(record))
         let udid = result["udid"] as? String ?? record.udid ?? ""
         return SimulatorOpened(device: result["deviceType"] as? String ?? record.deviceType, runtime: result["runtime"] as? String ?? "",
                                persistent: udid, address: udid)
@@ -94,7 +92,33 @@ final class IOSSimulators: SimulatorBackend {
 
     func close(_ record: SimulatorRecord, deleting: Bool) async {
         cards.remove(record.id)
-        _ = try? await host.request("close", ["card": record.id.uuidString])
+        var params = ["card": record.id.uuidString]
+        if let udid = Self.deletion(record, deleting: deleting) {
+            params["delete"] = udid
+            // A device to delete must not stay behind because the sidecar had failed.
+            if case .failed = host.state { host.retry() }
+        }
+        _ = try? await host.request("close", params)
+    }
+
+    /// The sidecar's `open` (B7): a card on a host's board owns a device named after it, which the
+    /// sidecar creates when the UDID on record is gone, never taking one that exists.
+    nonisolated static func openParameters(_ record: SimulatorRecord) -> [String: Any] {
+        var params: [String: Any] = ["card": record.id.uuidString, "deviceType": record.deviceType]
+        if let udid = record.udid { params["udid"] = udid }
+        if record.host != nil { params["create"] = deviceName(for: record.id) }
+        return params
+    }
+
+    /// The device a card on a host's board owns: `agentboard-` and the card id's first 8 hex characters.
+    nonisolated static func deviceName(for card: UUID) -> String {
+        "agentboard-" + card.uuidString.lowercased().prefix(8)
+    }
+
+    /// The UDID to delete when the card closes: only a host card's own device, by the UDID on record.
+    nonisolated static func deletion(_ record: SimulatorRecord, deleting: Bool) -> String? {
+        guard deleting, record.host != nil, let udid = record.udid, UUID(uuidString: udid) != nil else { return nil }
+        return udid
     }
 
     func show(_ card: UUID) {}

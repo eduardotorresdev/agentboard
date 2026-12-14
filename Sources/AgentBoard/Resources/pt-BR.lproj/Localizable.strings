@@ -574,6 +574,7 @@
 /* Simulator cards */
 "Add simulator" = "Adicionar simulador";
 "An iOS Simulator device you and the connected agents can use." = "Um dispositivo do iOS Simulator que você e os agentes conectados podem usar.";
+"An iOS Simulator on this Mac. The connected agents use it only when this Mac accepts code from other machines." = "Um iOS Simulator neste Mac. Os agentes conectados só o usam quando este Mac aceita código de outras máquinas.";
 "Simulator" = "Simulador";
 "1 simulator" = "1 simulador";
 "%lld simulators" = "%lld simuladores";
@@ -1013,3 +1014,7 @@
 "Couldn't bring the pictures to this Mac." = "Não foi possível trazer as fotos para este Mac.";
 "Opens the pictures large: zoom, move and mark them for the agent." = "Abre as fotos grandes: aproxime, mova e marque para o agente.";
 "Picture" = "Foto";
+
+/* Mac build settings */
+"Accept code from other machines" = "Aceitar código de outras máquinas";
+"Code from your other computers is built and run on this Mac, with your user's access." = "O código dos seus outros computadores é compilado e executado neste Mac, com o acesso do seu usuário.";

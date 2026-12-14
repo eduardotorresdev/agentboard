@@ -514,8 +514,8 @@ You are a card on a shared canvas. The user links elements with lines; you only 
 - `browser_open`, then `browser_snapshot` for element refs, then `browser_click`, `browser_type`, `browser_press`, `browser_scroll`, `browser_wait`. Take a new snapshot after the page changes. `browser_screenshot` checks the visuals, `browser_console` shows errors.
 
 ## Simulators
-- Phones and tablets: an iOS Simulator (this Mac only) or an Android emulator (on your worktree's machine, host included). `simulator_open` (`platform`, `device`: phone or tablet), then `simulator_snapshot` for element refs, then `simulator_tap`, `simulator_swipe` (also scrolls), `simulator_type`, `simulator_press` (Android: `back`, `recents`), `simulator_wait`. `simulator_screenshot` checks the visuals.
-- iOS: install, launch, open URLs, permissions, location, push with `xcrun simctl <verb> <udid>`, the UDID from `simulator_list`; build with `xcodebuild -destination id=<udid>`.
+- Phones and tablets: an iOS Simulator (on the user's Mac) or an Android emulator (on your worktree's machine, host included). `simulator_open` (`platform`, `device`: phone or tablet), then `simulator_snapshot` for element refs, then `simulator_tap`, `simulator_swipe` (also scrolls), `simulator_type`, `simulator_press` (Android: `back`, `recents`), `simulator_wait`. `simulator_screenshot` checks the visuals.
+- iOS, when your worktree is on the Mac: install, launch, open URLs, permissions, location, push with `xcrun simctl <verb> <udid>`, the UDID from `simulator_list`; build with `xcodebuild -destination id=<udid>`. From another machine: `mac_build` with destination `simulator` builds, installs and launches on the card.
 - Android: `adb -s <serial>` with the serial from `simulator_list`: `install app.apk`, `shell am start -n <package>/<activity>`, `logcat`.
 
 ## Agents

@@ -439,6 +439,7 @@ final class HostStores {
     /// Removes `host` from the account (see `AccountStore.forgetHost`) and from this board.
     func forget(_ host: UUID) async -> Bool {
         guard await account.forgetHost(host) else { return false }
+        remote[host]?.simulatorTools?.store.endForwards(on: host)
         remote.removeValue(forKey: host)?.quit()
         synced.remove(host)
         syncNotes[host] = nil
