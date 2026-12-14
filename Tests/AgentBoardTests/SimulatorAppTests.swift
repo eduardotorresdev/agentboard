@@ -82,6 +82,12 @@ struct SimulatorAppTests {
         #expect(body.hasSuffix("LOG-END"))
     }
 
+    @Test func aHostsScreenshotLandsUnderBuildMacNamedAfterTheCardWithoutSlashes() {
+        #expect(SimulatorTools.screenshotPath(worktree: "/home/u/app", card: "iPhone 17", at: 1700) == "/home/u/app/.build-mac/iPhone 17-1700.jpg")
+        #expect(SimulatorTools.screenshotPath(worktree: "/home/u/app", card: "../../etc/x", at: 1700) == "/home/u/app/.build-mac/....etcx-1700.jpg")
+        #expect(SimulatorTools.screenshotName(card: "a/b", at: 5) == "ab-5.jpg")
+    }
+
     @Test @MainActor func simulatorAppFromAHostNeedsTheConsent() async {
         let host = AgentStore(connect: { .failure(.noCore) }, host: (UUID(), "linux"))
         let fromHost = await SimulatorTools(store: SimulatorStore(database: nil), agents: host)

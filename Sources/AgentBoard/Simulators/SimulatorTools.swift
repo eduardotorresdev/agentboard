@@ -34,8 +34,18 @@ final class SimulatorTools {
                 text = try await store.snapshot(id)
             case "simulator_screenshot":
                 try FileManager.default.createDirectory(at: SimulatorHost.folder, withIntermediateDirectories: true)
-                let path = SimulatorHost.folder.appendingPathComponent("\(simulator.name)-\(Int(Date().timeIntervalSince1970)).jpg").path
+                let time = Int(Date().timeIntervalSince1970)
+                var path = SimulatorHost.folder.appendingPathComponent(Self.screenshotName(card: simulator.name, at: time)).path
                 let image = try await store.screenshot(id, to: path)
+                // A host's agent can't read this Mac's folders: the picture goes into its worktree.
+                if agents.host != nil, let worktree = agents.record(caller)?.worktree {
+                    let target = Self.screenshotPath(worktree: worktree, card: simulator.name, at: time)
+                    guard let data = FileManager.default.contents(atPath: path),
+                          await agents.write(data, to: target, piece: AgentStore.attachmentPiece) else {
+                        return .error("\(simulator.name): the screenshot couldn't be saved in your worktree.")
+                    }
+                    path = target
+                }
                 var content: [ToolContent] = [.text("\(simulator.name): saved to \(path).")]
                 if !image.isEmpty { content.append(.image(image, mimeType: "image/jpeg")) }
                 return ToolResult(content)
@@ -393,6 +403,15 @@ extension SimulatorTools {
         return marker + parts.map { label, text in label + ":\n" + text.suffix(max(0, share - label.count - 2)) }.joined(separator: "\n\n")
     }
 
+    /// Where a screenshot from a host's board lands: the caller's worktree, under `.build-mac/`.
+    nonisolated static func screenshotPath(worktree: String, card: String, at time: Int) -> String {
+        worktree + "/.build-mac/" + screenshotName(card: card, at: time)
+    }
+
+    /// A screenshot's file name, made from the card's name without `/`, so it can't leave its folder.
+    nonisolated static func screenshotName(card: String, at time: Int) -> String {
+        card.replacingOccurrences(of: "/", with: "") + "-\(time).jpg"
+    }
 }
 
 private extension String {
