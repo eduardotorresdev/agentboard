@@ -268,6 +268,21 @@ final class ChatStore {
         }
     }
 
+    /// Its title, as the user wrote it; an empty one keeps the old.
+    func rename(_ id: UUID, to name: String) {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        let host = host(of: id)
+        if let agents = agents(host), let index = agents.chats?.firstIndex(where: { $0.id == id }) {
+            agents.chats?[index].name = name
+            if let chat = agents.chats?[index] { agents.send(.updateChat(chat)) }
+        } else if let index = stored.firstIndex(where: { $0.record.id == id }) {
+            stored[index].record.name = name
+            try? database?.saveFileTree(stored[index], table: Self.table)
+            agents(host)?.elementsChanged()
+        }
+    }
+
     /// The store the card's agents are on.
     func agentStore(of id: UUID) -> AgentStore? { agents(host(of: id)) }
 

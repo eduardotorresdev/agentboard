@@ -1678,7 +1678,7 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
         if let tree = fileTree(at: location) {
             endAddressEditing()
             endPostItEditing()
-            fileTreeMouseDown(tree, at: location, point: point)
+            fileTreeMouseDown(tree, at: location, point: point, clicks: event.clickCount)
             syncLayers()
             return
         }
@@ -2999,7 +2999,7 @@ extension BoardView {
     // MARK: Card name
 
     fileprivate func beginCardRename(_ id: UUID) {
-        guard let name = record(id)?.name ?? store.image(id)?.name else { return }
+        guard let name = record(id)?.name ?? store.image(id)?.name ?? chats.record(id)?.name else { return }
         let field = nameField ?? {
             let field = NSTextField()
             field.font = .systemFont(ofSize: Theme.Font.bodySize, weight: .semibold)
@@ -3011,7 +3011,7 @@ extension BoardView {
             return field
         }()
         renamingCard = id
-        field.placeholderString = store.image(id) != nil ? L("Image name") : L("Agent name")
+        field.placeholderString = store.image(id) != nil ? L("Image name") : chats.record(id) != nil ? L("Chat title") : L("Agent name")
         field.stringValue = name
         if field.superview == nil { addSubview(field) }
         placeNameField()
@@ -3020,7 +3020,7 @@ extension BoardView {
     }
 
     fileprivate func placeNameField() {
-        guard let field = nameField, let id = renamingCard, let frame = record(id)?.frame ?? store.image(id)?.frame else { return }
+        guard let field = nameField, let id = renamingCard, let frame = record(id)?.frame ?? store.image(id)?.frame ?? chats.record(id)?.frame else { return }
         let height = store.image(id) != nil ? ImageRecord.titleHeight : CardMetrics.titleHeight
         let title = CGRect(x: frame.minX + CardMetrics.inset, y: frame.minY,
                            width: frame.width - CardMetrics.inset * 2 - CardMetrics.closeSize - 8, height: height)
@@ -3035,7 +3035,13 @@ extension BoardView {
         let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         field.removeFromSuperview()
         if commit, !name.isEmpty {
-            if store.image(id) != nil { store.renameImage(id, to: name) } else { store.rename(id, to: name) }
+            if store.image(id) != nil {
+                store.renameImage(id, to: name)
+            } else if chats.record(id) != nil {
+                chats.rename(id, to: name)
+            } else {
+                store.rename(id, to: name)
+            }
         }
         window?.makeFirstResponder(self)
         syncLayers()
@@ -3744,7 +3750,7 @@ extension BoardView {
         }
     }
 
-    fileprivate func fileTreeMouseDown(_ record: FileTreeRecord, at location: CGPoint, point: CGPoint) {
+    fileprivate func fileTreeMouseDown(_ record: FileTreeRecord, at location: CGPoint, point: CGPoint, clicks: Int) {
         focusedID = record.id
         let isChat = chats.record(record.id) != nil
         if isChat { chats.raise(record.id) } else { fileTrees.raise(record.id) }
@@ -3756,6 +3762,9 @@ extension BoardView {
             hoveredClose = nil
         } else if location.x > frame.maxX - handle && location.y > frame.maxY - handle {
             interaction = Interaction(id: record.id, kind: .resize, start: point, frame: frame)
+        } else if isChat, clicks == 2, location.y < frame.minY + CardMetrics.titleHeight {
+            // Double-clicking a chat's title renames it.
+            beginCardRename(record.id)
         } else {
             // The title bar and the card's margins move it.
             interaction = Interaction(id: record.id, kind: .move, start: point, frame: frame)

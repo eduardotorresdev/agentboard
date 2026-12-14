@@ -171,22 +171,21 @@ struct ChatView: View {
                     .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
                     .onChange(of: draft) { notice = nil }
                 let empty = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attached.isEmpty
-                // While an agent it reaches works, the button sends now; Return still waits for its turn.
-                let now = !empty && agents.contains { chats.agentStore(of: id)?.workingAgents.contains($0.id) == true }
-                Button { send(now: now) } label: {
-                    if now {
-                        Text(L("Send now")).font(Theme.Font.label).foregroundStyle(Theme.onAccent).lineLimit(1)
+                // While an agent it reaches works, Send now joins Send: it interrupts; Send waits for its turn.
+                if !empty && agents.contains(where: { chats.agentStore(of: id)?.workingAgents.contains($0.id) == true }) {
+                    Button { send(now: true) } label: {
+                        Text(L("Send now")).font(Theme.Font.label).foregroundStyle(Theme.ink).lineLimit(1)
                             .padding(.horizontal, 14).frame(height: 34)
-                            .background(Theme.accent, in: Capsule())
-                    } else {
-                        Round(symbol: "arrow.up", on: !empty)
+                            .background(Theme.accentSoft, in: Capsule())
                     }
+                    .buttonStyle(.plain)
+                    .help(L("An agent is working. Interrupts it so it reads this now."))
+                    .transition(.opacity)
                 }
+                Button { send() } label: { Round(symbol: "arrow.up", on: !empty) }
                     .buttonStyle(.plain).disabled(empty)
-                    .help(now ? L("An agent is working. Interrupts it so it reads this now. Return waits for its turn to end.")
-                              : L("Sends the message to the agent (↩). Shift-Return breaks the line."))
-                    .accessibilityLabel(now ? L("Send now") : L("Send"))
-                    .animation(.snappy, value: now)
+                    .help(L("Sends the message to the agent (↩). Shift-Return breaks the line."))
+                    .accessibilityLabel(L("Send"))
             }
         }
         .padding(10)

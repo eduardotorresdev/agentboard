@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use serde_json::{json, Map, Value};
 
-use connections::{find_element, BoardName, Element, ElementKind, Elements, Rect, Reply, ToolDefinition, ToolProvider, ToolResult, Uuid};
+use connections::{find_element, Element, ElementKind, Elements, Rect, Reply, ToolDefinition, ToolProvider, ToolResult, Uuid};
 
 use crate::orchestrator::{is_inline_space, Turn};
 use crate::post_it::PostItRecord;
@@ -39,9 +39,8 @@ impl<'a> ToolProvider<Turn<'a>> for PostItTools {
         vec![
             ToolDefinition::with_schema(
                 "postit_create",
-                "Adds a post-it to the board next to you, connected to you, optionally with a first text.",
+                "Adds a post-it to the board next to you, connected to you, optionally with a first text. A post-it has no title: it is named after the start of its first line, which changes with it.",
                 json!({"type": "object", "properties": {
-                    "name": {"type": "string", "description": "Its title, e.g. `Plan` or `Decisions`. “Post-it” when left out."},
                     "text": {"type": "string", "description": "Markdown to start it with."},
                 }, "required": []}),
             ),
@@ -125,10 +124,10 @@ fn answer(turn: &mut Turn, name: &str, arguments: &Map<String, Value>, caller: U
                 let current = record.text.trim_end();
                 let appended = if current.is_empty() { text.to_string() } else { format!("{current}\n{text}") };
                 turn.update_post_it(record.id, None, |note| note.write(appended, Some(caller), &me));
-                return ToolResult::text(format!("Added to {}.", record.name));
+                return ToolResult::text(format!("Added to {}.", renamed(turn, &record)));
             }
             turn.update_post_it(record.id, None, |note| note.write(text, Some(caller), &me));
-            ToolResult::text(if text.is_empty() { format!("Emptied {}.", record.name) } else { format!("Rewrote {}.", record.name) })
+            ToolResult::text(if text.is_empty() { format!("Emptied {}.", renamed(turn, &record)) } else { format!("Rewrote {}.", renamed(turn, &record)) })
         }
         "postit_edit" => {
             let (old, new) = (text("old_text"), text("new_text"));
@@ -141,27 +140,31 @@ fn answer(turn: &mut Turn, name: &str, arguments: &Map<String, Value>, caller: U
                 count => return ToolResult::error(format!("That passage appears {count} times on {}; include more of it so it appears once.", record.name)),
             }
             turn.update_post_it(record.id, None, |note| note.write(record.text.replace(old, new), Some(caller), &me));
-            ToolResult::text(format!("Edited {}.", record.name))
+            ToolResult::text(format!("Edited {}.", renamed(turn, &record)))
         }
         _ => ToolResult::error(format!("Unknown tool “{name}”.")),
     }
 }
 
+/// The post-it's name after a write, which renames it when its first line changed: “Plan, now
+/// called Launch”, so the agent addresses it right from then on.
+fn renamed(turn: &Turn, before: &PostItRecord) -> String {
+    match turn.post_it(before.id).map(|record| record.name.clone()) {
+        Some(name) if name != before.name => format!("{}, now called “{name}”", before.name),
+        _ => before.name.clone(),
+    }
+}
+
 fn create(turn: &mut Turn, arguments: &Map<String, Value>, caller: Uuid, me: &str) -> ToolResult {
     let Some(agent) = turn.record(caller).cloned() else { return ToolResult::error("Only agents on the board can add post-its.") };
-    let trimmed = match BoardName::argument(arguments.get("name")) {
-        Ok(name) => name.unwrap_or_default(),
-        Err(error) => return ToolResult::error(error.to_string()),
-    };
-    let siblings = turn.post_its.iter().filter(|note| note.worktree == agent.worktree && note.organization_id() == agent.organization_id());
-    let name = PostItRecord::unique_name(if trimmed.is_empty() { "Post-it" } else { &trimmed }, siblings);
     let frame = Rect::at(turn.origin(&agent, PostItRecord::SIZE), PostItRecord::SIZE);
-    let mut record = PostItRecord { organization: agent.organization, ..PostItRecord::new(Uuid::new(), agent.worktree, name, frame) };
+    let mut record = PostItRecord { organization: agent.organization, ..PostItRecord::new(Uuid::new(), agent.worktree, "", frame) };
     if let Some(text) = arguments.get("text").and_then(Value::as_str).filter(|text| !text.is_empty()) {
         record.write(text, Some(caller), me);
     }
-    let (id, name) = (record.id, record.name.clone());
+    let id = record.id;
     turn.insert_post_it(record, None);
+    let name = turn.post_it(id).map(|record| record.name.clone()).unwrap_or_default();
     turn.made(id, caller);
     turn.connect(caller, id);
     ToolResult::text(format!("Added post-it “{name}”, connected to you."))

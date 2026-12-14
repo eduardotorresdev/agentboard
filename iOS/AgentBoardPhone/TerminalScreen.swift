@@ -269,17 +269,18 @@ struct TerminalPage: View {
                     .font(Theme.Font.body).foregroundStyle(Theme.ink)
                     .lineLimit(1...4)
                     .padding(.horizontal, 14).padding(.vertical, 10)
-                // While the agent works, the button interrupts it so it reads this now.
-                let now = !draft.isEmpty && link.workingAgents.contains(card.id)
-                Button { send(now: now) } label: {
-                    if now { Text("Send now").lineLimit(1) } else { Image(systemName: "arrow.up") }
+                // While the agent works, Send now joins Send: it interrupts; Send waits for its turn.
+                if !draft.isEmpty && link.workingAgents.contains(card.id) {
+                    Button { send(now: true) } label: { Text("Send now").lineLimit(1) }
+                        .buttonStyle(SolidButton(fill: Theme.accentSoft, text: Theme.ink))
+                        .accessibilityHint("The agent is working. Interrupts it so it reads this now.")
+                        .transition(.opacity)
                 }
+                Button { send() } label: { Image(systemName: "arrow.up") }
                     .buttonStyle(SolidButton())
                     .disabled(draft.isEmpty)
                     .opacity(draft.isEmpty ? 0.5 : 1)
-                    .accessibilityLabel(now ? "Send now" : "Send")
-                    .accessibilityHint(now ? "The agent is working. Interrupts it so it reads this now." : "")
-                    .animation(.snappy, value: now)
+                    .accessibilityLabel("Send")
             }
             .padding(6)
             .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))

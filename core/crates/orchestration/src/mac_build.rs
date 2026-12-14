@@ -2046,12 +2046,13 @@ mod tests {
         let folder = scratch("left-running");
         let late = folder.join("late");
         // The leftover closes its output, as one that outlives its build must: the build waits for the pipe.
-        let script = format!("(sleep 1; touch '{}') >/dev/null 2>&1 & echo started", late.display());
+        // Two seconds of slack: under a loaded test run the build's end can come a second late.
+        let script = format!("(sleep 2; touch '{}') >/dev/null 2>&1 & echo started", late.display());
         let spec = LaunchSpec { executable: "/bin/sh".into(), arguments: vec!["-c".into(), script], environment: HashMap::new(), directory: text(&folder) };
         let lines = std::sync::Mutex::new(Vec::new());
         assert_eq!(execute("left-running", &spec, &|line| lines.lock().unwrap().push(line)).unwrap(), 0);
         assert_eq!(*lines.lock().unwrap(), ["started"]);
-        std::thread::sleep(std::time::Duration::from_secs(3));
+        std::thread::sleep(std::time::Duration::from_secs(4));
         assert!(!late.exists(), "what the build left running went on after it");
     }
 

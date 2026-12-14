@@ -3,7 +3,7 @@ use serde_json::{json, Map, Value};
 
 use runtime::CoreBoard;
 
-use connections::{find_element, Element, ElementKind, Reply, ToolDefinition, ToolProvider, ToolResult, Uuid};
+use connections::{find_element, BoardName, Element, ElementKind, Reply, ToolDefinition, ToolProvider, ToolResult, Uuid};
 
 use crate::board_protocol::{now, only, BoardEvent};
 use crate::file_tree::FileTreeRecord;
@@ -249,12 +249,46 @@ impl<'a> ToolProvider<Turn<'a>> for ChatTools {
                 "files": {"type": "array", "items": {"type": "string"}, "description": "Absolute paths of files to send with the message."},
                 "now": {"type": "boolean", "description": "While the agents you name are busy with a task, interrupts them so they read this now instead of after it. Only when it can't wait."},
             }, "required": []}),
+        ), ToolDefinition::with_schema(
+            "chat_rename",
+            "Gives a chat card connected to you a new title, the one the user sees on the board. `chat` names the card, needed only when more than one is connected to you.",
+            json!({"type": "object", "properties": {
+                "name": {"type": "string", "description": "The new title, a few words."},
+                "chat": {"type": "string", "description": "Name or id of the chat card."},
+            }, "required": ["name"]}),
         )]
     }
 
-    fn call(&mut self, turn: &mut Turn<'a>, _name: &str, arguments: &Map<String, Value>, caller: Uuid, reply: Reply) {
-        reply.send(send(turn, arguments, caller).map_or_else(ToolResult::error, ToolResult::text))
+    fn call(&mut self, turn: &mut Turn<'a>, name: &str, arguments: &Map<String, Value>, caller: Uuid, reply: Reply) {
+        let answer = match name {
+            "chat_rename" => rename(turn, arguments, caller),
+            _ => send(turn, arguments, caller),
+        };
+        reply.send(answer.map_or_else(ToolResult::error, ToolResult::text))
     }
+}
+
+/// The chat card connected to `caller` that `chat` names, or its only one.
+fn connected_chat(turn: &mut Turn, arguments: &Map<String, Value>, caller: Uuid) -> Result<Element, String> {
+    let chats = turn.bus.peers_of_kind(caller, &chat_kind(), &turn.board);
+    let wanted = arguments.get("chat").and_then(Value::as_str).map(|chat| chat.trim_matches(is_inline_space)).filter(|chat| !chat.is_empty());
+    match (wanted, chats.as_slice()) {
+        (_, []) => Err("No chat card connected to you matches; the user connects one with a line.".to_string()),
+        (Some(wanted), _) => find_element(wanted, &chats).cloned().ok_or("No chat card connected to you matches; the user connects one with a line.".to_string()),
+        (None, [only]) => Ok(only.clone()),
+        (None, _) => {
+            let names = chats.iter().map(|chat| chat.name.as_str()).collect::<Vec<_>>().join(", ");
+            Err(format!("More than one chat is connected to you; name one with `chat`: {names}."))
+        }
+    }
+}
+
+/// `chat_rename`: the card's new title, one line of visible text.
+fn rename(turn: &mut Turn, arguments: &Map<String, Value>, caller: Uuid) -> Result<String, String> {
+    let name = arguments.get("name").and_then(Value::as_str).and_then(BoardName::clean).ok_or("`name` is empty.")?;
+    let chat = connected_chat(turn, arguments, caller)?;
+    turn.board.update_chat(chat.id, None, |record| record.name = name.clone());
+    Ok(format!("Renamed chat “{}” to “{name}”.", chat.name))
 }
 
 fn send(turn: &mut Turn, arguments: &Map<String, Value>, caller: Uuid) -> Result<String, String> {
@@ -264,17 +298,7 @@ fn send(turn: &mut Turn, arguments: &Map<String, Value>, caller: Uuid) -> Result
         return Err("`text` and `files` are empty.".to_string());
     }
     check_files(&files)?;
-    let chats = turn.bus.peers_of_kind(caller, &chat_kind(), &turn.board);
-    let wanted = arguments.get("chat").and_then(Value::as_str).map(|chat| chat.trim_matches(is_inline_space)).filter(|chat| !chat.is_empty());
-    let chat = match (wanted, chats.as_slice()) {
-        (_, []) => return Err("No chat card connected to you matches; the user connects one with a line.".to_string()),
-        (Some(wanted), _) => find_element(wanted, &chats).cloned().ok_or("No chat card connected to you matches; the user connects one with a line.")?,
-        (None, [only]) => only.clone(),
-        (None, _) => {
-            let names = chats.iter().map(|chat| chat.name.as_str()).collect::<Vec<_>>().join(", ");
-            return Err(format!("More than one chat is connected to you; name one with `chat`: {names}."));
-        }
-    };
+    let chat = connected_chat(turn, arguments, caller)?;
     let count = text.chars().count();
     if count > LIMIT {
         return Err(format!("Too long: {count} characters, at most {LIMIT}. Say less: the user reads it at a glance."));

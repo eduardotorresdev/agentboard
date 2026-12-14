@@ -1019,5 +1019,7 @@
 "Accept code from other machines" = "Aceitar código de outras máquinas";
 "Code from your other computers is built and run on this Mac, with your user's access." = "O código dos seus outros computadores é compilado e executado neste Mac, com o acesso do seu usuário.";
 "Send now" = "Enviar agora";
-"The agent is working. Interrupts it so it reads this now. Return waits for its turn to end." = "O agente está trabalhando. Interrompe para que ele leia isto agora. Return espera o turno acabar.";
-"An agent is working. Interrupts it so it reads this now. Return waits for its turn to end." = "Um agente está trabalhando. Interrompe para que ele leia isto agora. Return espera o turno acabar.";
+"The agent is working. Interrupts it so it reads this now." = "O agente está trabalhando. Interrompe para que ele leia isto agora.";
+"The agent is working: it reads this once its turn ends." = "O agente está trabalhando: ele lê isto quando o turno acabar.";
+"An agent is working. Interrupts it so it reads this now." = "Um agente está trabalhando. Interrompe para que ele leia isto agora.";
+"Chat title" = "Título do bate-papo";

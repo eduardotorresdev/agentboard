@@ -1508,10 +1508,8 @@ impl Turn<'_> {
                     self.insert_post_it(record, sender);
                 }
             }
-            BoardRequest::UpdatePostIt(Unlabelled { value: record }) => self.update_post_it(record.id, sender, |note| {
-                note.name = BoardName::clean(&record.name).unwrap_or_else(|| note.name.clone());
-                note.frame = record.frame;
-            }),
+            // Its name comes from its text: a board moves it, never renames it.
+            BoardRequest::UpdatePostIt(Unlabelled { value: record }) => self.update_post_it(record.id, sender, |note| note.frame = record.frame),
             BoardRequest::RemovePostIt(Unlabelled { value: id }) => self.remove_post_it(id, sender),
             BoardRequest::WritePostIt { id, text } => self.update_post_it(id, sender, |note| note.write(text, None, "")),
             BoardRequest::AddImage(Unlabelled { value: mut record }) => {
@@ -1807,7 +1805,8 @@ impl Turn<'_> {
     // MARK: Post-its
 
     /// Adds a post-it and saves it; boards other than `sender` hear of it.
-    pub(crate) fn insert_post_it(&mut self, record: PostItRecord, sender: Option<&CoreBoard>) {
+    pub(crate) fn insert_post_it(&mut self, mut record: PostItRecord, sender: Option<&CoreBoard>) {
+        record.name = self.post_it_name(&record);
         self.save(|database| database.save_post_it(&record));
         self.broadcast(&BoardEvent::PostItAdded(only(record.clone())), sender);
         self.post_its.push(record);
@@ -1819,12 +1818,22 @@ impl Turn<'_> {
         let Some(note) = self.board.store.post_its.iter_mut().find(|note| note.id == id) else { return };
         let before = note.clone();
         change(note);
-        if *note == before {
-            return;
+        let name = (note.text != before.text).then(|| note.clone());
+        if let Some(name) = name.map(|note| self.post_it_name(&note)) {
+            let Some(note) = self.board.store.post_its.iter_mut().find(|note| note.id == id) else { return };
+            note.name = name;
         }
+        let Some(note) = self.board.store.post_its.iter().find(|note| note.id == id).filter(|note| **note != before) else { return };
         let note = note.clone();
         self.save(|database| database.save_post_it(&note));
         self.broadcast(&BoardEvent::PostItUpdated(only(note)), sender);
+    }
+
+    /// The name `record` goes by: from its text (`PostItRecord::label`), unique among the other
+    /// post-its of its worktree.
+    fn post_it_name(&self, record: &PostItRecord) -> String {
+        let siblings = self.post_its.iter().filter(|other| other.id != record.id && other.worktree == record.worktree && other.organization_id() == record.organization_id());
+        PostItRecord::unique_name(&PostItRecord::label(&record.text), siblings)
     }
 
     pub(crate) fn remove_post_it(&mut self, id: Uuid, sender: Option<&CoreBoard>) {

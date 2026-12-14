@@ -314,26 +314,27 @@ struct AgentComposer: View {
                     .help(notice)
             }
             let off = isEmpty || blocker != nil
-            // While the agent works, the button sends now; Return still queues behind its turn.
-            let now = !off && store.workingAgents.contains(id)
-            Button { ComposerDrafts.views[id]?.submit(now: now) } label: {
-                Group {
-                    if now {
-                        Text(L("Send now")).font(Theme.Font.label).foregroundStyle(Theme.onAccent).lineLimit(1)
-                            .padding(.horizontal, 8)
-                    } else {
-                        Image(systemName: "arrow.up").font(Theme.Font.label).foregroundStyle(off ? Theme.inkMuted : Theme.onAccent)
-                            .frame(width: 24)
-                    }
+            // While the agent works, Send now joins Send: it interrupts the agent; Send waits for its turn.
+            if !off && store.workingAgents.contains(id) {
+                Button { ComposerDrafts.views[id]?.submit(now: true) } label: {
+                    Text(L("Send now")).font(Theme.Font.label).foregroundStyle(Theme.ink).lineLimit(1)
+                        .padding(.horizontal, 8).frame(height: 24)
+                        .background(Theme.accentSoft, in: RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous))
                 }
-                .frame(height: 24)
-                .background(off ? Theme.surface : Theme.accent, in: RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous))
+                .buttonStyle(.plain)
+                .help(L("The agent is working. Interrupts it so it reads this now."))
+                .padding(.bottom, 6)
+                .transition(.opacity)
+            }
+            Button { ComposerDrafts.views[id]?.submit() } label: {
+                Image(systemName: "arrow.up").font(Theme.Font.label).foregroundStyle(off ? Theme.inkMuted : Theme.onAccent)
+                    .frame(width: 24, height: 24)
+                    .background(off ? Theme.surface : Theme.accent, in: RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous))
             }
             .buttonStyle(.plain)
             .disabled(off)
-            .help(blocker ?? (now ? L("The agent is working. Interrupts it so it reads this now. Return waits for its turn to end.") : L("Sends the text to the agent as your prompt.")))
-            .accessibilityLabel(now ? L("Send now") : L("Send"))
-            .animation(.snappy, value: now)
+            .help(blocker ?? (store.workingAgents.contains(id) ? L("The agent is working: it reads this once its turn ends.") : L("Sends the text to the agent as your prompt.")))
+            .accessibilityLabel(L("Send"))
             .padding(.bottom, 6)
         }
         .frame(maxHeight: .infinity, alignment: .bottom)

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use connections::{Rect, Size, Uuid};
+use connections::{DisplayText, Rect, Size, Uuid};
 
 use crate::board_protocol::{now, rect};
 use crate::cards::{default_organization, unique_name};
@@ -12,7 +12,8 @@ use crate::cards::{default_organization, unique_name};
 pub struct PostItRecord {
     pub id: Uuid,
     pub worktree: String,
-    /// How the post-it is titled and how connected agents address it; unique in its worktree.
+    /// How connected agents address it, unique in its worktree: the start of its first line
+    /// (see `label`). A post-it has no title of its own; the card shows only its text.
     pub name: String,
     #[serde(with = "rect")]
     pub frame: Rect,
@@ -51,6 +52,19 @@ impl PostItRecord {
         self.editor_name = if editor.is_none() { String::new() } else { name.to_string() };
         self.edited = Some(now());
     }
+
+    /// What a post-it holding `text` is called: its first line with no markdown marks ahead,
+    /// cut at `LABEL_LENGTH`; “Post-it” while it holds nothing to read, or an id.
+    pub fn label(text: &str) -> String {
+        text.lines()
+            .map(|line| line.trim_start_matches(|scalar: char| scalar.is_whitespace() || "#>*-+`_[]".contains(scalar)))
+            .find_map(|line| DisplayText::clean(line, Self::LABEL_LENGTH, Self::LABEL_LENGTH * 4))
+            // An id would be read as one: an agent addresses elements by name or id.
+            .filter(|name| Uuid::parse(name).is_none())
+            .unwrap_or_else(|| "Post-it".to_string())
+    }
+
+    const LABEL_LENGTH: usize = 40;
 
     /// `base`, or `base 2`, `base 3`… whichever no post-it in `others` is called.
     pub fn unique_name<'a>(base: &str, others: impl IntoIterator<Item = &'a PostItRecord>) -> String {
