@@ -1133,8 +1133,9 @@ mod tests {
         std::os::unix::fs::symlink(root.join("elsewhere"), home.join(".swiftpm")).unwrap();
         let (data, mirror) = (root.join("data"), root.join("data/m"));
         let profile = seatbelt(&home, &data, &[&mirror], &[&mirror], None);
-        let allow = profile.lines().filter(|line| line.starts_with("(allow file-write*")).collect::<Vec<_>>().join("\n");
-        assert!(allow.contains(&format!("(subpath \"{}\")", home.join("Library/Caches").display())), "{profile}");
+        // A root is writable by being left out of the deny of every write elsewhere.
+        let writes = profile.lines().find(|line| line.starts_with("(deny file-write* (require-not")).unwrap();
+        assert!(writes.contains(&format!("(subpath \"{}\")", home.join("Library/Caches").display())), "{profile}");
         assert!(profile.contains(&format!("(literal \"{}\")", home.join("Library/Caches").display())), "{profile}");
         // The link, and roots that are not there, are named nowhere.
         for left in [".swiftpm", "Library/Preferences", "Library/org.swift.swiftpm"] {
@@ -1218,11 +1219,11 @@ mod tests {
         let kept = at(format!("(deny file-write-unlink (literal {}) (literal {}) (literal {}) (literal {}))", quoted(&slot), quoted(&derived), quoted(&caches), quoted(&out)));
         assert!(writes < kept && lines.iter().rposition(|line| line.starts_with("(allow file-write*")).unwrap() < kept, "{made}");
 
-        // The home's writable roots were made, and each is in the allows and can't be removed.
+        // The home's writable roots were made, and each is left out of the write deny and can't be removed.
         for root in ROOTS {
             assert!(home.join(root).is_dir(), "{root}");
             let literal = format!("(literal {})", quoted(&home.join(root)));
-            assert!(lines.iter().any(|line| line.starts_with("(allow file-write*") && line.contains(&format!("(subpath {})", quoted(&home.join(root))))), "{root}: {made}");
+            assert!(lines.iter().any(|line| line.starts_with("(deny file-write* (require-not") && line.contains(&format!("(subpath {})", quoted(&home.join(root))))), "{root}: {made}");
             assert!(lines.iter().any(|line| line.starts_with("(deny file-write-unlink") && line.contains(&literal)), "{root}: {made}");
         }
         // The caches made a link elsewhere: no run.
