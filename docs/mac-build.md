@@ -21,8 +21,9 @@ an earlier stage's output by id, never by rebuilding.
 
 Usual order: `test` on every change, `archive` → `sign` → `upload` → `submit` for a release.
 `build` alone is the fast "does it compile" check. Swift packages resolve inside
-`build`/`test`/`archive`, cached per slot; they are not a stage. CocoaPods do not resolve inside a
-build: a project that needs `pod install` doesn't build yet.
+`build`/`test`/`archive`, cached per slot; they are not a stage. A React Native or Expo app's
+packages, prebuild and pods run inside the same `build.run`, before `xcodebuild` (see
+"Preparation"); they are not a stage either.
 
 ## Path of a call
 
@@ -49,7 +50,7 @@ agent (host)            host core                  Mac app (board)            Ma
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `mac_build` | `action`: build, test, archive; `scheme`; `project?` or `workspace?` (path in the repo; found when only one); `destination?` (device, macos, simulator; device by default; `test` uses the hidden simulator unless macos; simulator builds for the caller's iOS simulator card, then installs and launches it there, `build` only); `configuration?` (Debug; Release for archive); `simulator?` (which connected card, when several); `app?` (the `Name.app` to take when the build leaves several) | `id`, `exit`, `diagnostics[]`, `tests[]`, `artifacts[]`, `command`, `state` |
+| `mac_build` | `action`: build, test, archive; `scheme`; `project?` or `workspace?` (path in the repo; found when only one); `destination?` (device, macos, simulator; device by default; `test` uses the hidden simulator unless macos; simulator builds for the caller's iOS simulator card, then installs and launches it there, `build` only); `configuration?` (Debug; Release for archive); `simulator?` (which connected card, when several); `app?` (the `Name.app` to take when the build leaves several); `directory?` (the app's folder in the repo, where `package.json` or the Xcode project is; the root by default) | `id`, `exit`, `diagnostics[]`, `tests[]`, `artifacts[]`, `command`, `state` |
 | `mac_sign` | `archive` (an archive id); `method`: development, ad-hoc, app-store | `id`, `exit`, `artifacts[]` (the `.ipa`) |
 | `mac_build_status` | `id?` | queue position or running, last 200 log lines |
 | `mac_build_cancel` | `id` | — |
@@ -83,8 +84,8 @@ about it:
 
 ```
 build.run     {id, remote, base, patch, state, action, scheme, project?, workspace?,
-               destination, configuration, slot, owner, device?, app?}
-              progress {"step":"sync"|"build"|"test"|"collect", "line":"…"}
+               destination, configuration, slot, owner, device?, app?, directory?}
+              progress {"step":"sync"|"deps"|"prebuild"|"pods"|"build"|"test"|"collect", "line":"…"}
               ok {exit, diagnostics:[{file,line,column,severity,message}],
                   tests:[{name,file,line,message,screenshot?}], artifacts:[{id,kind,path,size}], command,
                   warning?, log?}
@@ -104,7 +105,9 @@ build.cancel  {id}
 1. **Mirror**: `<data>/build-mirrors/<sha256(remote)>/` for `local`, `…/<sha256(remote)>-<owner>/`
    for any other owner, so two owners share no clone, slot or DerivedData. It holds a bare clone;
    each run gets a worktree `<mirror>/slots/<n>` (one per parallel slot, reused). `git fetch origin
-   <base>`, `git checkout --force --detach <base>`, `git clean -ffdx -e DerivedData`, `git apply
+   <base>`, `git checkout --force --detach <base>`, `git clean -ffdx -e DerivedData -e node_modules
+   -e Pods [-e /<directory>/ios]` (the last only while the repository tracks no file in that
+   `ios` folder, so a prebuilt one survives and a tracked one is cleaned like the rest), `git apply
    --binary`. The slot is the last build's to write, so git runs in it only while `slot/.git` is
    still the one-line `gitdir:` file naming a folder of the mirror's `worktrees/` (else the run
    fails), always with `-c core.fsmonitor= -c core.hooksPath=/dev/null` and given that folder as
@@ -112,12 +115,41 @@ build.cancel  {id}
    sync and again before the sandbox profile, the slot and `<mirror>/DerivedData/<n>`, when they
    exist, must be real folders (no link) at those exact real paths, else the run fails.
    A patch that doesn't apply ends the run with code `patch` and git's message. Nothing is retried.
-2. **Command**: built from fields only, as an argument array (no shell):
+   After the sync the real path of `<slot>/<directory>` must be a folder inside the slot's real
+   path, else `invalid`, "“directory” isn't a folder in the repository." Every command of the run
+   works in it; diagnostics stay relative to the repository root.
+2. **Preparation**, only when `<directory>/package.json` lists `react-native` or `expo` in
+   `dependencies` or `devDependencies`. Fixed argument arrays chosen from the repository's files,
+   each run under the build's own sandbox profile (they run the repository's install scripts):
+   - `deps`, in the folder of the nearest lockfile from `<directory>` up to the slot root:
+     `bun.lock`/`bun.lockb` → `bun install --frozen-lockfile`; `pnpm-lock.yaml` → `pnpm install
+     --frozen-lockfile`; `yarn.lock` → `yarn install --immutable` with a `.yarnrc.yml` beside it,
+     else `yarn install --frozen-lockfile`; `package-lock.json` → `npm ci`; none → `npm install` in
+     `<directory>`.
+   - `prebuild`, for Expo when the repository tracks no file in `<directory>/ios`: `npx expo
+     prebuild --platform ios --no-install`.
+   - `pods`, when `<directory>/ios/Podfile` exists: `pod install` in `<directory>/ios`.
+   - `deps` and `pods` are skipped while their output folder (`node_modules`, `ios/Pods`) is there
+     and their stamp (kept in `<mirror>/stamps/<slot>/`, out of the build's reach) is unchanged:
+     the lockfile (`package.json` with none) for `deps`; `Podfile`, `Podfile.lock` and the `deps`
+     stamp for `pods`. A lockfile, `package.json` or `Podfile` that is a link is not read.
+   - Every command of such a run, `xcodebuild` included, gets `CI=1`, `RCT_NO_LAUNCH_PACKAGER=1`,
+     `EXPO_NO_TELEMETRY=1` and the user's shell `PATH` (`$SHELL -l -i -c 'printf
+     "__PATH__%s__END__" "$PATH"'`, once per process, 10 seconds at most; else the core's own
+     `PATH` plus Homebrew's folders).
+   - A program not on that `PATH` ends the run with code `tools`: "Node isn't installed on this
+     Mac." (npm, npx), "CocoaPods isn't installed on this Mac.", and likewise for Bun, pnpm, Yarn.
+   - A step that exits non-zero ends the run: `exit` is its code, `command` its argument array,
+     `log` its last 60 lines.
+   - With no `workspace` or `project` named, the container is the only `.xcworkspace` in
+     `<directory>/ios`, else the rule below.
+3. **Command**: built from fields only, as an argument array (no shell):
    `xcodebuild <action> -scheme S [-project P | -workspace W] -configuration C -destination D
    -derivedDataPath <mirror>/DerivedData/<slot> -resultBundlePath <out>/result.xcresult
    [-archivePath <out>/App.xcarchive]`.
-   - `scheme`, `project` and `workspace` must match `[A-Za-z0-9 ._/-]+`; a path must stay inside
-     the slot.
+   - `scheme`, `project`, `workspace` and `directory` must match `[A-Za-z0-9 ._/-]+`; a path must
+     stay inside the slot. `project` and `workspace` are relative to `directory`; with neither
+     given, the only workspace, else the only project, in `directory` is built.
    - `destination`: device → `generic/platform=iOS`, macos → `platform=macOS`, simulator →
      `id=<device>`, the UDID of the caller's simulator card, which the app booted (the Mac core
      creates, boots and deletes no device for it; `device` is required and a UUID, `action` must be
@@ -130,9 +162,9 @@ build.cancel  {id}
    - Signing is off in this intent: `CODE_SIGNING_ALLOWED=NO` for device, macos and archive;
      ad hoc (`CODE_SIGN_IDENTITY=-`) for the simulator. No account or certificate is touched, so
      compiling and testing never wait on signing.
-3. **Run** inside the macOS sandbox, a profile of its own (`seatbelt` in `mac_build.rs`, not the
+4. **Run** inside the macOS sandbox, a profile of its own (`seatbelt` in `mac_build.rs`, not the
    agents' sandbox; see Credentials for what it denies). Each output line goes out as progress.
-4. **Collect** from `xcrun xcresulttool get --format json` on the result bundle: diagnostics, and
+5. **Collect** from `xcrun xcresulttool get --format json` on the result bundle: diagnostics, and
    for `test` each failing test (name, file, line, message; a UI test also gets the screenshot
    the xcresult attached at the failure). Paths are made relative to the repo root so the host
    maps them onto its worktree. Outputs stay in `<data>/build-outputs/<id>/` (kept 24 h; archives
@@ -168,11 +200,12 @@ archive it came from) and the Xcode version.
 
 ## Settings (Mac app)
 
-Settings → Mac build, stored in `AppDefaults`:
+Settings → Mac build, stored in a file of the app's data folder, which a build can neither read
+nor write (not in `UserDefaults`, which a build could write through the preferences daemon):
 
 | Setting | Values | Default |
 |---|---|---|
-| Accept builds from other machines | on / off | off |
+| Accept code from other machines: "Code from your other computers is built and run on this Mac, with your user's access." | on / off | off |
 | Limit | per machine / per repository | per machine |
 | Parallel builds | 1–5 per machine, or 1–3 per repository | 1 |
 | Allow signing | on / off | off |
@@ -191,8 +224,8 @@ runs more than 5 at once. `sign` refuses with "Signing is off on this Mac." unti
   sandbox profile and could write the next build's folders. A process that left the group on
   purpose is not reached.
 - Requests are accepted only from hosts of the signed-in account (the bus already authenticates
-  them) and only while the setting is on; otherwise the answer is "Builds from other machines are
-  off on this Mac."
+  them) and only while the setting is on; otherwise the answer is "This Mac doesn't accept code
+  from other machines. The user turns it on in Settings → Mac build."
 
 ## Release (host)
 
@@ -225,7 +258,9 @@ Where it lives, so no agent reads it:
   objects, slot and DerivedData) and `build-outputs/<id>`, and no mach lookup of the Keychain
   daemon (`com.apple.SecurityServer`, `com.apple.securityd`); writes only to the slot, its
   DerivedData, `build-outputs/<id>`, temp folders and what Xcode needs (`~/Library/Developer`,
-  `~/Library/Caches`, SwiftPM's folders, `~/Library/Preferences`). Inside `~/Library/Developer` it
+  `~/Library/Caches`, SwiftPM's folders, `~/Library/Preferences`) and the package managers' caches
+  a preparation writes (`~/.npm`, `~/.yarn/berry`, `~/Library/pnpm/store`, `~/.bun/install/cache`,
+  `~/.cocoapods`, `~/.expo`; the folders their programs live in stay read-only). Inside `~/Library/Developer` it
   writes no simulator device but the run's own (`CoreSimulator/Devices/<udid>`) and nothing of
   `Xcode/DerivedData` (the user's own projects) but `ModuleCache.noindex`. It can neither remove
   nor rename its slot, DerivedData or output folder (one could come back as a link the write
