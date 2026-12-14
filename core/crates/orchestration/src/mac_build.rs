@@ -85,7 +85,7 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
     let say = |step: &str, line: String| progress(IntentProgress { step: step.into(), share: None, line: Some(line) });
     say("sync", format!("Syncing {base}"));
     own_folders(&mirror, slot_number)?;
-    sync(remote, base, args.patch.as_ref().map(|patch| patch.0.as_slice()).unwrap_or_default(), &mirror, &slot, &out, args.directory.as_deref())?;
+    let ios_tracked = sync(remote, base, args.patch.as_ref().map(|patch| patch.0.as_slice()).unwrap_or_default(), &mirror, &slot, &out, args.directory.as_deref())?;
 
     let folder = app_folder(&slot, args.directory.as_deref())?;
     let device = target(args, || simulator(&mirror, slot_number))?;
@@ -132,8 +132,6 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
             })?;
             Ok((exit, tail.into_inner()))
         };
-        let inside = text(folder.strip_prefix(&real_slot).unwrap_or(Path::new("")));
-        let ios_tracked = tracked(&mirror, &slot, &ios_in(&inside));
         let stamps = mirror.join("stamps").join(slot_number.to_string());
         if let Some((exit, command, log)) = prepare(&folder, &real_slot, listed(package, "expo"), ios_tracked, &stamps, &step)? {
             return Ok(IntentResult { id: Some(id.into()), exit: Some(exit), diagnostics: Some(Vec::new()), tests: Some(Vec::new()), artifacts: Some(Vec::new()), command: Some(command), state: args.state.clone(), log: Some(log.into()), ..Default::default() });
@@ -464,9 +462,13 @@ fn own_file(path: &Path) -> Option<Vec<u8>> {
     regular(path).then(|| std::fs::read(path).ok()).flatten()
 }
 
-/// Whether `<folder>/ios` holds a file the repository tracks.
-fn tracked(mirror: &Path, slot: &Path, ios: &str) -> bool {
-    slot_git(mirror, slot, &["ls-files", "--", ios]).is_ok_and(|files| !files.is_empty())
+/// Whether `ios` counts as tracked: the base tracks a file under it (`base`, `git ls-files`), or
+/// the patch names a path under it (`patch`, `git apply --numstat -z`, whose paths are exact).
+fn ios_tracked(ios: &str, base: &str, patch: &str) -> bool {
+    let under = |path: &str| path == ios || path.strip_prefix(ios).is_some_and(|rest| rest.starts_with('/'));
+    // A record is `added\tdeleted\tpath`; a rename leaves the path empty and gives both after it.
+    let patched = patch.split('\0').map(|record| record.splitn(3, '\t').nth(2).unwrap_or(record));
+    base.lines().any(under) || patched.filter(|path| !path.is_empty()).any(under)
 }
 
 /// `ios` under a folder given relative to the repository root ("" for the root).
@@ -558,7 +560,8 @@ fn between_markers(printed: &str) -> Option<String> {
 }
 
 /// The slot checked out at `base` with `patch` applied. `directory` is the app's folder, as given.
-fn sync(remote: &str, base: &str, patch: &[u8], mirror: &Path, slot: &Path, out: &Path, directory: Option<&str>) -> Result<(), IntentError> {
+/// Whether its `ios` folder counts as tracked (`ios_tracked`).
+fn sync(remote: &str, base: &str, patch: &[u8], mirror: &Path, slot: &Path, out: &Path, directory: Option<&str>) -> Result<bool, IntentError> {
     if base.starts_with('-') {
         return Err(invalid("Invalid “base”."));
     }
@@ -576,18 +579,23 @@ fn sync(remote: &str, base: &str, patch: &[u8], mirror: &Path, slot: &Path, out:
     let inside = directory.map(|directory| Path::new(directory).components().filter_map(|part| if let std::path::Component::Normal(name) = part { Some(name.to_string_lossy()) } else { None }).collect::<Vec<_>>().join("/"));
     let ios = ios_in(&inside.unwrap_or_default());
     let anchored = format!("/{ios}");
+    let file = out.join("patch.diff");
+    if !patch.is_empty() {
+        std::fs::write(&file, patch).map_err(|error| failed(error.to_string()))?;
+    }
+    let files = slot_git(mirror, slot, &["ls-files", "--", &ios]).unwrap_or_default();
+    let named = if patch.is_empty() { String::new() } else { slot_git(mirror, slot, &["apply", "--numstat", "-z", &text(&file)]).unwrap_or_default() };
+    let tracked = ios_tracked(&ios, &files, &named);
     let mut clean = vec!["clean", "-ffdx", "-e", "DerivedData", "-e", "node_modules", "-e", "Pods"];
     // A tracked ios folder is cleaned like the rest: a file an earlier patch left there would be built.
-    if !tracked(mirror, slot, &ios) {
+    if !tracked {
         clean.extend(["-e", anchored.as_str()]);
     }
     slot_git(mirror, slot, &clean).map_err(failed)?;
     if !patch.is_empty() {
-        let file = out.join("patch.diff");
-        std::fs::write(&file, patch).map_err(|error| failed(error.to_string()))?;
         slot_git(mirror, slot, &["apply", "--binary", &text(&file)]).map_err(|message| IntentError { code: "patch".into(), message })?;
     }
-    Ok(())
+    Ok(tracked)
 }
 
 /// Git in a slot, which the last build could write to: its `.git` must still be this mirror's
@@ -1669,6 +1677,35 @@ mod tests {
         sync_to(&tracked_base, None);
         assert!(slot.join("ios/App.swift").exists() && slot.join("ios/Pods/x").exists());
         assert!(!slot.join("ios/Old.swift").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ios_counts_as_tracked_from_the_base_or_from_the_patch() {
+        let ios = "apps/mobile/ios";
+        // A file in a nested folder of it; a sibling whose name only starts the same is not in it.
+        assert!(ios_tracked(ios, "apps/mobile/ios/App/AppDelegate.swift", ""));
+        assert!(!ios_tracked(ios, "apps/mobile/ios-old/x\napps/mobile/iosfile", ""));
+        assert!(!ios_tracked(ios, "", ""));
+        // The patch's paths, a rename's included, on a base without it.
+        assert!(ios_tracked(ios, "", "3\t0\tapps/mobile/ios/Podfile\0"));
+        assert!(ios_tracked(ios, "", "0\t0\t\0apps/mobile/old\0apps/mobile/ios/App/new.swift\0"));
+        assert!(!ios_tracked(ios, "", "1\t1\tapps/mobile/package.json\0-\t-\tapps/mobile/ios.png\0"));
+    }
+
+    #[test]
+    fn a_patch_that_adds_an_ios_folder_applies_again_on_the_next_sync() {
+        let root = scratch("patch-ios");
+        let (origin, base) = origin(&root);
+        let (mirror, out) = (root.join("mirror"), root.join("out"));
+        let slot = mirror.join("slots/0");
+        std::fs::create_dir_all(&out).unwrap();
+        let patch = b"diff --git a/ios/App.swift b/ios/App.swift\nnew file mode 100644\n--- /dev/null\n+++ b/ios/App.swift\n@@ -0,0 +1 @@\n+x\n";
+        assert!(!sync(&text(&origin), &base, &[], &mirror, &slot, &out, None).unwrap());
+        assert!(sync(&text(&origin), &base, patch, &mirror, &slot, &out, None).unwrap());
+        // Counted tracked, the folder is cleaned, so the same new file applies again.
+        assert!(sync(&text(&origin), &base, patch, &mirror, &slot, &out, None).unwrap());
+        assert_eq!(std::fs::read_to_string(slot.join("ios/App.swift")).unwrap(), "x\n");
         let _ = std::fs::remove_dir_all(root);
     }
 
