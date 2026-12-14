@@ -91,18 +91,20 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
     let device = target(args, || simulator(&mirror, slot_number))?;
     let derived = mirror.join("DerivedData").join(slot_number.to_string());
     let package = own_file(&folder.join("package.json")).and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()).filter(|package| listed(package, "react-native") || listed(package, "expo"));
+    let caches = mirror.join("caches");
     let profile = if cfg!(target_os = "macos") {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-        let _ = std::fs::create_dir_all(&derived);
         // Made here, outside the sandbox, which lets a build write in them but not make their parents.
-        if package.is_some() {
-            caches(&home).iter().for_each(|cache| drop(std::fs::create_dir_all(cache)));
-        }
+        let _ = std::fs::create_dir_all(&derived);
+        let _ = std::fs::create_dir_all(&caches);
         Some(profile(&home, data, &mirror, slot_number, &out, device.as_deref())?)
     } else {
         None
     };
-    let environment = if package.is_some() { javascript_environment() } else { HashMap::new() };
+    let real_slot = slot.canonicalize().map_err(|error| failed(error.to_string()))?;
+    let pnpm = package.is_some() && dependencies(&folder, &real_slot).1[0] == "pnpm";
+    let caches = caches.canonicalize().unwrap_or(caches);
+    let environment = if package.is_some() { environment(&user_path(), std::env::var("LANG").ok().as_deref(), &caches, pnpm) } else { HashMap::new() };
     // Every command of the run, the preparation's included, runs under the build's profile: install scripts are the repository's code.
     let launch = |command: &[String], directory: &Path| {
         let mut spec = crate::sandbox::wrap(
@@ -130,7 +132,6 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
             })?;
             Ok((exit, tail.into_inner()))
         };
-        let real_slot = slot.canonicalize().map_err(|error| failed(error.to_string()))?;
         let inside = text(folder.strip_prefix(&real_slot).unwrap_or(Path::new("")));
         let ios_tracked = tracked(&mirror, &slot, &ios_in(&inside));
         let stamps = mirror.join("stamps").join(slot_number.to_string());
@@ -495,24 +496,52 @@ fn missing(program: &str) -> String {
     format!("{name} isn't installed on this Mac.")
 }
 
-/// The environment of a JavaScript app's commands: CI mode, no Metro started by the Xcode build,
-/// no telemetry, and the user's shell `PATH`, where Node and CocoaPods are usually installed.
-fn javascript_environment() -> HashMap<String, String> {
+/// The user's shell `PATH`, read once per process, where Node and CocoaPods are usually installed.
+fn user_path() -> String {
     static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let path = PATH.get_or_init(|| shell_path().unwrap_or_else(|| crate::projects::search_path(std::env::var("PATH").ok().as_deref())));
-    [("CI", "1"), ("RCT_NO_LAUNCH_PACKAGER", "1"), ("EXPO_NO_TELEMETRY", "1"), ("PATH", path.as_str())].into_iter().map(|(key, value)| (key.to_string(), value.to_string())).collect()
+    PATH.get_or_init(|| path_or_fallback(shell_path(), std::env::var("PATH").ok().as_deref())).clone()
 }
+
+/// The shell's `PATH`, else the core's own with Homebrew's folders.
+fn path_or_fallback(shell: Option<String>, own: Option<&str>) -> String {
+    shell.unwrap_or_else(|| crate::projects::search_path(own))
+}
+
+/// The environment of a prepared run's commands: CI mode, no Metro started by the Xcode build, no
+/// telemetry, `path`, a UTF-8 `LANG` when the core has none (`lang`; CocoaPods needs one), and the
+/// package managers' caches under `caches`, pnpm's store only when the lockfile chose pnpm.
+fn environment(path: &str, lang: Option<&str>, caches: &Path, pnpm: bool) -> HashMap<String, String> {
+    let mut all: HashMap<String, String> = [("CI", "1"), ("RCT_NO_LAUNCH_PACKAGER", "1"), ("EXPO_NO_TELEMETRY", "1"), ("PATH", path)].into_iter().map(|(key, value)| (key.to_string(), value.to_string())).collect();
+    if lang.is_none() {
+        all.insert("LANG".into(), "en_US.UTF-8".into());
+    }
+    let mut folders = vec![("npm_config_cache", "npm"), ("YARN_CACHE_FOLDER", "yarn"), ("YARN_GLOBAL_FOLDER", "yarn-global"), ("BUN_INSTALL_CACHE_DIR", "bun"), ("CP_HOME_DIR", "cocoapods"), ("CP_CACHE_DIR", "cocoapods-cache"), ("COREPACK_HOME", "corepack")];
+    if pnpm {
+        folders.extend([("pnpm_config_store_dir", "pnpm-store"), ("npm_config_store_dir", "pnpm-store")]);
+    }
+    all.extend(folders.into_iter().map(|(key, folder)| (key.to_string(), text(&caches.join(folder)))));
+    all
+}
+
+/// How the shell is asked for its `PATH`: login and interactive, where version managers set it.
+const SHELL_ARGUMENTS: [&str; 4] = ["-l", "-i", "-c", "printf \"__PATH__%s__END__\" \"$PATH\""];
 
 /// The `PATH` of the user's interactive login shell, given 10 seconds: its config can block.
 fn shell_path() -> Option<String> {
     use std::io::Read;
     let shell = std::env::var("SHELL").ok().filter(|shell| !shell.is_empty())?;
-    let mut child = Command::new(shell).args(["-l", "-i", "-c", "printf \"__PATH__%s__END__\" \"$PATH\""]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0).spawn().ok()?;
+    let mut child = Command::new(shell).args(SHELL_ARGUMENTS).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0).spawn().ok()?;
     let mut pipe = child.stdout.take()?;
     let (send, printed) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut read = Vec::new();
-        let _ = pipe.read_to_end(&mut read);
+        // Up to `__END__`: something the shell's config started may hold the pipe open for good.
+        let (mut read, mut chunk) = (Vec::new(), [0u8; 4096]);
+        while let Ok(count @ 1..) = pipe.read(&mut chunk) {
+            read.extend_from_slice(&chunk[..count]);
+            if String::from_utf8_lossy(&read).split_once("__PATH__").is_some_and(|(_, rest)| rest.contains("__END__")) {
+                break;
+            }
+        }
         let _ = send.send(read);
     });
     let read = printed.recv_timeout(std::time::Duration::from_secs(10));
@@ -835,33 +864,39 @@ fn relative(path: &str, slot: &Path) -> String {
     [slot, real.as_path()].iter().find_map(|root| Path::new(path).strip_prefix(root).ok()).map(text).unwrap_or_else(|| path.to_string())
 }
 
-/// The real paths of the slot and its DerivedData, which the last build could write to: each,
-/// when it exists, must be the folder itself at `canonical(mirror)/slots/<n>` (and
-/// `…/DerivedData/<n>`), not a link the profile's write allow would follow elsewhere.
-fn own_folders(mirror: &Path, slot: i64) -> Result<[PathBuf; 2], IntentError> {
+/// The real paths of the slot, its DerivedData and the mirror's caches, which the last build could
+/// write to: each, when it exists, must be the folder itself at `canonical(mirror)/slots/<n>` (and
+/// `…/DerivedData/<n>`, `…/caches`), not a link the profile's write allow would follow elsewhere.
+fn own_folders(mirror: &Path, slot: i64) -> Result<[PathBuf; 3], IntentError> {
     let real = mirror.canonicalize().unwrap_or_else(|_| mirror.to_path_buf());
-    let folders = ["slots", "DerivedData"].map(|kind| real.join(kind).join(slot.to_string()));
+    let folders = [real.join("slots").join(slot.to_string()), real.join("DerivedData").join(slot.to_string()), real.join("caches")];
     for folder in &folders {
         let fine = match std::fs::symlink_metadata(folder) {
             Err(error) => error.kind() == std::io::ErrorKind::NotFound,
             Ok(meta) => meta.is_dir() && folder.canonicalize().ok().as_ref() == Some(folder),
         };
         if !fine {
-            return Err(failed("This build slot or its DerivedData was changed: it is no longer a folder of the build's mirror."));
+            return Err(failed("This build slot, its DerivedData or its caches were changed: one is no longer a folder of the build's mirror."));
         }
     }
     Ok(folders)
 }
 
 /// The profile `run` builds on: it reads its mirror and output folder, and writes its slot,
-/// DerivedData and output folder, named by the real paths `own_folders` checked.
+/// DerivedData, caches and output folder, named by the real paths `own_folders` checked.
 fn profile(home: &Path, data: &Path, mirror: &Path, slot: i64, out: &Path, device: Option<&str>) -> Result<String, IntentError> {
-    let [slot, derived] = own_folders(mirror, slot)?;
+    let [slot, derived, caches] = own_folders(mirror, slot)?;
     // Neither can a build change: their parents are not writable to it.
     let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let (mirror, out) = (real(mirror), real(out));
-    Ok(seatbelt(home, data, &[&mirror, &out], &[&slot, &derived, &out], device))
+    // Made here, outside the sandbox: one made inside could not be allowed before it existed.
+    ROOTS.iter().for_each(|root| drop(std::fs::create_dir_all(real(home).join(root))));
+    Ok(seatbelt(home, data, &[&mirror, &out], &[&slot, &derived, &caches, &out], device))
 }
+
+/// The folders of the home Xcode and SwiftPM write: SwiftPM's package caches and clang/Swift
+/// module caches, SwiftPM's config and fingerprints, and Xcode's preferences, updated every run.
+const ROOTS: [&str; 4] = ["Library/Caches", "Library/org.swift.swiftpm", ".swiftpm", "Library/Preferences"];
 
 /// The macOS sandbox (`sandbox-exec`) a build runs in: the project's own build scripts and
 /// packages run inside it, so it reads no secrets and nothing of the data folder but `readable`
@@ -899,14 +934,11 @@ fn seatbelt(home: &Path, data: &Path, readable: &[&Path], writable: &[&Path], de
         // Simulators (CoreSimulator devices, logs), Xcode's caches and module caches, and
         // xcodebuild's records of devices and archives.
         parents[0].clone(),
-        // SwiftPM's package caches and clang/Swift module caches.
-        real(&home.join("Library/Caches")),
-        real(&home.join("Library/org.swift.swiftpm")),
-        // SwiftPM's config and fingerprints; Xcode's preferences, which it updates on every run.
-        real(&home.join(".swiftpm")),
-        real(&home.join("Library/Preferences")),
     ]);
-    allowed.extend(caches(home).iter().map(|cache| real(cache)));
+    // Only a real folder: a link there would carry the allow wherever it leads.
+    let real_home = PathBuf::from(real(home));
+    let roots: Vec<String> = ROOTS.iter().map(|root| real_home.join(root)).filter(|root| std::fs::symlink_metadata(root).is_ok_and(|meta| meta.is_dir())).map(|root| text(&root)).collect();
+    allowed.extend(roots.iter().cloned());
     format!(
         "(version 1)\n(allow default)\n(deny file-read* file-write*{})\n(allow file-read-metadata{above})\n(allow file-read*{})\n(allow file-write*{})\n(deny file-write* (require-not (require-any{})))\n(deny file-write*{})\n{own_device}(deny file-write*{})\n(allow file-write*{})\n(deny file-write-unlink{})\n(deny file-write-unlink{})\n(deny mach-lookup (global-name \"com.apple.SecurityServer\") (global-name \"com.apple.securityd\"))\n",
         subpaths(secret),
@@ -919,27 +951,9 @@ fn seatbelt(home: &Path, data: &Path, readable: &[&Path], writable: &[&Path], de
         subpaths(vec![text(&derived_data.join("ModuleCache.noindex"))]),
         // Removed or renamed, one of the build's own folders could come back as a link the allows above would follow.
         literals(own),
-        literals(parents),
+        // Removed, a root could come back as a link too.
+        literals(parents.into_iter().chain(roots).collect()),
     )
-}
-
-/// The package managers' own folders a JavaScript app's preparation writes, beyond
-/// `~/Library/Caches` (Yarn 1, pnpm's metadata, CocoaPods' pods, node-gyp, corepack).
-fn caches(home: &Path) -> [PathBuf; 6] {
-    [
-        // npm's cache, and the packages npx fetches to run `expo prebuild`.
-        home.join(".npm"),
-        // Yarn 2 and later's global cache; ~/.yarn/bin, where Yarn installs programs, stays read-only.
-        home.join(".yarn/berry"),
-        // pnpm's package store; its programs, beside it in ~/Library/pnpm, stay read-only.
-        home.join("Library/pnpm/store"),
-        // Bun's package cache; ~/.bun/bin, where bun itself lives, stays read-only.
-        home.join(".bun/install/cache"),
-        // CocoaPods' spec repositories, which `pod install` updates.
-        home.join(".cocoapods"),
-        // Expo's command line state.
-        home.join(".expo"),
-    ]
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -982,13 +996,57 @@ mod tests {
         let writes = profile.lines().find(|line| line.starts_with("(deny file-write* (require-not")).unwrap();
         assert!(writes.contains("(subpath \"/nowhere/data/build-mirrors/m/slots/0\")") && writes.contains("(subpath \"/nowhere/data/build-outputs/out\\\"x\")"), "{profile}");
         assert!(!writes.contains("/nowhere/data\"") && !writes.contains("\"/nowhere/u\""));
-        // The package managers' caches, but not the folders their programs live in.
-        for cache in ["/nowhere/u/.npm", "/nowhere/u/.yarn/berry", "/nowhere/u/Library/pnpm/store", "/nowhere/u/.bun/install/cache", "/nowhere/u/.cocoapods", "/nowhere/u/.expo"] {
-            assert!(writes.contains(&format!("(subpath \"{cache}\")")), "{cache}: {writes}");
+        // No package manager's own folder: their caches live in the mirror's, given through the environment.
+        for folder in ["/nowhere/u/.npm", "/nowhere/u/.yarn", "/nowhere/u/Library/pnpm", "/nowhere/u/.bun", "/nowhere/u/.cocoapods", "/nowhere/u/.expo"] {
+            assert!(!profile.contains(&format!("\"{folder}")), "{folder}: {profile}");
         }
-        assert!(!writes.contains("\"/nowhere/u/.bun\"") && !writes.contains("\"/nowhere/u/.yarn\"") && !writes.contains("\"/nowhere/u/Library/pnpm\""), "{writes}");
         // The Keychain answers over mach, not files: no lookup of its daemon.
         assert!(profile.contains("(deny mach-lookup (global-name \"com.apple.SecurityServer\") (global-name \"com.apple.securityd\"))"), "{profile}");
+    }
+
+    #[test]
+    fn a_home_root_that_is_a_link_is_not_writable() {
+        let root = scratch("roots");
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join("Library/Caches")).unwrap();
+        std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere"), home.join(".swiftpm")).unwrap();
+        let (data, mirror) = (root.join("data"), root.join("data/m"));
+        let profile = seatbelt(&home, &data, &[&mirror], &[&mirror], None);
+        let allow = profile.lines().filter(|line| line.starts_with("(allow file-write*")).collect::<Vec<_>>().join("\n");
+        assert!(allow.contains(&format!("(subpath \"{}\")", home.join("Library/Caches").display())), "{profile}");
+        assert!(profile.contains(&format!("(literal \"{}\")", home.join("Library/Caches").display())), "{profile}");
+        // The link, and roots that are not there, are named nowhere.
+        for left in [".swiftpm", "Library/Preferences", "Library/org.swift.swiftpm"] {
+            assert!(!profile.contains(&format!("\"{}\"", home.join(left).display())), "{left}: {profile}");
+        }
+        assert!(!profile.contains(&root.join("elsewhere").display().to_string()), "{profile}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_prepared_run_s_environment() {
+        let caches = Path::new("/m/caches");
+        let env = environment("/opt/homebrew/bin:/usr/bin", None, caches, false);
+        for (key, value) in [("CI", "1"), ("RCT_NO_LAUNCH_PACKAGER", "1"), ("EXPO_NO_TELEMETRY", "1"), ("PATH", "/opt/homebrew/bin:/usr/bin"), ("LANG", "en_US.UTF-8")] {
+            assert_eq!(env.get(key).map(String::as_str), Some(value), "{key}");
+        }
+        for key in ["npm_config_cache", "YARN_CACHE_FOLDER", "YARN_GLOBAL_FOLDER", "BUN_INSTALL_CACHE_DIR", "CP_HOME_DIR", "CP_CACHE_DIR", "COREPACK_HOME"] {
+            let value = Path::new(env.get(key).unwrap_or_else(|| panic!("no {key}")));
+            assert!(value.starts_with(caches) && value != caches, "{key}: {}", value.display());
+        }
+        assert!(!env.contains_key("pnpm_config_store_dir") && !env.contains_key("npm_config_store_dir"));
+        // The core's own LANG is kept: it is inherited, not replaced.
+        let pnpm = environment("/usr/bin", Some("pt_BR.UTF-8"), caches, true);
+        assert!(!pnpm.contains_key("LANG"));
+        for key in ["pnpm_config_store_dir", "npm_config_store_dir"] {
+            assert!(Path::new(&pnpm[key]).starts_with(caches) && Path::new(&pnpm[key]) != caches, "{key}");
+        }
+        // The shell is asked as a login, interactive one; without an answer, the core's PATH and Homebrew's.
+        assert_eq!(SHELL_ARGUMENTS, ["-l", "-i", "-c", "printf \"__PATH__%s__END__\" \"$PATH\""]);
+        assert_eq!(path_or_fallback(Some("/a".into()), Some("/usr/bin")), "/a");
+        let fallback = path_or_fallback(None, Some("/usr/bin"));
+        assert!(fallback.split(':').any(|folder| folder == "/usr/bin") && fallback.split(':').any(|folder| folder == "/opt/homebrew/bin"), "{fallback}");
     }
 
     #[test]
@@ -1026,8 +1084,8 @@ mod tests {
         let root = scratch("profile");
         let (home, data) = (root.join("home"), root.join("data"));
         let (mirror, out) = (data.join("build-mirrors/m"), data.join("build-outputs/b1"));
-        let (slot, derived) = (mirror.join("slots/0"), mirror.join("DerivedData/0"));
-        for folder in [&slot, &derived, &out] {
+        let (slot, derived, caches) = (mirror.join("slots/0"), mirror.join("DerivedData/0"), mirror.join("caches"));
+        for folder in [&slot, &derived, &caches, &out] {
             std::fs::create_dir_all(folder).unwrap();
         }
         let quoted = |path: &Path| format!("\"{}\"", path.display());
@@ -1035,11 +1093,23 @@ mod tests {
         let lines: Vec<&str> = made.lines().collect();
         let at = |rule: String| lines.iter().position(|line| *line == rule).unwrap_or_else(|| panic!("no {rule} in {made}"));
         at(format!("(allow file-read* (subpath {}) (subpath {}))", quoted(&mirror), quoted(&out)));
-        let writes = at(format!("(allow file-write* (subpath {}) (subpath {}) (subpath {}))", quoted(&slot), quoted(&derived), quoted(&out)));
+        let writes = at(format!("(allow file-write* (subpath {}) (subpath {}) (subpath {}) (subpath {}))", quoted(&slot), quoted(&derived), quoted(&caches), quoted(&out)));
         // Its own folders cannot be removed or renamed, so none comes back as a link: after every write allow.
-        let kept = at(format!("(deny file-write-unlink (literal {}) (literal {}) (literal {}))", quoted(&slot), quoted(&derived), quoted(&out)));
+        let kept = at(format!("(deny file-write-unlink (literal {}) (literal {}) (literal {}) (literal {}))", quoted(&slot), quoted(&derived), quoted(&caches), quoted(&out)));
         assert!(writes < kept && lines.iter().rposition(|line| line.starts_with("(allow file-write*")).unwrap() < kept, "{made}");
 
+        // The home's writable roots were made, and each is in the allows and can't be removed.
+        for root in ROOTS {
+            assert!(home.join(root).is_dir(), "{root}");
+            let literal = format!("(literal {})", quoted(&home.join(root)));
+            assert!(lines.iter().any(|line| line.starts_with("(allow file-write*") && line.contains(&format!("(subpath {})", quoted(&home.join(root))))), "{root}: {made}");
+            assert!(lines.iter().any(|line| line.starts_with("(deny file-write-unlink") && line.contains(&literal)), "{root}: {made}");
+        }
+        // The caches made a link elsewhere: no run.
+        std::fs::remove_dir(&caches).unwrap();
+        std::os::unix::fs::symlink(&home, &caches).unwrap();
+        assert_eq!(profile(&home, &data, &mirror, 0, &out, None).unwrap_err().code, "failed");
+        std::fs::remove_file(&caches).unwrap();
         // DerivedData made a link to the data folder, or the slot a link to an empty folder: no run.
         std::fs::remove_dir(&derived).unwrap();
         std::os::unix::fs::symlink(&data, &derived).unwrap();
@@ -1052,7 +1122,7 @@ mod tests {
         assert!(own_folders(&mirror, 0).is_err());
         // Not made yet is fine: the run makes them.
         std::fs::remove_file(&slot).unwrap();
-        assert_eq!(own_folders(&mirror, 0).unwrap(), [slot, derived]);
+        assert_eq!(own_folders(&mirror, 0).unwrap(), [slot, derived, caches]);
         let _ = std::fs::remove_dir_all(root);
     }
 
