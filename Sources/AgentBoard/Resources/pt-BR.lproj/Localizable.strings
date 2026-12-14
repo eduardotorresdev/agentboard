@@ -574,6 +574,7 @@
 /* Simulator cards */
 "Add simulator" = "Adicionar simulador";
 "An iOS Simulator device you and the connected agents can use." = "Um dispositivo do iOS Simulator que você e os agentes conectados podem usar.";
+"An iOS Simulator on this Mac. The connected agents use it only when this Mac accepts code from other machines." = "Um iOS Simulator neste Mac. Os agentes conectados só o usam quando este Mac aceita código de outras máquinas.";
 "Simulator" = "Simulador";
 "1 simulator" = "1 simulador";
 "%lld simulators" = "%lld simuladores";

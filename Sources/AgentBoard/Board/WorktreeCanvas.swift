@@ -249,7 +249,8 @@ private struct CanvasToolbar: View {
         Menu {
             Button { board.addSimulator(.ios) } label: {
                 Text(L("iOS Simulator"))
-                Text(L("An iOS Simulator device you and the connected agents can use."))
+                Text(onHost ? L("An iOS Simulator on this Mac. The connected agents use it only when this Mac accepts code from other machines.")
+                     : L("An iOS Simulator device you and the connected agents can use."))
             }
             Button { board.addSimulator(.android) } label: {
                 Text(L("Android emulator"))
