@@ -29,10 +29,11 @@ struct Machine: Sendable {
         Machine(name: name, host: id, run: run, connect: { open(id, $0) })
     }
 
-    private static func runLocally(_ executable: String, _ arguments: [String]) -> CoreClient.Ran? {
+    static func runLocally(_ executable: String, _ arguments: [String], environment: [String: String] = [:]) -> CoreClient.Ran? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
+        if !environment.isEmpty { process.environment = ProcessInfo.processInfo.environment.merging(environment) { $1 } }
         process.standardInput = FileHandle.nullDevice
         let output = Pipe(), error = Pipe()
         process.standardOutput = output

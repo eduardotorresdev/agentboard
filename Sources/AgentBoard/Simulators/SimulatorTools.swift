@@ -6,7 +6,7 @@ import Orchestration
 /// lists them to agents (`SimulatorRelay`) and hands each call to the board, which runs it here.
 @MainActor
 final class SimulatorTools {
-    private let store: SimulatorStore
+    let store: SimulatorStore
     private unowned let agents: AgentStore
 
     init(store: SimulatorStore, agents: AgentStore) {
@@ -69,7 +69,7 @@ final class SimulatorTools {
         }
     }
 
-    private struct Refusal: Error, LocalizedError {
+    struct Refusal: Error, LocalizedError {
         let text: String
         var errorDescription: String? { text }
     }
@@ -231,6 +231,34 @@ final class SimulatorTools {
         }
         let guidance = simulators.lazy.compactMap { self.store.record($0.id).flatMap(Self.guidance) }.first
         return (["Connected simulators:\n" + lines.joined(separator: "\n"), guidance].compactMap { $0 }).joined(separator: "\n\n")
+    }
+
+    /// The card a simulator build runs on (contract B4), with its booted device's UDID.
+    struct BuildCard: Sendable {
+        let id: UUID
+        let name: String
+        let udid: String
+    }
+
+    /// The caller's iOS card for `mac_build` with destination simulator, waited for until booted, so
+    /// its UDID is final.
+    func buildCard(_ name: String?, for caller: UUID) async -> Result<BuildCard, Refusal> {
+        guard !peers(of: caller).isEmpty else { return .failure(Refusal(text: "Open an iOS simulator first: simulator_open with platform ios.")) }
+        let card: SimulatorElement
+        switch resolve(name, for: caller) {
+        case .success(let found): card = found
+        case .failure(let refusal): return .failure(refusal)
+        }
+        guard store.record(card.id)?.platform == .ios else { return .failure(Refusal(text: "\(card.name) is an Android emulator; mac_build runs iOS apps.")) }
+        do {
+            try await store.ready(card.id)
+        } catch {
+            return .failure(Refusal(text: "The simulator didn't start: \(error.localizedDescription)"))
+        }
+        guard let udid = store.screens[card.id]?.address, UUID(uuidString: udid) != nil else {
+            return .failure(Refusal(text: "The simulator didn't start: it has no device."))
+        }
+        return .success(BuildCard(id: card.id, name: card.name, udid: udid))
     }
 
     /// The platform simulator_open asked for, iOS by default on this Mac's board and Android on a

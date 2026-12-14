@@ -87,6 +87,8 @@ final class SimulatorStore {
     @ObservationIgnored private var opening: [UUID: Task<Void, Error>] = [:]
     /// Each card's refs from its latest snapshot: element frames in screen units.
     @ObservationIgnored private var refs: [UUID: [String: CGRect]] = [:]
+    /// Each card's last app launched by a simulator build, kept for the app's later tools (B7).
+    @ObservationIgnored var launches: [UUID: (bundle: String, pid: Int)] = [:]
 
     private struct Board { weak var store: AgentStore? }
 
@@ -216,6 +218,7 @@ final class SimulatorStore {
         opening[id]?.cancel()
         opening[id] = nil
         refs[id] = nil
+        launches[id] = nil
         let backend = backend(record.platform)
         // An Android card or a host's card may have made a device without being opened in this run.
         if screens.removeValue(forKey: id) != nil || record.platform == .android || record.host != nil {
