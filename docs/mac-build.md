@@ -22,7 +22,7 @@ an earlier stage's output by id, never by rebuilding.
 Usual order: `test` on every change, `archive` → `sign` → `upload` → `submit` for a release.
 `build` alone is the fast "does it compile" check. Swift packages resolve inside
 `build`/`test`/`archive`, cached per slot; they are not a stage. A React Native or Expo app's
-packages, prebuild and pods run inside the same `build.run`, before `xcodebuild` (see
+packages, prebuild and pods, and a native app's pods, run inside the same `build.run`, before `xcodebuild` (see
 "Preparation"); they are not a stage either.
 
 ## Path of a call
@@ -50,7 +50,7 @@ agent (host)            host core                  Mac app (board)            Ma
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `mac_build` | `action`: build, test, archive; `scheme`; `project?` or `workspace?` (path in the repo; found when only one); `destination?` (device, macos, simulator; device by default; `test` uses the hidden simulator unless macos; simulator builds for the caller's iOS simulator card, then installs and launches it there, `build` only); `configuration?` (Debug; Release for archive); `simulator?` (which connected card, when several); `app?` (the product to take, `Name.app`; needed when the build leaves more than one); `directory?` (the app's folder in the repo, where `package.json` or the Xcode project is; the root by default) | `id`, `exit`, `diagnostics[]`, `tests[]`, `artifacts[]`, `command`, `state`, `warning?`, `log?` |
+| `mac_build` | `action`: build, test, archive; `scheme`; `project?` or `workspace?` (found when only one; relative to `directory`, the repository root when it is left out); `destination?` (device, macos, simulator; device by default; `test` uses the hidden simulator unless macos; simulator builds for the caller's iOS simulator card, then installs and launches it there, `build` only); `configuration?` (Debug; Release for archive); `simulator?` (which connected card, when several); `app?` (the product to take, `Name.app`; needed when the build leaves more than one); `directory?` (the app's folder in the repository: where `package.json` is for a React Native or Expo app, else where the Xcode project is; the root when left out) | `id`, `exit`, `diagnostics[]`, `tests[]`, `artifacts[]`, `command`, `state`, `warning?`, `log?` |
 | `mac_sign` | `archive` (an archive id); `method`: development, ad-hoc, app-store | `id`, `exit`, `artifacts[]` (the `.ipa`) |
 | `mac_build_status` | `id?` | queue position or running, last 200 log lines |
 | `mac_build_cancel` | `id` | — |
@@ -106,43 +106,61 @@ build.cancel  {id}
    for any other owner, so two owners share no clone, slot or DerivedData. It holds a bare clone;
    each run gets a worktree `<mirror>/slots/<n>` (one per parallel slot, reused). `git fetch origin
    <base>`, `git checkout --force --detach <base>`, `git clean -ffdx -e DerivedData -e node_modules
-   -e Pods [-e /<directory>/ios]` (the last only while the repository tracks no file in that
-   `ios` folder, so a prebuilt one survives and a tracked one is cleaned like the rest), `git apply
-   --binary`. The slot is the last build's to write, so git runs in it only while `slot/.git` is
+   -e Pods [-e /<directory>/ios]` (the last only while that `ios` folder is not tracked, so a
+   prebuilt one survives and a tracked one is cleaned like the rest), `git apply --binary`. `ios`
+   is tracked when the base tracks a file under it or the patch names a path under it (`git apply
+   --numstat -z`); that one value decides both the clean and whether prebuild runs. The slot is the last build's to write, so git runs in it only while `slot/.git` is
    still the one-line `gitdir:` file naming a folder of the mirror's `worktrees/` (else the run
    fails), always with `-c core.fsmonitor= -c core.hooksPath=/dev/null` and given that folder as
    `--git-dir` and the slot as `--work-tree`, so git never reads `slot/.git` itself. Before the
-   sync and again before the sandbox profile, the slot and `<mirror>/DerivedData/<n>`, when they
-   exist, must be real folders (no link) at those exact real paths, else the run fails.
+   sync and again before the sandbox profile, the slot, `<mirror>/DerivedData/<n>` and
+   `<mirror>/caches`, when they exist, must be real folders (no link) at those exact real paths, else the run fails.
    A patch that doesn't apply ends the run with code `patch` and git's message. Nothing is retried.
    After the sync the real path of `<slot>/<directory>` must be a folder inside the slot's real
    path, else `invalid`, "“directory” isn't a folder in the repository." Every command of the run
    works in it; diagnostics stay relative to the repository root.
-2. **Preparation**, only when `<directory>/package.json` lists `react-native` or `expo` in
-   `dependencies` or `devDependencies`. Fixed argument arrays chosen from the repository's files,
-   each run under the build's own sandbox profile (they run the repository's install scripts):
+2. **Preparation**, when `<directory>/package.json` lists `react-native` or `expo` in
+   `dependencies` or `devDependencies`, or, with neither, when `<directory>/Podfile` exists (a
+   native app: only the `pods` step, in `<directory>`). Fixed argument arrays chosen from the
+   repository's files, each run under the build's own sandbox profile through the same launcher
+   (they run the repository's install scripts):
    - `deps`, in the folder of the nearest lockfile from `<directory>` up to the slot root:
      `bun.lock`/`bun.lockb` → `bun install --frozen-lockfile`; `pnpm-lock.yaml` → `pnpm install
      --frozen-lockfile`; `yarn.lock` → `yarn install --immutable` with a `.yarnrc.yml` beside it,
      else `yarn install --frozen-lockfile`; `package-lock.json` → `npm ci`; none → `npm install` in
      `<directory>`.
-   - `prebuild`, for Expo when the repository tracks no file in `<directory>/ios`: `npx expo
-     prebuild --platform ios --no-install`.
-   - `pods`, when `<directory>/ios/Podfile` exists: `pod install` in `<directory>/ios`.
-   - `deps` and `pods` are skipped while their output folder (`node_modules`, `ios/Pods`) is there
-     and their stamp (kept in `<mirror>/stamps/<slot>/`, out of the build's reach) is unchanged:
-     the lockfile (`package.json` with none) for `deps`; `Podfile`, `Podfile.lock` and the `deps`
-     stamp for `pods`. A lockfile, `package.json` or `Podfile` that is a link is not read.
+   - `prebuild`, on every build of an Expo app whose `ios` is not tracked: `npx expo prebuild
+     --platform ios --no-install`. Its stamp (`app.json`, `app.config.*`, `package.json`, the
+     `deps` stamp) only chooses what comes first: when it differs from the last successful
+     prebuild's, or `ios` holds no `.xcodeproj`, `/bin/rm -rf ios` runs in `<directory>` first, a
+     sandboxed step like the others.
+   - `pods`, when `<directory>/ios/Podfile` exists (`<directory>/Podfile` for a native app): `pod
+     install` in that folder.
+   - `deps` and `pods` are skipped while their output (`node_modules`; `Pods` and a
+     `.xcworkspace` beside the Podfile) is there and their stamp (kept in `<mirror>/stamps/<slot>/`,
+     out of the build's reach) is unchanged: the command, the lockfile, `package.json` (the app's
+     and the lock folder's) and the regular files directly under `<lock folder>/patches` (at most
+     200) for `deps`; `Podfile`, `Podfile.lock` and the `deps` stamp for `pods`. A stamp is removed
+     before its step and written after it succeeded, hashed then, so the `pods` stamp holds the
+     `Podfile.lock` that `pod install` left. A sync puts a committed `Podfile.lock` back, so a stale
+     one, or none, means `pod install` runs on every build. Files are read through a handle opened
+     with `O_NOFOLLOW` that must be a regular file, at most 64 MB each; a link, a file over the cap
+     or more than 200 patches makes the step run.
    - Every command of such a run, `xcodebuild` included, gets `CI=1`, `RCT_NO_LAUNCH_PACKAGER=1`,
-     `EXPO_NO_TELEMETRY=1` and the user's shell `PATH` (`$SHELL -l -i -c 'printf
-     "__PATH__%s__END__" "$PATH"'`, once per process, 10 seconds at most; else the core's own
-     `PATH` plus Homebrew's folders).
+     `EXPO_NO_TELEMETRY=1`, `LANG=en_US.UTF-8` when the core has no `LANG`, and the user's shell
+     `PATH` (`$SHELL -l -i -c 'printf "__PATH__%s__END__" "$PATH"'`, once per process, 10 seconds
+     at most, read up to `__END__`; else the core's own `PATH` plus Homebrew's folders).
+   - The package managers' caches live in `<mirror>/caches`, made by the core and checked like the
+     slot (a real folder at its canonical place), through the environment: `npm_config_cache`,
+     `YARN_CACHE_FOLDER`, `YARN_GLOBAL_FOLDER`, `BUN_INSTALL_CACHE_DIR`, `CP_HOME_DIR`,
+     `CP_CACHE_DIR`, `COREPACK_HOME`, and, when the lockfile chose pnpm, `pnpm_config_store_dir` and
+     `npm_config_store_dir`, each a subfolder of it. Nothing prunes it.
    - A program not on that `PATH` ends the run with code `tools`: "Node isn't installed on this
      Mac." (npm, npx), "CocoaPods isn't installed on this Mac.", and likewise for Bun, pnpm, Yarn.
    - A step that exits non-zero ends the run: `exit` is its code, `command` its argument array,
      `log` its last 60 lines.
    - With no `workspace` or `project` named, the container is the only `.xcworkspace` in
-     `<directory>/ios`, else the rule below.
+     `<directory>/ios` for a JavaScript app, else the rule below.
 3. **Command**: built from fields only, as an argument array (no shell):
    `xcodebuild <action> -scheme S [-project P | -workspace W] -configuration C -destination D
    -derivedDataPath <mirror>/DerivedData/<slot> -resultBundlePath <out>/result.xcresult
@@ -222,7 +240,9 @@ runs more than 5 at once. `sign` refuses with "Signing is off on this Mac." unti
   while its limit (machine or repository, by `remote`) is full. Slots map 1:1 to mirror
   worktrees, so two parallel runs of one repo never share a folder, DerivedData or simulator.
   `sign` has its own lane of one.
-- Cancel kills the process group; a call whose agent goes away is cancelled.
+- Cancel kills the process group; a call whose agent goes away is cancelled. A build's id is
+  registered for its whole run: a cancel arriving between two of its processes marks it, no later
+  process starts, and the answer is `cancelled`.
 - A build that ends takes its process group with it: what it left running would keep its
   sandbox profile and could write the next build's folders. A process that left the group on
   purpose is not reached.
@@ -260,14 +280,15 @@ Where it lives, so no agent reads it:
   vault and tools keys, the database, other builds) except the build's own mirror (its git
   objects, slot and DerivedData) and `build-outputs/<id>`, and no mach lookup of the Keychain
   daemon (`com.apple.SecurityServer`, `com.apple.securityd`); writes only to the slot, its
-  DerivedData, `build-outputs/<id>`, temp folders and what Xcode needs (`~/Library/Developer`,
-  `~/Library/Caches`, SwiftPM's folders, `~/Library/Preferences`) and the package managers' caches
-  a preparation writes (`~/.npm`, `~/.yarn/berry`, `~/Library/pnpm/store`, `~/.bun/install/cache`,
-  `~/.cocoapods`, `~/.expo`; the folders their programs live in stay read-only). Inside `~/Library/Developer` it
+  DerivedData, the mirror's `caches` (where a preparation's package managers keep theirs; no
+  package manager's own folder in the home, nor `~/.expo`, is writable), `build-outputs/<id>`, temp
+  folders and what Xcode needs (`~/Library/Developer`, and `~/Library/Caches`, SwiftPM's folders and
+  `~/Library/Preferences`, each made when absent and writable only while it is a real folder, named
+  by the real home). Inside `~/Library/Developer` it
   writes no simulator device but the run's own (`CoreSimulator/Devices/<udid>`) and nothing of
   `Xcode/DerivedData` (the user's own projects) but `ModuleCache.noindex`. It can neither remove
-  nor rename its slot, DerivedData or output folder (one could come back as a link the write
-  allows would follow) nor `~/Library/Developer`, its `Xcode` or its `CoreSimulator` (moved, they
+  nor rename its slot, DerivedData, caches, output folder or those home folders (one could come
+  back as a link the write allows would follow) nor `~/Library/Developer`, its `Xcode` or its `CoreSimulator` (moved, they
   would take the denied folders along). `build.sign` runs unsandboxed:
   it needs the key, which it hands to `xcodebuild` only as a 0600 file in a 0700 folder under
   `<data folder>/secrets/tmp/`, removed when the call ends.

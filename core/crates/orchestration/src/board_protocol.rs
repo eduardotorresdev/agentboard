@@ -367,8 +367,8 @@ pub struct IntentArgs {
     /// mirror, slot or DerivedData.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
-    /// `build.run`: the app's folder inside the repository (where `package.json` or the Xcode
-    /// project is), the root when left out.
+    /// `build.run`: the app's folder in the repository: where `package.json` is for a React Native
+    /// or Expo app, else where the Xcode project is; the root when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory: Option<String>,
     /// `build.sign` on the Mac: the App Store Connect key the app read from its Keychain; only the
