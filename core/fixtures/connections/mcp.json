@@ -175,6 +175,10 @@
                     "description" : "What to tell them. Self-contained: they don't see your conversation.",
                     "type" : "string"
                   },
+                  "now" : {
+                    "description" : "While they are busy with a task, interrupts them so they read this now instead of after it. Only when it can't wait.",
+                    "type" : "boolean"
+                  },
                   "to" : {
                     "description" : "Name or id of the connected agent, as list_peers shows it.",
                     "type" : "string"
