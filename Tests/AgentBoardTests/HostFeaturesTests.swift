@@ -528,16 +528,28 @@ private func dial(_ port: UInt16) throws -> Int32 {
     try #require(connection(to: port))
 }
 
-/// A connection to a port of this Mac's loopback; nil when nothing listens there.
-private func connection(to port: UInt16) -> Int32? {
-    let fd = socket(AF_INET, SOCK_STREAM, 0)
-    var address = sockaddr_in()
-    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-    address.sin_family = sa_family_t(AF_INET)
-    address.sin_port = port.bigEndian
-    address.sin_addr.s_addr = inet_addr("127.0.0.1")
-    let connected = withUnsafePointer(to: &address) {
-        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0 }
+/// A connection to a port of this Mac's loopback, 127.0.0.1 or [::1]; nil when nothing listens there.
+private func connection(to port: UInt16, ipv6: Bool = false) -> Int32? {
+    let fd = socket(ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0)
+    let connected: Bool
+    if ipv6 {
+        var address = sockaddr_in6()
+        address.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        address.sin6_family = sa_family_t(AF_INET6)
+        address.sin6_port = port.bigEndian
+        address.sin6_addr = in6addr_loopback
+        connected = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size)) == 0 }
+        }
+    } else {
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = port.bigEndian
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        connected = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0 }
+        }
     }
     guard connected else {
         close(fd)
@@ -677,6 +689,28 @@ private func pass(_ proxy: HostProxy, host: UUID = builder) -> String {
     defer { close(anew) }
     send(anew, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
     #expect(answer(anew)?.body == "port 3000: GET / HTTP/1.1")
+}
+
+/// A simulator's forward (B9) listens on both loopback addresses of one port and pipes each to the
+/// host; the port answers while held, can't be taken twice, and is free once stopped.
+@Test func aSimulatorForwardListensOnBothLoopbacksAndPipesThemToTheHost() throws {
+    let host = Loopback()
+    let open = host.open
+    let port = try #require((41_000..<42_000).shuffled().first { !HostProxy.answers($0) })
+    let stop = try #require(HostProxy.relay(port) { open(builder, port) })
+    #expect(HostProxy.answers(port))
+    #expect(HostProxy.relay(port) { nil } == nil)
+    for ipv6 in [false, true] {
+        let client = try #require(connection(to: port, ipv6: ipv6))
+        defer { close(client) }
+        send(client, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        #expect(answer(client)?.body == "port \(port): GET / HTTP/1.1", "ipv6: \(ipv6)")
+    }
+    // The probe above was a connection too: at least the two clients, all to the host's port.
+    #expect(host.opened.count >= 2 && host.opened.allSatisfy { $0 == "0B6F:\(port)" })
+    stop()
+    #expect(!HostProxy.answers(port))
+    #expect(connection(to: port) == nil && connection(to: port, ipv6: true) == nil)
 }
 
 @Test func aCallToAHostIsWaitedForByWhatItSendsAndNoLonger() async {

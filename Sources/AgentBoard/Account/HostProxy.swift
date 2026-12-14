@@ -317,7 +317,7 @@ final class HostProxy: @unchecked Sendable {
             guard fd >= 0 else { return nil }
             // A fixed port binds again right after a forward ends; never SO_REUSEPORT, which would share it with another program.
             var on: Int32 = 1
-            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, socklen_t(MemoryLayout<Int32>.size))
+            if port != 0 { setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, socklen_t(MemoryLayout<Int32>.size)) }
             var bound = sockaddr_storage()
             var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
             let listening = withUnsafeMutablePointer(to: &bound) {
