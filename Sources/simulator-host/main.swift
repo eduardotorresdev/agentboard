@@ -700,13 +700,29 @@ final class Host {
             throw Failure(message: "No iOS device type is installed.", code: "noRuntime")
         }
         let udid: String
+        var created: String?
         switch catalog.pick(udid: params["udid"] as? String, create: params["create"] as? String, kind: kind, runtime: runtime, taken: taken) {
         case .existing(let found): udid = found
         case .create(let name):
             udid = try simctl(["create", name, kind.identifier, runtime.identifier]).trimmingCharacters(in: .whitespacesAndNewlines)
-            catalog = try Catalog.read()
+            created = udid
         }
         guard !udid.isEmpty else { throw Failure(message: "Couldn't find or create a device.") }
+        do {
+            if created != nil { catalog = try Catalog.read() }
+            return try boot(card, udid: udid, catalog: catalog, taken: taken, kit: kit)
+        } catch {
+            // A device made for this open and left half started goes, by its UDID.
+            if let created, UUID(uuidString: created) != nil {
+                _ = try? simctl(["shutdown", created])
+                _ = try? simctl(["delete", created])
+            }
+            throw error
+        }
+    }
+
+    /// Boots the picked device headless and shows its screen on the card.
+    private func boot(_ card: String, udid: String, catalog: Catalog, taken: Set<String>, kit: Frameworks) throws -> [String: Any] {
         guard !taken.contains(udid) else { throw Failure(message: "That device is already on another card.") }
         let wasBooted = catalog.devices.first { $0.udid == udid }?.state == "Booted"
         // Boots headless if needed and returns once the system has finished starting.

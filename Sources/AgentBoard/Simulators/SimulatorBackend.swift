@@ -93,7 +93,11 @@ final class IOSSimulators: SimulatorBackend {
     func close(_ record: SimulatorRecord, deleting: Bool) async {
         cards.remove(record.id)
         var params = ["card": record.id.uuidString]
-        if let udid = Self.deletion(record, deleting: deleting) { params["delete"] = udid }
+        if let udid = Self.deletion(record, deleting: deleting) {
+            params["delete"] = udid
+            // A device to delete must not stay behind because the sidecar had failed.
+            if case .failed = host.state { host.retry() }
+        }
         _ = try? await host.request("close", params)
     }
 
