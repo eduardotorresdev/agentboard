@@ -54,13 +54,7 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
     sync(remote, base, args.patch.as_ref().map(|patch| patch.0.as_slice()).unwrap_or_default(), &mirror, &slot, &out, args.directory.as_deref())?;
 
     let folder = app_folder(&slot, args.directory.as_deref())?;
-    // A simulator build goes to the card's device, which the app booted: none is made or booted here.
-    let device = match args.destination.as_deref() {
-        Some("simulator") => args.device.clone(),
-        Some("macos") => None,
-        _ if args.action.as_deref() == Some("test") => Some(simulator(&mirror, slot_number)?),
-        _ => None,
-    };
+    let device = target(args, || simulator(&mirror, slot_number))?;
     let derived = mirror.join("DerivedData").join(slot_number.to_string());
     let package = own_file(&folder.join("package.json")).and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()).filter(|package| listed(package, "react-native") || listed(package, "expo"));
     let profile = if cfg!(target_os = "macos") {
@@ -70,8 +64,7 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
         if package.is_some() {
             caches(&home).iter().for_each(|cache| drop(std::fs::create_dir_all(cache)));
         }
-        // CoreSimulator names a device's folder by its uppercase UDID, and the sandbox matches paths as written.
-        Some(profile(&home, data, &mirror, slot_number, &out, device.as_deref().map(str::to_uppercase).as_deref())?)
+        Some(profile(&home, data, &mirror, slot_number, &out, device.as_deref())?)
     } else {
         None
     };
@@ -560,6 +553,17 @@ fn linked(mirror: &Path, slot: &Path) -> Result<PathBuf, String> {
     folder.filter(|folder| worktrees.is_some() && folder.parent() == worktrees.as_deref()).ok_or_else(|| "This build slot's .git was changed: it no longer names the build's mirror.".into())
 }
 
+/// The device a build runs for: the card's for a simulator build, which the app booted (none is
+/// made or booted here); none for macOS; `hidden`, the slot's own simulator, for an iOS test.
+fn target(args: &IntentArgs, hidden: impl FnOnce() -> Result<String, IntentError>) -> Result<Option<String>, IntentError> {
+    Ok(match args.destination.as_deref() {
+        Some("simulator") => args.device.clone(),
+        Some("macos") => None,
+        _ if args.action.as_deref() == Some("test") => Some(hidden()?),
+        _ => None,
+    })
+}
+
 /// The hidden simulator of `mirror`'s `slot`, made once on the newest iOS runtime.
 fn simulator(mirror: &Path, slot: i64) -> Result<String, IntentError> {
     let name = test_device_name(mirror, slot);
@@ -835,7 +839,8 @@ fn seatbelt(home: &Path, data: &Path, readable: &[&Path], writable: &[&Path], de
     // Moved away, a parent of those two would take its denied folder along, writable under the new name.
     let parents: Vec<String> = ["Library/Developer", "Library/Developer/Xcode", "Library/Developer/CoreSimulator"].iter().map(|path| real(&home.join(path))).collect();
     // Another simulator's device or the user's own projects' DerivedData would be another app's code.
-    let own_device = device.map(|udid| format!("(allow file-write*{})\n", subpaths(vec![text(&devices.join(udid))]))).unwrap_or_default();
+    // CoreSimulator names a device's folder by its uppercase UDID, and the sandbox matches paths as written.
+    let own_device = device.map(|udid| format!("(allow file-write*{})\n", subpaths(vec![text(&devices.join(udid.to_uppercase()))]))).unwrap_or_default();
     let mut allowed = own.clone();
     allowed.extend([
         // Temporary files: the compiler, linker and xcodebuild's own.
@@ -942,7 +947,7 @@ mod tests {
     fn mac_build_seatbelt_keeps_other_simulators_and_derived_data() {
         let home = Path::new("/nowhere/u");
         let (data, mirror, out) = (Path::new("/nowhere/data"), Path::new("/nowhere/data/m"), Path::new("/nowhere/data/o"));
-        let profile = seatbelt(home, data, &[mirror, out], &[mirror, out], Some("8E2C1A40-5B7D-4C3E-9F10-2A6B7C8D9E0F"));
+        let profile = seatbelt(home, data, &[mirror, out], &[mirror, out], Some("8e2c1a40-5b7d-4c3e-9f10-2a6b7c8d9e0f"));
         let lines: Vec<&str> = profile.lines().collect();
         let at = |rule: &str| lines.iter().position(|line| *line == rule).unwrap_or_else(|| panic!("no {rule} in {profile}"));
         let general = lines.iter().position(|line| line.starts_with("(deny file-write* (require-not")).unwrap();
@@ -1134,6 +1139,12 @@ mod tests {
         assert_eq!(to, "id=8E2C1A40-5B7D-4C3E-9F10-2A6B7C8D9E0F");
         let build = command(&simulator, Some(("-workspace", "ios/App.xcworkspace")), &to, derived, out);
         assert_eq!(build.join(" "), "xcodebuild build -scheme App -workspace ios/App.xcworkspace -configuration Debug -destination id=8E2C1A40-5B7D-4C3E-9F10-2A6B7C8D9E0F -derivedDataPath /d -resultBundlePath /o/result.xcresult -IDEPackageSupportDisableManifestSandbox=YES OTHER_SWIFT_FLAGS=$(inherited) -disable-sandbox CODE_SIGN_IDENTITY=-");
+        // The line `run` takes its device from: the card's, none for macOS, the hidden one only for a test.
+        let never = || -> Result<String, IntentError> { panic!("no hidden simulator here") };
+        assert_eq!(target(&simulator, never).unwrap().as_deref(), Some(device));
+        assert_eq!(target(&IntentArgs { destination: Some("macos".into()), ..args("test") }, never).unwrap(), None);
+        assert_eq!(target(&args("build"), never).unwrap(), None);
+        assert_eq!(target(&args("test"), || Ok("HIDDEN".into())).unwrap().as_deref(), Some("HIDDEN"));
         assert_eq!(destination(None, None), "generic/platform=iOS");
         assert_eq!(destination(Some("device"), None), "generic/platform=iOS");
         assert_eq!(destination(Some("macos"), Some(device)), "platform=macOS");
