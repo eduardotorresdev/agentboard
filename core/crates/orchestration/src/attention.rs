@@ -137,6 +137,7 @@ impl Turn<'_> {
         let last_request = |hook: &AgentHook| hook.transcript_path.as_deref().and_then(|path| TranscriptContext::last_request(Path::new(path)));
         match hook.hook_event_name.as_str() {
             "Stop" => {
+                self.set_working(id, false);
                 // Its turn is over: whatever it didn't answer in a chat, it won't now.
                 self.set_typing(|typing| typing.retain(|entry| entry.agent != id));
                 let context = hook.last_assistant_message.as_deref().and_then(TranscriptContext::trimmed).or_else(|| last_request(&hook));
@@ -146,7 +147,10 @@ impl Turn<'_> {
                 let reason = hook.message.clone().map_or(Reason::Waiting {}, |message| Reason::Said(only(message)));
                 self.request_attention(id, reason, last_request(&hook), None);
             }
-            "UserPromptSubmit" => self.dismiss_attention(id),
+            "UserPromptSubmit" => {
+                self.set_working(id, true);
+                self.dismiss_attention(id);
+            }
             _ => {}
         }
     }

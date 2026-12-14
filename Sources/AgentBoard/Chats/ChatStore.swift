@@ -75,7 +75,7 @@ final class ChatStore {
     /// core gives it to the agents it names with `@`, else to every agent joined to the card.
     /// `replyingTo`, an agent's message, sends it to that message's author alone. Why not, when it
     /// can't go.
-    func send(_ text: String, files: [String] = [], from chat: UUID, replyingTo answered: ChatMessage? = nil) -> String? {
+    func send(_ text: String, files: [String] = [], from chat: UUID, replyingTo answered: ChatMessage? = nil, now: Bool = false) -> String? {
         guard let store = agentStore(of: chat), record(chat) != nil else { return L("The chat isn't on the board.") }
         guard store.chats?.contains(where: { $0.id == chat }) == true else {
             return L("The running core is older than this board; reopen the app to send from here.")
@@ -88,7 +88,7 @@ final class ChatStore {
         let blockers = to.compactMap { store.promptBlocker($0.id) }
         if blockers.count == to.count, let blocker = blockers.first { return blocker }
         store.send(.sendChat(chat: chat, agent: answered?.agent ?? first.id, text: text, files: files.isEmpty ? nil : files, group: true,
-                             replyTo: answered?.id))
+                             replyTo: answered?.id, now: now ? true : nil))
         return nil
     }
 

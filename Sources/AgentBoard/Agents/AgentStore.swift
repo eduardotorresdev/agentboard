@@ -82,6 +82,8 @@ final class AgentStore {
     static let echoLinger: TimeInterval = 8
     /// Messages held behind the text the user typed in an agent's terminal, by agent.
     var heldMessages: [UUID: Int] = [:]
+    /// Agents in the middle of a turn: what is sent to them waits for it unless sent now.
+    var workingAgents: Set<UUID> = []
     /// Why the core gave a composer prompt back, by agent: shown in its composer.
     var composerNotices: [UUID: String] = [:]
     /// Files being sent to the host from an agent's composer or terminal, by agent: shown under its composer.
@@ -609,6 +611,8 @@ final class AgentStore {
             settleDecisions()
         case .held(let id, let count):
             heldMessages[id] = count == 0 ? nil : count
+        case .working(let id, let working):
+            if working { workingAgents.insert(id) } else { workingAgents.remove(id) }
         case .elements:
             break  // This board runs its own; the event is for boards that can't (a phone).
         case .promptReturned(let id, let text, let reason):

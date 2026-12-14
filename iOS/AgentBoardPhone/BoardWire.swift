@@ -368,6 +368,8 @@ enum BoardUpdate: Decodable {
     case progress(id: UUID, progress: CreateProgress)
     /// How many messages wait for the user to finish the line typed in agent `id`'s terminal.
     case held(id: UUID, count: Int)
+    /// Agent `id` took a prompt (`working`) or ended its turn.
+    case working(id: UUID, working: Bool)
     /// A composer prompt agent `id` couldn't take: back to the composer with why.
     case promptReturned(id: UUID, text: String, reason: String)
 }
@@ -412,14 +414,20 @@ enum BoardSay {
     /// The user rewrote the post-it's text (`BoardRequest.writePostIt`).
     static func writePostIt(_ id: UUID, _ text: String) -> Data { json(["writePostIt": ["id": id.uuidString, "text": text]]) }
 
-    static func prompt(_ id: UUID, _ text: String) -> Data { json(["prompt": ["id": id.uuidString, "text": text]]) }
+    /// `now`, while the agent works: the core interrupts it first so it reads this now.
+    static func prompt(_ id: UUID, _ text: String, now: Bool = false) -> Data {
+        var said: [String: Any] = ["id": id.uuidString, "text": text]
+        if now { said["now"] = true }
+        return json(["prompt": said])
+    }
 
     /// The user's message to `agent` in a chat card: the core keeps it and types it into the agent's terminal.
     /// `files` are paths on the host the attachments were copied to. As a group, the core sends
     /// it to the agents it names with `@`, else to every agent joined to the card (`agent` is for
     /// a core from before groups). `replyTo`, an agent's message, sends it to that message's author alone.
-    static func sendChat(_ chat: UUID, to agent: UUID, _ text: String, files: [String] = [], replyTo: UUID? = nil) -> Data {
+    static func sendChat(_ chat: UUID, to agent: UUID, _ text: String, files: [String] = [], replyTo: UUID? = nil, now: Bool = false) -> Data {
         var said: [String: Any] = ["chat": chat.uuidString, "agent": agent.uuidString, "text": text, "group": true]
+        if now { said["now"] = true }
         if !files.isEmpty { said["files"] = files }
         if let replyTo { said["replyTo"] = replyTo.uuidString }
         return json(["sendChat": said])

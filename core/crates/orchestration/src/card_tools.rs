@@ -156,7 +156,7 @@ fn answer(turn: &mut Turn, name: &str, arguments: &Map<String, Value>, caller: U
             }
             let clear = name == "agent_clear";
             let command = context_command(&provider, clear);
-            turn.board.prompt(id, command);
+            turn.board.prompt(id, command, false);
             if clear {
                 // The chat cards' tabs with this agent start over with it.
                 turn.board.clear_chats(id, None);

@@ -204,7 +204,7 @@ fn requests_encode_as_swift_does() {
     assert_eq!(requests[at("setSketch")], BoardRequest::SetSketch(only(sketch())));
     assert_eq!(requests[at("addChat")], BoardRequest::AddChat(only(chat())));
     assert_eq!(requests[at("removeChat")], BoardRequest::RemoveChat(only(id(4))));
-    assert_eq!(requests[at("sendChat")], BoardRequest::SendChat { chat: id(4), agent: id(1), text: "run the tests".into(), files: vec!["/tmp/log.txt".into()], group: true, reply_to: Some(id(5)) });
+    assert_eq!(requests[at("sendChat")], BoardRequest::SendChat { chat: id(4), agent: id(1), text: "run the tests".into(), files: vec!["/tmp/log.txt".into()], group: true, reply_to: Some(id(5)), now: false });
     assert_eq!(requests[at("clearChat")], BoardRequest::ClearChat { chat: id(4), agent: id(1) });
     assert_eq!(requests[at("importChats")], BoardRequest::ImportChats { chats: vec![chat()], messages: vec![chat_message()] });
     assert_eq!(requests[at("addEventSource")], BoardRequest::AddEventSource(only(bare_event_source())));

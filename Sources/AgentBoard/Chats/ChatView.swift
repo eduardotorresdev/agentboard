@@ -166,15 +166,27 @@ struct ChatView: View {
                     .accessibilityLabel(L("Attach"))
                 ChatField(text: $draft, query: $query, placeholder: group ? L("Message everyone, or @ to name one") : L("Message"),
                           tags: group ? agents.map { ChatTag(name: $0.name, provider: $0.providerID) } : [],
-                          submit: send, paste: { add($0, for: agent) }, focus: focus, pick: $pick)
+                          submit: { send() }, paste: { add($0, for: agent) }, focus: focus, pick: $pick)
                     .padding(.horizontal, 12).padding(.vertical, 8)
                     .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
                     .onChange(of: draft) { notice = nil }
                 let empty = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attached.isEmpty
-                Button { send() } label: { Round(symbol: "arrow.up", on: !empty) }
+                // While an agent it reaches works, the button sends now; Return still waits for its turn.
+                let now = !empty && agents.contains { chats.agentStore(of: id)?.workingAgents.contains($0.id) == true }
+                Button { send(now: now) } label: {
+                    if now {
+                        Text(L("Send now")).font(Theme.Font.label).foregroundStyle(Theme.onAccent).lineLimit(1)
+                            .padding(.horizontal, 14).frame(height: 34)
+                            .background(Theme.accent, in: Capsule())
+                    } else {
+                        Round(symbol: "arrow.up", on: !empty)
+                    }
+                }
                     .buttonStyle(.plain).disabled(empty)
-                    .help(L("Sends the message to the agent (↩). Shift-Return breaks the line."))
-                    .accessibilityLabel(L("Send"))
+                    .help(now ? L("An agent is working. Interrupts it so it reads this now. Return waits for its turn to end.")
+                              : L("Sends the message to the agent (↩). Shift-Return breaks the line."))
+                    .accessibilityLabel(now ? L("Send now") : L("Send"))
+                    .animation(.snappy, value: now)
             }
         }
         .padding(10)
@@ -253,11 +265,11 @@ struct ChatView: View {
         }
     }
 
-    private func send() {
+    private func send(now: Bool = false) {
         let typed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !typed.isEmpty || !attached.isEmpty else { return }
         let quoted = replying.map { ChatQuote.split($0.text).body }
-        if let reason = chats.send(quoted.map { ChatQuote.compose(typed, quoting: $0) } ?? typed, files: attached, from: id, replyingTo: replying) {
+        if let reason = chats.send(quoted.map { ChatQuote.compose(typed, quoting: $0) } ?? typed, files: attached, from: id, replyingTo: replying, now: now) {
             return notice = reason
         }
         draft = ""

@@ -37,7 +37,20 @@ pub trait AgentProvider: Send + Sync {
     fn environment(&self, base: HashMap<String, String>) -> HashMap<String, String> {
         base
     }
+    /// How a message reaches the agent now while it works, in its program's own keys.
+    fn interrupt(&self) -> Interrupt;
 }
+
+/// Keys that make a working agent read a message now instead of after its turn, each pressed
+/// in turn with a pause the program needs to take it: `before` ahead of the message, `after`
+/// once it is submitted (for a program that holds a message typed mid-turn and sends it at a key).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Interrupt {
+    pub before: &'static [&'static [u8]],
+    pub after: &'static [&'static [u8]],
+}
+
+const ESCAPE: &[u8] = b"\x1b";
 
 /// Where an agent reaches the board's tools: an MCP server over HTTP, and the token that
 /// identifies this agent to it.
@@ -132,6 +145,12 @@ impl AgentProvider for ClaudeCode {
     }
     fn subtitle(&self) -> &'static str {
         "Anthropic's Claude Code"
+    }
+    /// Ctrl-B moves what runs (a command, a subagent) to the background, so it survives;
+    /// Escape then stops the turn, thinking included. Before the message: Escape does nothing
+    /// while a message waits in Claude Code's queue.
+    fn interrupt(&self) -> Interrupt {
+        Interrupt { before: &[b"\x02", ESCAPE], after: &[] }
     }
     fn executable(&self) -> &'static str {
         "claude"
@@ -278,6 +297,11 @@ impl AgentProvider for Codex {
     fn title(&self) -> &'static str {
         "Codex"
     }
+    /// A message submitted mid-turn waits for the next tool call; Escape then interrupts and
+    /// sends it at once (Codex's own hint). Codex has no key to background a running command.
+    fn interrupt(&self) -> Interrupt {
+        Interrupt { before: &[], after: &[ESCAPE] }
+    }
     fn subtitle(&self) -> &'static str {
         "OpenAI's Codex CLI"
     }
@@ -354,6 +378,12 @@ impl AgentProvider for Antigravity {
     }
     fn title(&self) -> &'static str {
         "Antigravity"
+    }
+    /// As Claude Code: Ctrl-B sends a running shell command to the background, so it survives
+    /// (agy's own hint); Escape then cancels the turn ("esc to cancel"). A message typed
+    /// meanwhile would only queue.
+    fn interrupt(&self) -> Interrupt {
+        Interrupt { before: &[b"\x02", ESCAPE], after: &[] }
     }
     fn subtitle(&self) -> &'static str {
         "Google's Antigravity CLI"
@@ -432,6 +462,12 @@ impl AgentProvider for Copilot {
     }
     fn title(&self) -> &'static str {
         "Copilot"
+    }
+    /// Ctrl-X then B promotes the running task or shell command to the background, so it
+    /// survives; one Ctrl-C then cancels the operation while nothing is queued (its Escape needs
+    /// two presses within half a second and first drops a queued prompt).
+    fn interrupt(&self) -> Interrupt {
+        Interrupt { before: &[b"\x18b", b"\x03"], after: &[] }
     }
     fn subtitle(&self) -> &'static str {
         "GitHub's Copilot CLI"

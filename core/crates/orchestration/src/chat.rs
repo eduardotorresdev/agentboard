@@ -114,14 +114,14 @@ fn others(members: &[Element], id: Uuid) -> Vec<String> {
 
 /// Types `text` into each of `to` as a prompt from the chat; the ones it reached, and why not
 /// for the others ("Name: reason").
-fn reach(turn: &mut Turn, chat: &str, from: Option<&str>, text: &str, files: &[String], to: &[Uuid], members: &[Element]) -> (Vec<Uuid>, Vec<String>) {
+fn reach(turn: &mut Turn, chat: &str, from: Option<&str>, text: &str, files: &[String], to: &[Uuid], members: &[Element], urgent: bool) -> (Vec<Uuid>, Vec<String>) {
     let (mut reached, mut missed) = (Vec::new(), Vec::new());
     for &id in to {
         let name = members.iter().find(|member| member.id == id).map_or_else(|| id.to_string(), |member| member.name.clone());
         match turn.board.prompt_blocker(id) {
             Some(reason) => missed.push(format!("{name}: {reason}")),
             None => {
-                turn.board.prompt(id, &prompt(chat, from, text, files, &others(members, id)));
+                turn.board.prompt(id, &prompt(chat, from, text, files, &others(members, id)), urgent);
                 reached.push(id);
             }
         }
@@ -145,7 +145,7 @@ fn typing(turn: &mut Turn, chat: Uuid, reached: &[Uuid]) {
 /// else to every agent joined to the card; otherwise to `agent` alone. `reply_to`, an agent's
 /// message in the chat, sends it to that message's author alone. Why not, when none takes it.
 // shortcut: when some take it and others can't, those others miss it silently; tell the board if users trip on it.
-pub(crate) fn send_chat(turn: &mut Turn, chat: Uuid, agent: Uuid, text: &str, files: Vec<String>, group: bool, reply_to: Option<Uuid>) -> Result<(), String> {
+pub(crate) fn send_chat(turn: &mut Turn, chat: Uuid, agent: Uuid, text: &str, files: Vec<String>, group: bool, reply_to: Option<Uuid>, urgent: bool) -> Result<(), String> {
     let text = text.trim();
     let name = turn.chat(chat).map(|record| record.name.clone()).ok_or("the chat isn't on the board")?;
     if text.is_empty() && files.is_empty() {
@@ -168,7 +168,7 @@ pub(crate) fn send_chat(turn: &mut Turn, chat: Uuid, agent: Uuid, text: &str, fi
     if to.is_empty() {
         return Err("no agent is connected to the chat".to_string());
     }
-    let (reached, missed) = reach(turn, &name, None, text, &files, &to, &members);
+    let (reached, missed) = reach(turn, &name, None, text, &files, &to, &members, urgent);
     let Some(&first) = reached.first() else { return Err(missed.join("; ")) };
     typing(turn, chat, &reached);
     turn.board.add_chat_messages(vec![ChatMessage { id: Uuid::new(), chat, agent: first, mine: true, text: text.to_string(), time: now(), files, to: reached }]);
@@ -247,6 +247,7 @@ impl<'a> ToolProvider<Turn<'a>> for ChatTools {
                 "text": {"type": "string", "description": "The message, in markdown or HTML; may be empty when sending files."},
                 "chat": {"type": "string", "description": "Name or id of the chat card."},
                 "files": {"type": "array", "items": {"type": "string"}, "description": "Absolute paths of files to send with the message."},
+                "now": {"type": "boolean", "description": "While the agents you name are busy with a task, interrupts them so they read this now instead of after it. Only when it can't wait."},
             }, "required": []}),
         )]
     }
@@ -281,7 +282,8 @@ fn send(turn: &mut Turn, arguments: &Map<String, Value>, caller: Uuid) -> Result
     let members = members(turn, chat.id);
     let named: Vec<Uuid> = mentions(text, &members).into_iter().filter(|id| *id != caller).collect();
     let from = members.iter().find(|member| member.id == caller).map_or_else(|| "an agent".to_string(), |member| member.name.clone());
-    let (reached, missed) = reach(turn, &chat.name, Some(&from), text, &files, &named, &members);
+    let urgent = arguments.get("now").and_then(Value::as_bool) == Some(true);
+    let (reached, missed) = reach(turn, &chat.name, Some(&from), text, &files, &named, &members, urgent);
     // It answered; the agents it named write theirs now.
     turn.board.set_typing(|typing| typing.retain(|entry| !(entry.chat == chat.id && entry.agent == caller)));
     typing(turn, chat.id, &reached);

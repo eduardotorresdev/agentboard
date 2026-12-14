@@ -158,9 +158,9 @@ extension AgentStore {
 
     /// Sends what the user wrote in the agent's composer as their prompt; false (and the draft
     /// stays) when the agent can't take it, with `promptBlocker` saying why.
-    func prompt(_ id: UUID, text: String) -> Bool {
+    func prompt(_ id: UUID, text: String, now: Bool = false) -> Bool {
         guard promptBlocker(id) == nil else { return false }
-        send(.prompt(id: id, text: text))
+        send(.prompt(id: id, text: text, now: now ? true : nil))
         return true
     }
 
@@ -314,15 +314,26 @@ struct AgentComposer: View {
                     .help(notice)
             }
             let off = isEmpty || blocker != nil
-            Button { ComposerDrafts.views[id]?.submit() } label: {
-                Image(systemName: "arrow.up").font(Theme.Font.label).foregroundStyle(off ? Theme.inkMuted : Theme.onAccent)
-                    .frame(width: 24, height: 24)
-                    .background(off ? Theme.surface : Theme.accent, in: RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous))
+            // While the agent works, the button sends now; Return still queues behind its turn.
+            let now = !off && store.workingAgents.contains(id)
+            Button { ComposerDrafts.views[id]?.submit(now: now) } label: {
+                Group {
+                    if now {
+                        Text(L("Send now")).font(Theme.Font.label).foregroundStyle(Theme.onAccent).lineLimit(1)
+                            .padding(.horizontal, 8)
+                    } else {
+                        Image(systemName: "arrow.up").font(Theme.Font.label).foregroundStyle(off ? Theme.inkMuted : Theme.onAccent)
+                            .frame(width: 24)
+                    }
+                }
+                .frame(height: 24)
+                .background(off ? Theme.surface : Theme.accent, in: RoundedRectangle(cornerRadius: Theme.Radius.thumb, style: .continuous))
             }
             .buttonStyle(.plain)
             .disabled(off)
-            .help(blocker ?? L("Sends the text to the agent as your prompt."))
-            .accessibilityLabel(L("Send"))
+            .help(blocker ?? (now ? L("The agent is working. Interrupts it so it reads this now. Return waits for its turn to end.") : L("Sends the text to the agent as your prompt.")))
+            .accessibilityLabel(now ? L("Send now") : L("Send"))
+            .animation(.snappy, value: now)
             .padding(.bottom, 6)
         }
         .frame(maxHeight: .infinity, alignment: .bottom)
@@ -570,14 +581,15 @@ final class ComposerTextView: NSTextView, NSTextViewDelegate {
         return true
     }
 
-    func submit() {
+    /// `now`: interrupts the agent first when it is working, so it reads this now.
+    func submit(now: Bool = false) {
         guard let store, let storage = textStorage else { return }
         let text = BoardMention.serialize(storage).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         // Mentioning an agent of another worktree (`@@`) sends the draft to it, as its prompt.
         let targets = store.remoteTargets(of: storage, from: agent)
         if targets.isEmpty {
-            guard store.prompt(agent, text: text) else { return onBlocked?(store.promptBlocker(agent) ?? "") ?? () }
+            guard store.prompt(agent, text: text, now: now) else { return onBlocked?(store.promptBlocker(agent) ?? "") ?? () }
         } else if let blocker = store.sendElsewhere(text, to: targets, from: agent) {
             return onBlocked?(blocker) ?? ()
         }

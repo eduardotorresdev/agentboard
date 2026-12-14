@@ -658,6 +658,10 @@ impl Elements for BoardView<'_> {
     }
 
     /// Why the last message given to it waits instead of going in, or none when nothing waits.
+    fn send_now(&mut self, id: Uuid) {
+        BoardView::send_now(self, id);
+    }
+
     fn queue_note(&self, id: Uuid) -> Option<String> {
         let endpoint = self.agent_endpoints.get(&id).filter(|endpoint| !endpoint.outbox.is_empty())?;
         if self.is_awaiting_developer(id) {
@@ -700,6 +704,10 @@ pub(crate) struct AgentEndpoint {
     /// Delivers even over the user's half-typed line, until the outbox empties (Deliver now).
     forced: bool,
     reported_held: usize,
+    /// A prompt went in and its turn hasn't ended: what comes now waits in the program's own queue.
+    working: bool,
+    /// Keys for the program once the next prompt is submitted, so it reads it now (`send_now`).
+    keys_after: &'static [&'static [u8]],
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -862,13 +870,16 @@ impl BoardView<'_> {
 
     /// What the user wrote in the card's composer, typed in as their own prompt. One it can't
     /// take goes back to the board, which puts it back in the composer.
-    pub(crate) fn prompt(&mut self, id: Uuid, text: &str) {
+    pub(crate) fn prompt(&mut self, id: Uuid, text: &str, now: bool) {
         let text = text.trim();
         if !self.agent_endpoints.contains_key(&id) || text.is_empty() {
             return;
         }
         if let Some(reason) = self.prompt_blocker(id) {
             return self.give_back(id, text, &reason);
+        }
+        if now {
+            self.send_now(id);
         }
         self.enqueue(id, Queued { text: text.to_string(), from_user: true, sender: None, from: None, decision: None, event_key: None });
     }
@@ -969,6 +980,9 @@ impl BoardView<'_> {
         let Some(endpoint) = self.store.agent_endpoints.get_mut(&id) else { return };
         endpoint.line = TerminalLine::default();
         endpoint.forced = false;
+        endpoint.keys_after = &[];
+        self.set_working(id, false);
+        let Some(endpoint) = self.store.agent_endpoints.get_mut(&id) else { return };
         if status.process_id.is_none() && status.state != State::Starting {
             let dropped = std::mem::take(&mut endpoint.outbox);
             let name = self.record(id).map(|record| record.name.clone()).unwrap_or_default();
@@ -1006,6 +1020,7 @@ impl BoardView<'_> {
         let Some(endpoint) = self.store.agent_endpoints.get_mut(&id) else { return };
         if endpoint.outbox.is_empty() {
             endpoint.forced = false;
+            endpoint.keys_after = &[];
             return;
         }
         if endpoint.delivering || endpoint.gathering && endpoint.outbox.front().is_some_and(|next| next.from.is_some()) || self.is_awaiting_developer(id) || self.program_reason(id).is_some() {
@@ -1029,6 +1044,7 @@ impl BoardView<'_> {
         // Whatever was on the line goes in with this prompt.
         endpoint.line = TerminalLine::default();
         endpoint.delivering = true;
+        let command = TerminalLine::is_command(&next.text);
         let paste = session.with_terminal(|terminal| {
             let text = TerminalLine::pasteable(&next.text, terminal.modes().contains(TerminalModes::BRACKETED_PASTE));
             // A slash command is typed, not pasted, so the program runs it as if keyed in.
@@ -1044,10 +1060,55 @@ impl BoardView<'_> {
                 let mut turn = orchestrator.turn(server);
                 let Some(endpoint) = turn.agent_endpoints.get_mut(&id) else { return };
                 endpoint.delivering = false;
+                for keys in std::mem::take(&mut endpoint.keys_after) {
+                    session.send(keys.to_vec());
+                }
                 // What the user typed meanwhile goes in now, after the Enter.
                 session.send(endpoint.line.release_held());
+                // Once it is in, so a message sent now presses its keys after this one's.
+                if !command {
+                    turn.board.set_working(id, true);
+                }
                 turn.board.deliver_next(id);
             });
+        });
+    }
+
+    /// Agent `id` took a prompt, or its turn ended: boards offer "Send now" while it works.
+    pub(crate) fn set_working(&mut self, id: Uuid, working: bool) {
+        let Some(endpoint) = self.store.agent_endpoints.get_mut(&id).filter(|endpoint| endpoint.working != working) else { return };
+        endpoint.working = working;
+        if !working {
+            endpoint.keys_after = &[];
+        }
+        self.broadcast(&BoardEvent::Working { id, working }, None);
+    }
+
+    /// Makes agent `id` read what is sent to it next now, while it works, with its program's
+    /// keys (`AgentProvider::interrupt`): those due before it are pressed first, a pause apart,
+    /// while pastes wait; those due after it once it is submitted. Nothing while it doesn't work.
+    pub(crate) fn send_now(&mut self, id: Uuid) {
+        let Some(record) = self.record(id) else { return };
+        let Some(interrupt) = self.providers.iter().find(|provider| provider.id() == record.provider_id).map(|provider| provider.interrupt()) else { return };
+        let Some(session) = self.session(id) else { return };
+        let Some(endpoint) = self.store.agent_endpoints.get_mut(&id).filter(|endpoint| endpoint.working && !endpoint.delivering) else { return };
+        endpoint.forced = true;
+        endpoint.keys_after = interrupt.after;
+        if interrupt.before.is_empty() {
+            return;
+        }
+        // A paste right after an Escape would read as Alt: each key gets its pause.
+        endpoint.delivering = true;
+        for (step, keys) in interrupt.before.iter().enumerate() {
+            let session = session.clone();
+            self.store.handle.post_after(AgentEndpoint::SUBMIT_DELAY * step as u32, move |_: &mut Orchestrator, _| session.send(keys.to_vec()));
+        }
+        self.store.handle.post_after(AgentEndpoint::SUBMIT_DELAY * interrupt.before.len() as u32, move |orchestrator: &mut Orchestrator, server| {
+            let mut turn = orchestrator.turn(server);
+            let Some(endpoint) = turn.agent_endpoints.get_mut(&id) else { return };
+            endpoint.delivering = false;
+            session.send(endpoint.line.release_held());
+            turn.board.deliver_next(id);
         });
     }
 
@@ -1372,7 +1433,7 @@ impl Turn<'_> {
                 *card = AgentRecord { name, ..record };
             }),
             BoardRequest::RemoveCard(Unlabelled { value: id }) => self.remove(id, sender),
-            BoardRequest::Prompt { id, text } => self.board.prompt(id, &text),
+            BoardRequest::Prompt { id, text, now } => self.board.prompt(id, &text, now),
             BoardRequest::DeliverHeld(Unlabelled { value: id }) => self.board.deliver_held(id),
             BoardRequest::Deliver { from, text, to } => {
                 for peer in self.bus.peers(from, &self.board).into_iter().filter(|peer| peer.endpoint.is_some() && to.is_none_or(|to| to == peer.id)) {
@@ -1515,8 +1576,8 @@ impl Turn<'_> {
                 chat.frame = record.frame;
             }),
             BoardRequest::RemoveChat(Unlabelled { value: id }) => self.remove_chat(id, sender),
-            BoardRequest::SendChat { chat, agent, text, files, group, reply_to } => {
-                if let Err(reason) = crate::chat::send_chat(self, chat, agent, &text, files, group, reply_to) {
+            BoardRequest::SendChat { chat, agent, text, files, group, reply_to, now } => {
+                if let Err(reason) = crate::chat::send_chat(self, chat, agent, &text, files, group, reply_to, now) {
                     board.send(&BoardEvent::PromptReturned { id: chat, text, reason }.encoded());
                 }
             }

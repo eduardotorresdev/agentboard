@@ -48,6 +48,7 @@ impl<S: Board> ToolProvider<S> for MessagingTools {
                     "properties": {
                         "to": {"type": "string", "description": "Name or id of the connected agent, as list_peers shows it."},
                         "message": {"type": "string", "description": "What to tell them. Self-contained: they don't see your conversation."},
+                        "now": {"type": "boolean", "description": "While they are busy with a task, interrupts them so they read this now instead of after it. Only when it can't wait."},
                     },
                     "required": ["to", "message"],
                 }),
@@ -77,6 +78,9 @@ impl<S: Board> ToolProvider<S> for MessagingTools {
             }
             "send_message" => match bus.send(text("message"), caller, text("to"), elements) {
                 Ok(message) => {
+                    if arguments.get("now").and_then(Value::as_bool) == Some(true) {
+                        elements.send_now(message.to);
+                    }
                     let name = BoardName::quoted(&elements.element(message.to).map_or_else(|| "them".to_string(), |element| element.name));
                     match elements.queue_note(message.to) {
                         Some(note) => ToolResult::text(format!(

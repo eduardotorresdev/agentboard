@@ -56,6 +56,8 @@ import UIKit
     var composerNotices: [UUID: String] = [:]
     /// Messages waiting for the user to finish the line typed in the agent's terminal.
     private(set) var heldMessages: [UUID: Int] = [:]
+    /// Agents in the middle of a turn: what is sent to them waits for it unless sent now.
+    private(set) var workingAgents: Set<UUID> = []
     /// The board above is the core's live one; false while it is the one saved last time
     /// (`BoardCache`), shown until the welcome replaces it. Actions wait for the link meanwhile.
     private(set) var live = false
@@ -625,9 +627,9 @@ import UIKit
 
     /// Sends the agent's draft as its prompt, as the Mac's composer serializes it; a prompt the
     /// agent can't take comes back with `promptReturned`.
-    func prompt(_ id: UUID) {
+    func prompt(_ id: UUID, now: Bool = false) {
         guard let draft = drafts[id], !draft.isEmpty else { return }
-        send(BoardSay.prompt(id, draft.serialized.trimmingCharacters(in: .whitespacesAndNewlines)))
+        send(BoardSay.prompt(id, draft.serialized.trimmingCharacters(in: .whitespacesAndNewlines), now: now))
         drafts[id] = nil
         composerNotices[id] = nil
     }
@@ -739,6 +741,8 @@ import UIKit
             if making[id] != nil, let line = progress.line { makingLine = line }
         case .held(let id, let count):
             heldMessages[id] = count == 0 ? nil : count
+        case .working(let id, let working):
+            if working { workingAgents.insert(id) } else { workingAgents.remove(id) }
         case .promptReturned(let id, let text, let reason):
             drafts[id, default: ComposerDraft()].restore(text)
             composerNotices[id] = "Not sent: \(reason)."

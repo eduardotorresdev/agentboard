@@ -63,7 +63,7 @@ public enum BoardRequest: Codable, Sendable {
     /// `group`: the card shows as a group, so the core sends it to the agents it names with `@`,
     /// else to every agent joined to the card (`agent` is for a core from before groups).
     /// `replyTo`: the agent's message it answers; the core sends it to that message's author alone.
-    case sendChat(chat: UUID, agent: UUID, text: String, files: [String]? = nil, group: Bool? = nil, replyTo: UUID? = nil)
+    case sendChat(chat: UUID, agent: UUID, text: String, files: [String]? = nil, group: Bool? = nil, replyTo: UUID? = nil, now: Bool? = nil)
     /// Forgets the chat's messages with `agent`.
     case clearChat(chat: UUID, agent: UUID)
     /// Chats and messages a board kept before the core did: the core keeps those it lacks (by id)
@@ -88,8 +88,9 @@ public enum BoardRequest: Codable, Sendable {
     /// every agent connected to it, or only to the connected agent `to` (an image's marks).
     case deliver(from: UUID, text: String, to: UUID? = nil)
     /// The user sent `text` from the agent card's composer: typed into its terminal as a
-    /// prompt, queued behind messages so neither interrupts the other.
-    case prompt(id: UUID, text: String)
+    /// prompt, queued behind messages so neither interrupts the other. `now`, while the agent
+    /// works: it is interrupted first, with its program's keys, so it reads this now.
+    case prompt(id: UUID, text: String, now: Bool? = nil)
     /// Delivers the messages held while the user had text on the agent's terminal line.
     case deliverHeld(UUID)
     /// The developer answered the agent's decision (after the board's undo window).
@@ -165,6 +166,8 @@ public enum BoardEvent: Codable, Sendable {
     case attention([AttentionRequest])
     /// How many messages wait for the user to finish the line they typed in agent `id`'s terminal.
     case held(id: UUID, count: Int)
+    /// Agent `id` took a prompt (`working`) or ended its turn.
+    case working(id: UUID, working: Bool)
     /// A composer prompt agent `id` couldn't take (it stopped, or waits on the developer):
     /// back to the composer with why.
     case promptReturned(id: UUID, text: String, reason: String)

@@ -170,10 +170,10 @@ struct TerminalPage: View {
     /// Sends the draft: to the agents of other worktrees it mentions, when it does (as the Mac's
     /// `@@`), otherwise to this agent.
     // shortcut: the Mac also connects the two agents and tells this one; the phone only sends.
-    private func send() {
+    private func send(now: Bool = false) {
         let targets = draft.remoteTargets { id in link.cards.contains { $0.id == id && $0.worktree != card.worktree } }
         if targets.isEmpty {
-            link.prompt(card.id)
+            link.prompt(card.id, now: now)
         } else {
             let text = draft.serialized.trimmingCharacters(in: .whitespacesAndNewlines)
             for target in targets { link.send(BoardSay.prompt(target, text)) }
@@ -269,11 +269,17 @@ struct TerminalPage: View {
                     .font(Theme.Font.body).foregroundStyle(Theme.ink)
                     .lineLimit(1...4)
                     .padding(.horizontal, 14).padding(.vertical, 10)
-                Button { send() } label: { Image(systemName: "arrow.up") }
+                // While the agent works, the button interrupts it so it reads this now.
+                let now = !draft.isEmpty && link.workingAgents.contains(card.id)
+                Button { send(now: now) } label: {
+                    if now { Text("Send now").lineLimit(1) } else { Image(systemName: "arrow.up") }
+                }
                     .buttonStyle(SolidButton())
                     .disabled(draft.isEmpty)
                     .opacity(draft.isEmpty ? 0.5 : 1)
-                    .accessibilityLabel("Send")
+                    .accessibilityLabel(now ? "Send now" : "Send")
+                    .accessibilityHint(now ? "The agent is working. Interrupts it so it reads this now." : "")
+                    .animation(.snappy, value: now)
             }
             .padding(6)
             .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))

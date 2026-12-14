@@ -70,6 +70,9 @@ pub trait Elements {
     fn queue_note(&self, _id: Uuid) -> Option<String> {
         None
     }
+
+    /// Interrupts the endpoint `id` while it works, so what it is sent next goes in now.
+    fn send_now(&mut self, _id: Uuid) {}
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

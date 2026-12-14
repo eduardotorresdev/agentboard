@@ -96,6 +96,9 @@ pub enum BoardRequest {
         /// The agent's message it answers: it goes to that message's author alone.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reply_to: Option<Uuid>,
+        /// Interrupts the agents it reaches that are working, so they read it now.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        now: bool,
     },
     /// Forgets the chat's messages with `agent`.
     ClearChat { chat: Uuid, agent: Uuid },
@@ -131,7 +134,13 @@ pub enum BoardRequest {
     },
     /// The user sent `text` from the agent card's composer: typed into its terminal as a
     /// prompt, queued behind messages so neither interrupts the other.
-    Prompt { id: Uuid, text: String },
+    /// `now`, while the agent works: interrupts it first (`send_now`) so it reads this now.
+    Prompt {
+        id: Uuid,
+        text: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        now: bool,
+    },
     /// Delivers the messages held while the user had text on the agent's terminal line.
     DeliverHeld(Unlabelled<Uuid>),
     /// The developer answered the agent's decision (after the board's undo window).
@@ -211,6 +220,9 @@ pub enum BoardEvent {
     Attention(Unlabelled<Vec<AttentionRequest>>),
     /// How many messages wait for the user to finish the line they typed in agent `id`'s terminal.
     Held { id: Uuid, count: i64 },
+    /// Agent `id` took a prompt (`working`) or ended its turn: while it works, what is sent to it
+    /// waits in its program's queue unless sent with `now`.
+    Working { id: Uuid, working: bool },
     /// A composer prompt agent `id` couldn't take (it stopped, or waits on the developer):
     /// back to the composer with why.
     PromptReturned { id: Uuid, text: String, reason: String },

@@ -34,6 +34,10 @@ impl AgentProvider for EchoAgent {
     fn arguments(&self, _session: runtime::Uuid, _tools: Option<&ToolServerLink>) -> Vec<String> {
         vec!["-c".into(), "printf 'ready\\n'; while IFS= read -r line; do printf 'got %s\\n' \"$line\"; done".into()]
     }
+    /// Printable stand-ins, so the screen shows which keys came and where.
+    fn interrupt(&self) -> runtime::Interrupt {
+        runtime::Interrupt { before: &[b"<", b"|"], after: &[b">\r"] }
+    }
 }
 
 fn rt(id: Uuid) -> runtime::Uuid {
@@ -407,10 +411,32 @@ fn prompt_reaches_the_agent() {
     board.add(&[&a]);
     board.start(&[&a]);
     core.shows(a.id, "ready");
-    board.send(BoardRequest::Prompt { id: a.id, text: "look at \x1b[31mthis\x03".into() });
+    board.send(BoardRequest::Prompt { id: a.id, text: "look at \x1b[31mthis\x03".into(), now: false });
     core.shows(a.id, "got look at");
     // Control characters are filtered out of what is pasted.
     assert!(core.screen(a.id).contains("got look at [31mthis"), "{}", core.screen(a.id));
+}
+
+/// A prompt puts the agent to work until its turn ends; one sent `now` while it works goes in
+/// between its program's keys, those due before it in order, those due after it once submitted.
+#[test]
+fn a_prompt_sent_now_reaches_a_working_agent() {
+    let core = Core::new();
+    let mut board = Board::open(&core);
+    let a = agent("Ada", &core.folder);
+    board.add(&[&a]);
+    board.start(&[&a]);
+    core.shows(a.id, "ready");
+    board.send(BoardRequest::Prompt { id: a.id, text: "first".into(), now: false });
+    board.wait("working", |events| events.contains(&BoardEvent::Working { id: a.id, working: true }));
+    board.send(BoardRequest::Prompt { id: a.id, text: "urgent".into(), now: true });
+    core.shows(a.id, "got <|urgent");
+    core.shows(a.id, "got >");
+    // Idle again: the next one goes in without keys.
+    core.hook(a.id, json!({"hook_event_name": "Stop"}));
+    board.send(BoardRequest::Prompt { id: a.id, text: "calm".into(), now: true });
+    core.shows(a.id, "got calm");
+    board.wait("idle", |events| events.contains(&BoardEvent::Working { id: a.id, working: false }));
 }
 
 /// A prompt to an agent that isn't running comes back with why, and isn't typed in once it starts.
@@ -421,7 +447,7 @@ fn prompt_to_a_stopped_agent_comes_back() {
     let a = agent("Ada", &core.folder);
     board.add(&[&a]);
     board.send(BoardRequest::Open { id: a.id, cols: 80, rows: 24, start: false });
-    board.send(BoardRequest::Prompt { id: a.id, text: "too early".into() });
+    board.send(BoardRequest::Prompt { id: a.id, text: "too early".into(), now: false });
     board.wait("the prompt back", |events| events.contains(&BoardEvent::PromptReturned { id: a.id, text: "too early".into(), reason: "it was stopped".into() }));
     board.send(BoardRequest::Restart { id: a.id, command: None });
     core.shows(a.id, "ready");
@@ -555,7 +581,7 @@ fn an_agent_asking_permission_takes_no_prompt() {
     let (a, b) = pair(&core, &board);
     core.hook(b.id, json!({"hook_event_name": "Notification", "message": "Claude needs your permission to use Bash", "notification_type": "permission_prompt"}));
     board.wait_queue("Bob waiting", |queue| queue.len() == 1);
-    board.send(BoardRequest::Prompt { id: b.id, text: "yes do it".into() });
+    board.send(BoardRequest::Prompt { id: b.id, text: "yes do it".into(), now: false });
     board.wait("the prompt back", |events| events.contains(&BoardEvent::PromptReturned { id: b.id, text: "yes do it".into(), reason: "it is waiting for your answer".into() }));
     let (queued, _) = core.call("send_message", json!({"to": "Bob", "message": "while you wait"}), a.id);
     assert!(queued.starts_with("Queued for “Bob”, not delivered yet: they are waiting on their user."), "{queued}");
@@ -577,7 +603,7 @@ fn queued_messages_come_back_when_the_agent_stops() {
     board.types(b.id, "half typed");
     core.shows(b.id, "half typed");
     core.call("send_message", json!({"to": "Bob", "message": "pong"}), a.id);
-    board.send(BoardRequest::Prompt { id: b.id, text: "mine".into() });
+    board.send(BoardRequest::Prompt { id: b.id, text: "mine".into(), now: false });
     board.wait("two held", |events| events.contains(&BoardEvent::Held { id: b.id, count: 2 }));
     core.ask(move |_, server| server.session(rt(b.id)).unwrap().stop());
     board.wait("the prompt back", |events| events.contains(&BoardEvent::PromptReturned { id: b.id, text: "mine".into(), reason: "it stopped before it could read it".into() }));
@@ -1382,7 +1408,7 @@ fn chat_messages_carry_files() {
     let file = std::env::temp_dir().join(format!("chat-{}.png", Uuid::new()));
     std::fs::write(&file, b"png").unwrap();
     let path = file.to_string_lossy().into_owned();
-    board.send(BoardRequest::SendChat { chat: chat.id, agent: a.id, text: String::new(), files: vec![path.clone()], group: false, reply_to: None });
+    board.send(BoardRequest::SendChat { chat: chat.id, agent: a.id, text: String::new(), files: vec![path.clone()], group: false, reply_to: None, now: false });
     // The path itself wraps on the test terminal's narrow screen.
     core.shows(a.id, "Attached files:");
     std::fs::remove_file(&file).ok();
@@ -1401,7 +1427,7 @@ fn chats_with_more_agents_are_groups() {
     board.connect(chat.id, b.id);
     wait_until("the chat", || core.ask(|orchestrator, _| orchestrator.chats().len()) == 1);
     let last = || core.ask(|orchestrator, _| orchestrator.chat_messages().last().cloned());
-    let send = |text: &str| board.send(BoardRequest::SendChat { chat: chat.id, agent: a.id, text: text.into(), files: vec![], group: true, reply_to: None });
+    let send = |text: &str| board.send(BoardRequest::SendChat { chat: chat.id, agent: a.id, text: text.into(), files: vec![], group: true, reply_to: None, now: false });
 
     send("plan the release");
     wait_until("to both", || last().is_some_and(|message| message.text == "plan the release"));
@@ -1423,7 +1449,7 @@ fn chats_with_more_agents_are_groups() {
 
     // A reply to an agent's message goes to its author alone, even in a group.
     let from_b = last().unwrap().id;
-    board.send(BoardRequest::SendChat { chat: chat.id, agent: a.id, text: "see the marks".into(), files: vec![], group: true, reply_to: Some(from_b) });
+    board.send(BoardRequest::SendChat { chat: chat.id, agent: a.id, text: "see the marks".into(), files: vec![], group: true, reply_to: Some(from_b), now: false });
     wait_until("the reply", || last().is_some_and(|message| message.text == "see the marks"));
     assert_eq!(last().unwrap().to, vec![b.id]);
 }
@@ -1441,7 +1467,7 @@ fn chats_live_in_the_core() {
     board.connect(chat.id, a.id);
     wait_until("the chat", || core.ask(|orchestrator, _| orchestrator.chats().len()) == 1);
 
-    board.send(BoardRequest::SendChat { chat: chat.id, agent: a.id, text: "hi there".into(), files: vec![], group: false, reply_to: None });
+    board.send(BoardRequest::SendChat { chat: chat.id, agent: a.id, text: "hi there".into(), files: vec![], group: false, reply_to: None, now: false });
     core.shows(a.id, "got Message from chat “Chat” (answer with chat_send):");
     // It writes an answer until its turn ends, answered or not.
     let typing = || core.ask(|orchestrator, _| orchestrator.chat_typing().to_vec());
@@ -1451,7 +1477,7 @@ fn chats_live_in_the_core() {
     board.wait("not typing", |events| events.iter().any(|event| matches!(event, BoardEvent::ChatTyping(list) if list.value.is_empty())));
     board.wait("the user's message", |events| events.iter().any(|event| matches!(event, BoardEvent::ChatMessages(list) if list.value.iter().any(|message| message.mine && message.text == "hi there"))));
     // An agent that can't take it: back to the board, nothing kept.
-    board.send(BoardRequest::SendChat { chat: chat.id, agent: Uuid::new(), text: "lost".into(), files: vec![], group: false, reply_to: None });
+    board.send(BoardRequest::SendChat { chat: chat.id, agent: Uuid::new(), text: "lost".into(), files: vec![], group: false, reply_to: None, now: false });
     board.wait("given back", |events| events.iter().any(|event| matches!(event, BoardEvent::PromptReturned { id, .. } if *id == chat.id)));
 
     board.disconnect();

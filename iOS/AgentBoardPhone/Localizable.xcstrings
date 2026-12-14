@@ -42,6 +42,16 @@
         }
       }
     },
+    "Send now": {
+      "localizations": {
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enviar agora"
+          }
+        }
+      }
+    },
     "Force send": {
       "localizations": {
         "pt-BR": {

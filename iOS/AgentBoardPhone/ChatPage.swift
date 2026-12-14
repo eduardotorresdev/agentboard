@@ -275,14 +275,25 @@ struct ChatPage: View {
                     .padding(.horizontal, 12).padding(.vertical, 10)
                     .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
                 let empty = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty || sending
-                Button { send() } label: {
-                    Image(systemName: "arrow.up").font(Theme.Font.label).foregroundStyle(empty ? Theme.ink : Theme.onAccent)
-                        .frame(width: 44, height: 44)
-                        .background(empty ? Theme.surfaceDeep : Theme.accent, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                // While an agent it reaches works, the button interrupts it so it reads this now.
+                let now = !empty && agents.contains { link.workingAgents.contains($0.id) }
+                Button { send(now: now) } label: {
+                    Group {
+                        if now {
+                            Text("Send now").font(Theme.Font.label).lineLimit(1).padding(.horizontal, 14)
+                        } else {
+                            Image(systemName: "arrow.up").font(Theme.Font.label).frame(width: 44)
+                        }
+                    }
+                    .foregroundStyle(empty ? Theme.ink : Theme.onAccent)
+                    .frame(height: 44)
+                    .background(empty ? Theme.surfaceDeep : Theme.accent, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .disabled(empty)
-                .accessibilityLabel("Send")
+                .accessibilityLabel(now ? "Send now" : "Send")
+                .accessibilityHint(now ? "An agent is working. Interrupts it so it reads this now." : "")
+                .animation(.snappy, value: now)
             }
         }
         .padding(12)
@@ -375,7 +386,7 @@ struct ChatPage: View {
         withAnimation(.snappy) { attachments += fits }
     }
 
-    private func send() {
+    private func send(now: Bool = false) {
         guard let agent = agents.first else { return }
         let typed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !typed.isEmpty || !attachments.isEmpty, !sending else { return }
@@ -397,7 +408,7 @@ struct ChatPage: View {
             }
             // The core keeps it and sends it back to every board, this one too.
             link.send(BoardSay.sendChat(element.id, to: answered?.agent ?? agent.id, quoted.map { ChatQuote.compose(typed, quoting: $0) } ?? typed,
-                                        files: paths, replyTo: answered?.id))
+                                        files: paths, replyTo: answered?.id, now: now))
             draft = ""
             attachments = []
             replying = nil
