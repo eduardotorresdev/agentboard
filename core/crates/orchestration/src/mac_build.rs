@@ -54,7 +54,6 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
     sync(remote, base, args.patch.as_ref().map(|patch| patch.0.as_slice()).unwrap_or_default(), &mirror, &slot, &out)?;
 
     let folder = app_folder(&slot, args.directory.as_deref())?;
-    let container = container(args, &folder)?;
     // A simulator build goes to the card's device, which the app booted: none is made or booted here.
     let device = match args.destination.as_deref() {
         Some("simulator") => args.device.clone(),
@@ -62,25 +61,59 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
         _ if args.action.as_deref() == Some("test") => Some(simulator(&mirror, slot_number)?),
         _ => None,
     };
-    let destination = destination(args.destination.as_deref(), device.as_deref());
     let derived = mirror.join("DerivedData").join(slot_number.to_string());
+    let profile = if cfg!(target_os = "macos") {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        let _ = std::fs::create_dir_all(&derived);
+        // CoreSimulator names a device's folder by its uppercase UDID, and the sandbox matches paths as written.
+        Some(profile(&home, data, &mirror, slot_number, &out, device.as_deref().map(str::to_uppercase).as_deref())?)
+    } else {
+        None
+    };
+    let package = own_file(&folder.join("package.json")).and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()).filter(|package| listed(package, "react-native") || listed(package, "expo"));
+    let environment = if package.is_some() { javascript_environment() } else { HashMap::new() };
+    // Every command of the run, the preparation's included, runs under the build's profile: install scripts are the repository's code.
+    let launch = |command: &[String], directory: &Path| {
+        let mut spec = crate::sandbox::wrap(
+            LaunchSpec { executable: command[0].clone(), arguments: command[1..].to_vec(), environment: environment.clone(), directory: text(directory) },
+            &text(&slot),
+            data,
+        );
+        if let Some(profile) = &profile {
+            spec.arguments = ["-p".to_string(), profile.clone(), spec.executable].into_iter().chain(spec.arguments).collect();
+            spec.executable = "/usr/bin/sandbox-exec".into();
+        }
+        spec
+    };
+    if let Some(package) = &package {
+        let path = environment.get("PATH").cloned().unwrap_or_default();
+        let step = |name: &str, command: &[String], directory: &Path| -> Result<(i64, VecDeque<String>), IntentError> {
+            if !found(&command[0], &path) {
+                return Err(IntentError { code: "tools".into(), message: missing(&command[0]) });
+            }
+            say(name, command.join(" "));
+            let tail = RefCell::new(VecDeque::new());
+            let exit = execute(id, &launch(command, directory), &|line| {
+                keep(&mut tail.borrow_mut(), &line);
+                say(name, line)
+            })?;
+            Ok((exit, tail.into_inner()))
+        };
+        let real_slot = slot.canonicalize().map_err(|error| failed(error.to_string()))?;
+        let inside = text(folder.strip_prefix(&real_slot).unwrap_or(Path::new("")));
+        let ios_tracked = tracked(&mirror, &slot, &ios_in(&inside));
+        let stamps = mirror.join("stamps").join(slot_number.to_string());
+        if let Some((exit, command, log)) = prepare(&folder, &real_slot, listed(package, "expo"), ios_tracked, &stamps, &step)? {
+            return Ok(IntentResult { id: Some(id.into()), exit: Some(exit), diagnostics: Some(Vec::new()), tests: Some(Vec::new()), artifacts: Some(Vec::new()), command: Some(command), state: args.state.clone(), log: Some(log.into()), ..Default::default() });
+        }
+    }
+    let container = container(args, &folder, package.is_some())?;
+    let destination = destination(args.destination.as_deref(), device.as_deref());
     let command = command(args, container.as_ref().map(|(flag, path)| (*flag, path.as_str())), &destination, &derived, &out);
     let _ = std::fs::remove_dir_all(out.join("result.xcresult"));
 
     let step = if args.action.as_deref() == Some("test") { "test" } else { "build" };
-    let mut spec = crate::sandbox::wrap(
-        LaunchSpec { executable: command[0].clone(), arguments: command[1..].to_vec(), environment: HashMap::new(), directory: text(&folder) },
-        &text(&slot),
-        data,
-    );
-    if cfg!(target_os = "macos") {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-        let _ = std::fs::create_dir_all(&derived);
-        // CoreSimulator names a device's folder by its uppercase UDID, and the sandbox matches paths as written.
-        let profile = profile(&home, data, &mirror, slot_number, &out, device.as_deref().map(str::to_uppercase).as_deref())?;
-        spec.arguments = ["-p".to_string(), profile, spec.executable].into_iter().chain(spec.arguments).collect();
-        spec.executable = "/usr/bin/sandbox-exec".into();
-    }
+    let spec = launch(&command, &folder);
     let tail = RefCell::new(VecDeque::new());
     let exit = execute(id, &spec, &|line| {
         keep(&mut tail.borrow_mut(), &line);
@@ -272,14 +305,21 @@ fn app_folder(slot: &Path, directory: Option<&str>) -> Result<PathBuf, IntentErr
     folder.ok_or_else(|| invalid("“directory” isn't a folder in the repository."))
 }
 
-/// The workspace or project to build, relative to the app's folder: the one given, else the
-/// only one in that folder.
-fn container(args: &IntentArgs, folder: &Path) -> Result<Option<(&'static str, String)>, IntentError> {
+/// The workspace or project to build, relative to the app's folder: the one given, else for a
+/// JavaScript app the only workspace in its `ios` folder, else the only one in that folder.
+fn container(args: &IntentArgs, folder: &Path, javascript: bool) -> Result<Option<(&'static str, String)>, IntentError> {
     if let Some(workspace) = &args.workspace {
         return Ok(Some(("-workspace", workspace.clone())));
     }
     if let Some(project) = &args.project {
         return Ok(Some(("-project", project.clone())));
+    }
+    let ios = folder.join("ios");
+    if javascript && std::fs::symlink_metadata(&ios).is_ok_and(|meta| meta.is_dir()) {
+        let found: Vec<String> = std::fs::read_dir(&ios).into_iter().flatten().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).filter(|name| name.ends_with(".xcworkspace")).collect();
+        if let [only] = found.as_slice() {
+            return Ok(Some(("-workspace", format!("ios/{only}"))));
+        }
     }
     let names: Vec<String> = std::fs::read_dir(folder).map(|read| read.filter_map(|entry| entry.ok()).map(|entry| entry.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
     for (flag, suffix) in [("-workspace", ".xcworkspace"), ("-project", ".xcodeproj")] {
@@ -295,6 +335,171 @@ fn container(args: &IntentArgs, folder: &Path) -> Result<Option<(&'static str, S
     }
     // None at the root: xcodebuild finds a Swift package itself.
     Ok(None)
+}
+
+/// The failed step of a preparation: its exit code, argument array and last lines.
+type Failure = (i64, Vec<String>, VecDeque<String>);
+
+/// Readies a React Native or Expo app in `folder` for xcodebuild: its packages, for Expo its
+/// `ios` folder when the repository holds none, and its pods. `step` runs one command (its
+/// progress name, argument array, folder); a step whose inputs, stamped in `stamps`, did not
+/// change and whose output folder is there is skipped. The failed step, if one fails.
+fn prepare(folder: &Path, slot: &Path, expo: bool, ios_tracked: bool, stamps: &Path, step: &dyn Fn(&str, &[String], &Path) -> Result<(i64, VecDeque<String>), IntentError>) -> Result<Option<Failure>, IntentError> {
+    let _ = std::fs::create_dir_all(stamps);
+    let run = |name: &str, command: Vec<String>, directory: &Path| -> Result<Option<Failure>, IntentError> {
+        let (exit, log) = step(name, &command, directory)?;
+        Ok((exit != 0).then_some((exit, command, log)))
+    };
+    let (lock_folder, install, inputs) = dependencies(folder, slot);
+    let deps = stamp(&install, &inputs, "");
+    if !fresh(&stamps.join("deps"), &deps, &lock_folder.join("node_modules")) {
+        if let Some(failure) = run("deps", install, &lock_folder)? {
+            return Ok(Some(failure));
+        }
+        let _ = std::fs::write(stamps.join("deps"), &deps);
+    }
+    if expo && !ios_tracked {
+        if let Some(failure) = run("prebuild", words(&["npx", "expo", "prebuild", "--platform", "ios", "--no-install"]), folder)? {
+            return Ok(Some(failure));
+        }
+    }
+    let ios = folder.join("ios");
+    if std::fs::symlink_metadata(&ios).is_ok_and(|meta| meta.is_dir()) && regular(&ios.join("Podfile")) {
+        let install = words(&["pod", "install"]);
+        let pods = stamp(&install, &[ios.join("Podfile"), ios.join("Podfile.lock")], &deps);
+        if !fresh(&stamps.join("pods"), &pods, &ios.join("Pods")) {
+            if let Some(failure) = run("pods", install, &ios)? {
+                return Ok(Some(failure));
+            }
+            let _ = std::fs::write(stamps.join("pods"), &pods);
+        }
+    }
+    Ok(None)
+}
+
+/// Where the packages install and with what: the folder of the nearest lockfile from `folder` up
+/// to the slot, the command it gives, and what the step's stamp reads (`package.json` with none).
+fn dependencies(folder: &Path, slot: &Path) -> (PathBuf, Vec<String>, Vec<PathBuf>) {
+    let locks: [(&str, &[&str]); 5] = [
+        ("bun.lock", &["bun", "install", "--frozen-lockfile"]),
+        ("bun.lockb", &["bun", "install", "--frozen-lockfile"]),
+        ("pnpm-lock.yaml", &["pnpm", "install", "--frozen-lockfile"]),
+        ("yarn.lock", &["yarn", "install", "--frozen-lockfile"]),
+        ("package-lock.json", &["npm", "ci"]),
+    ];
+    for dir in folder.ancestors().take_while(|dir| dir.starts_with(slot)) {
+        for (name, command) in locks {
+            if regular(&dir.join(name)) {
+                // Yarn 2 and later read .yarnrc.yml and replaced --frozen-lockfile with --immutable.
+                let command = if name == "yarn.lock" && dir.join(".yarnrc.yml").exists() { &["yarn", "install", "--immutable"][..] } else { command };
+                return (dir.to_path_buf(), words(command), vec![dir.join(name)]);
+            }
+        }
+    }
+    (folder.to_path_buf(), words(&["npm", "install"]), vec![folder.join("package.json")])
+}
+
+/// Whether `package.json` lists `name` among its dependencies or dev dependencies.
+fn listed(package: &Value, name: &str) -> bool {
+    ["dependencies", "devDependencies"].iter().any(|key| package[key].get(name).is_some())
+}
+
+/// A step's inputs as one hash: its command, each file's path and content, and `before` (the
+/// stamp of a step it follows).
+fn stamp(command: &[String], files: &[PathBuf], before: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(command.join("\0").as_bytes());
+    for file in files {
+        hash.update(format!("\0{}\0", text(file)).as_bytes());
+        match own_file(file) {
+            Some(bytes) => {
+                hash.update((bytes.len() as u64).to_le_bytes());
+                hash.update(&bytes);
+            }
+            None => hash.update(b"-"),
+        }
+    }
+    hash.update(before.as_bytes());
+    hex(&hash.finalize())
+}
+
+/// Whether a step can be skipped: its output folder is there and its stamp is the last one written.
+fn fresh(file: &Path, stamp: &str, output: &Path) -> bool {
+    output.is_dir() && std::fs::read_to_string(file).is_ok_and(|last| last == stamp)
+}
+
+/// A file itself, not a link: the core reads it outside the sandbox, and a link could lead anywhere.
+fn regular(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
+fn own_file(path: &Path) -> Option<Vec<u8>> {
+    regular(path).then(|| std::fs::read(path).ok()).flatten()
+}
+
+/// Whether `<folder>/ios` holds a file the repository tracks.
+fn tracked(mirror: &Path, slot: &Path, ios: &str) -> bool {
+    slot_git(mirror, slot, &["ls-files", "--", ios]).is_ok_and(|files| !files.is_empty())
+}
+
+/// `ios` under a folder given relative to the repository root ("" for the root).
+fn ios_in(inside: &str) -> String {
+    if inside.is_empty() { "ios".into() } else { format!("{inside}/ios") }
+}
+
+fn words(list: &[&str]) -> Vec<String> {
+    list.iter().map(|word| word.to_string()).collect()
+}
+
+/// Whether `program` is an executable file in one of `path`'s folders.
+fn found(program: &str, path: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.split(':').filter(|folder| !folder.is_empty()).any(|folder| std::fs::metadata(Path::new(folder).join(program)).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0))
+}
+
+/// What a run says when a preparation's program is not on this Mac.
+fn missing(program: &str) -> String {
+    let name = match program {
+        "npm" | "npx" => "Node",
+        "pod" => "CocoaPods",
+        "bun" => "Bun",
+        "yarn" => "Yarn",
+        other => other,
+    };
+    format!("{name} isn't installed on this Mac.")
+}
+
+/// The environment of a JavaScript app's commands: CI mode, no Metro started by the Xcode build,
+/// no telemetry, and the user's shell `PATH`, where Node and CocoaPods are usually installed.
+fn javascript_environment() -> HashMap<String, String> {
+    static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let path = PATH.get_or_init(|| shell_path().unwrap_or_else(|| crate::projects::search_path(std::env::var("PATH").ok().as_deref())));
+    [("CI", "1"), ("RCT_NO_LAUNCH_PACKAGER", "1"), ("EXPO_NO_TELEMETRY", "1"), ("PATH", path.as_str())].into_iter().map(|(key, value)| (key.to_string(), value.to_string())).collect()
+}
+
+/// The `PATH` of the user's interactive login shell, given 10 seconds: its config can block.
+fn shell_path() -> Option<String> {
+    use std::io::Read;
+    let shell = std::env::var("SHELL").ok().filter(|shell| !shell.is_empty())?;
+    let mut child = Command::new(shell).args(["-l", "-i", "-c", "printf \"__PATH__%s__END__\" \"$PATH\""]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0).spawn().ok()?;
+    let mut pipe = child.stdout.take()?;
+    let (send, printed) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut read = Vec::new();
+        let _ = pipe.read_to_end(&mut read);
+        let _ = send.send(read);
+    });
+    let read = printed.recv_timeout(std::time::Duration::from_secs(10));
+    // SAFETY: the child is not waited for yet, so its group id is still its own.
+    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    let _ = child.wait();
+    between_markers(&String::from_utf8_lossy(&read.ok()?))
+}
+
+/// What the shell printed between `__PATH__` and `__END__`; its config may print around it.
+fn between_markers(printed: &str) -> Option<String> {
+    let path = printed.split_once("__PATH__")?.1.split_once("__END__")?.0;
+    (!path.is_empty()).then(|| path.to_string())
 }
 
 /// The slot checked out at `base` with `patch` applied.
@@ -917,6 +1122,145 @@ mod tests {
             assert_eq!((error.code.as_str(), error.message.as_str()), ("invalid", "“directory” isn't a folder in the repository."), "{bad}");
         }
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn each_lockfile_gives_its_install_command() {
+        let root = scratch("lockfiles");
+        let slot = root.join("slot");
+        let app = slot.join("apps/mobile");
+        std::fs::create_dir_all(&app).unwrap();
+        // Above the slot is not the repository's.
+        std::fs::write(root.join("package-lock.json"), "{}").unwrap();
+        let found = || {
+            let (folder, command, inputs) = dependencies(&app, &slot);
+            (folder, command.join(" "), inputs)
+        };
+        assert_eq!(found(), (app.clone(), "npm install".into(), vec![app.join("package.json")]));
+        std::fs::write(slot.join("package-lock.json"), "{}").unwrap();
+        assert_eq!(found(), (slot.clone(), "npm ci".into(), vec![slot.join("package-lock.json")]));
+        // The nearest folder with a lockfile wins; in one folder bun, then pnpm, then yarn, then npm.
+        for (lock, command) in [("yarn.lock", "yarn install --frozen-lockfile"), ("pnpm-lock.yaml", "pnpm install --frozen-lockfile"), ("bun.lockb", "bun install --frozen-lockfile"), ("bun.lock", "bun install --frozen-lockfile")] {
+            std::fs::write(app.join(lock), "x").unwrap();
+            assert_eq!(found(), (app.clone(), command.into(), vec![app.join(lock)]), "{lock}");
+        }
+        for lock in ["bun.lock", "bun.lockb", "pnpm-lock.yaml"] {
+            std::fs::remove_file(app.join(lock)).unwrap();
+        }
+        std::fs::write(app.join(".yarnrc.yml"), "nodeLinker: node-modules\n").unwrap();
+        assert_eq!(found().1, "yarn install --immutable");
+        // A lockfile that is a link is not read: it could lead out of the repository.
+        std::fs::remove_file(app.join("yarn.lock")).unwrap();
+        std::os::unix::fs::symlink(root.join("package-lock.json"), app.join("package-lock.json")).unwrap();
+        assert_eq!(found().1, "npm ci");
+        assert_eq!(found().0, slot);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Runs `prepare` on `folder` with a step that only records what it was asked and makes the
+    /// output folder a real run would, answering `exit` for the step named `failing`.
+    fn prepared(folder: &Path, expo: bool, ios_tracked: bool, failing: Option<&str>) -> (Vec<String>, Option<Failure>) {
+        let asked = RefCell::new(Vec::new());
+        let step = |name: &str, command: &[String], directory: &Path| -> Result<(i64, VecDeque<String>), IntentError> {
+            asked.borrow_mut().push(format!("{name}: {} in {}", command.join(" "), directory.strip_prefix(folder).map(text).unwrap_or_default()));
+            if failing == Some(name) {
+                return Ok((1, VecDeque::from(["boom".to_string()])));
+            }
+            match name {
+                "deps" => std::fs::create_dir_all(directory.join("node_modules")).unwrap(),
+                "pods" => std::fs::create_dir_all(directory.join("Pods")).unwrap(),
+                _ => {}
+            }
+            Ok((0, VecDeque::new()))
+        };
+        let failure = prepare(folder, folder, expo, ios_tracked, &folder.join(".stamps"), &step).unwrap();
+        (asked.into_inner(), failure)
+    }
+
+    #[test]
+    fn prebuild_runs_for_expo_when_the_repository_holds_no_ios_folder() {
+        let package: Value = serde_json::json!({"dependencies": {"react-native": "0.80.0"}, "devDependencies": {"expo": "54.0.0"}, "peerDependencies": {"left-pad": "1"}});
+        assert!(listed(&package, "react-native") && listed(&package, "expo") && !listed(&package, "left-pad"));
+        assert!(!listed(&serde_json::json!({"dependencies": []}), "expo"));
+        let folder = scratch("prebuild");
+        std::fs::write(folder.join("package-lock.json"), "{}").unwrap();
+        let prebuild = "prebuild: npx expo prebuild --platform ios --no-install in ";
+        assert_eq!(prepared(&folder, true, false, None).0, ["deps: npm ci in ", prebuild]);
+        // It keeps no stamp: it runs on every build of such an app.
+        assert_eq!(prepared(&folder, true, false, None).0, [prebuild]);
+        assert_eq!(prepared(&folder, true, true, None).0, Vec::<String>::new());
+        assert_eq!(prepared(&folder, false, false, None).0, Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn a_step_is_skipped_while_its_inputs_and_its_output_stay() {
+        let folder = scratch("stamps");
+        std::fs::create_dir_all(folder.join("ios")).unwrap();
+        std::fs::write(folder.join("yarn.lock"), "one").unwrap();
+        std::fs::write(folder.join("ios/Podfile"), "pod 'A'").unwrap();
+        let (deps, pods) = ("deps: yarn install --frozen-lockfile in ", "pods: pod install in ios");
+        assert_eq!(prepared(&folder, false, true, None).0, [deps, pods]);
+        assert_eq!(prepared(&folder, false, true, None).0, Vec::<String>::new());
+        // The pods follow the packages: a new lockfile runs both.
+        std::fs::write(folder.join("yarn.lock"), "two").unwrap();
+        assert_eq!(prepared(&folder, false, true, None).0, [deps, pods]);
+        std::fs::write(folder.join("ios/Podfile.lock"), "A: 1").unwrap();
+        assert_eq!(prepared(&folder, false, true, None).0, [pods]);
+        std::fs::remove_dir_all(folder.join("node_modules")).unwrap();
+        assert_eq!(prepared(&folder, false, true, None).0, [deps]);
+        std::fs::remove_dir_all(folder.join("ios/Pods")).unwrap();
+        assert_eq!(prepared(&folder, false, true, None).0, [pods]);
+        // A failed step stamps nothing, stops the rest and answers its command and lines.
+        std::fs::write(folder.join("yarn.lock"), "three").unwrap();
+        let (asked, failure) = prepared(&folder, true, false, Some("deps"));
+        assert_eq!(asked, [deps]);
+        assert_eq!(failure, Some((1, vec!["yarn".to_string(), "install".into(), "--frozen-lockfile".into()], VecDeque::from(["boom".to_string()]))));
+        assert_eq!(prepared(&folder, false, true, None).0, [deps, pods]);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn a_javascript_app_builds_the_one_workspace_of_its_ios_folder() {
+        let folder = scratch("container");
+        std::fs::create_dir_all(folder.join("ios/App.xcworkspace")).unwrap();
+        std::fs::create_dir_all(folder.join("ios/App.xcodeproj")).unwrap();
+        std::fs::create_dir_all(folder.join("Root.xcodeproj")).unwrap();
+        let found = |args: &IntentArgs, javascript: bool| container(args, &folder, javascript).unwrap();
+        assert_eq!(found(&args("build"), true), Some(("-workspace", "ios/App.xcworkspace".to_string())));
+        assert_eq!(found(&args("build"), false), Some(("-project", "Root.xcodeproj".to_string())));
+        assert_eq!(found(&IntentArgs { workspace: Some("Other.xcworkspace".into()), ..args("build") }, true), Some(("-workspace", "Other.xcworkspace".to_string())));
+        // Two workspaces there: the folder's own rule.
+        std::fs::create_dir_all(folder.join("ios/Second.xcworkspace")).unwrap();
+        assert_eq!(found(&args("build"), true), Some(("-project", "Root.xcodeproj".to_string())));
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn a_missing_program_says_what_this_mac_lacks() {
+        for (program, message) in [("npm", "Node isn't installed on this Mac."), ("npx", "Node isn't installed on this Mac."), ("pod", "CocoaPods isn't installed on this Mac."), ("bun", "Bun isn't installed on this Mac."), ("pnpm", "pnpm isn't installed on this Mac."), ("yarn", "Yarn isn't installed on this Mac.")] {
+            assert_eq!(missing(program), message);
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let folder = scratch("found");
+        std::fs::create_dir_all(folder.join("bin")).unwrap();
+        std::fs::write(folder.join("bin/pod"), "#!/bin/sh\n").unwrap();
+        std::fs::write(folder.join("bin/npm"), "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(folder.join("bin/pod"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir_all(folder.join("bin/yarn")).unwrap();
+        let path = format!("/nowhere::{}", folder.join("bin").display());
+        assert!(found("pod", &path));
+        // Not executable, a folder, or absent.
+        assert!(!found("npm", &path) && !found("yarn", &path) && !found("bun", &path));
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn the_shell_path_is_what_lies_between_the_markers() {
+        assert_eq!(between_markers("Welcome!\n__PATH__/opt/homebrew/bin:/usr/bin__END__bye").as_deref(), Some("/opt/homebrew/bin:/usr/bin"));
+        assert_eq!(between_markers("__PATH____END__"), None);
+        assert_eq!(between_markers("/usr/bin"), None);
+        assert_eq!(between_markers("__PATH__/usr/bin"), None);
     }
 
     #[test]
