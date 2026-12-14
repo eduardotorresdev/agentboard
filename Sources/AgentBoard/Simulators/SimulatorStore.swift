@@ -89,6 +89,9 @@ final class SimulatorStore {
     @ObservationIgnored private var refs: [UUID: [String: CGRect]] = [:]
     /// Each card's last app launched by a simulator build, kept for the app's later tools (B7).
     @ObservationIgnored var launches: [UUID: (bundle: String, pid: Int)] = [:]
+    /// Each card's ports forwarded to its host (B9), in the order asked, with what stops each
+    /// listener. Never persisted: they end with the card, on `close: true` and with the app.
+    @ObservationIgnored private var forwards: [UUID: [(port: UInt16, stop: () -> Void)]] = [:]
 
     private struct Board { weak var store: AgentStore? }
 
@@ -219,6 +222,7 @@ final class SimulatorStore {
         opening[id] = nil
         refs[id] = nil
         launches[id] = nil
+        forwards.removeValue(forKey: id)?.forEach { $0.stop() }
         let backend = backend(record.platform)
         // An Android card or a host's card may have made a device without being opened in this run.
         if screens.removeValue(forKey: id) != nil || record.platform == .android || record.host != nil {
@@ -226,6 +230,38 @@ final class SimulatorStore {
         }
         try? database?.deleteSimulator(id: id)
         agents(record.host)?.elementsChanged()
+    }
+
+    // MARK: Forwards (B9)
+
+    /// Makes `port` on this Mac's loopback reach `port` on the card's host, and says so; throws the
+    /// refusal. `answers` probes the Mac's port and `relay` listens; tests pass both.
+    func forward(_ port: UInt16, for id: UUID, answers: (UInt16) -> Bool = HostProxy.answers,
+                 relay: (UInt16, @escaping @Sendable () -> Int32?) -> (() -> Void)? = HostProxy.relay) throws -> String {
+        if forwards[id]?.contains(where: { $0.port == port }) == true { return "Already forwarded." }
+        if let other = forwards.first(where: { $0.value.contains { $0.port == port } }) {
+            throw SimulatorHost.Failure(message: "Port \(port) is forwarded for “\(record(other.key)?.name ?? "another card")”.")
+        }
+        let busy = SimulatorHost.Failure(message: "Port \(port) is already in use on the Mac.")
+        guard !answers(port) else { throw busy }
+        let host = record(id)?.host, open = openStream
+        // Read at each connection: nil while the host can't be reached, and the connection closes.
+        guard let stop = relay(port, { host.flatMap { open?($0, port) } }) else { throw busy }
+        forwards[id, default: []].append((port, stop))
+        return "Forwarding port \(port): localhost:\(port) in “\(record(id)?.name ?? "the simulator")” reaches port \(port) on your machine."
+    }
+
+    /// Stops forwarding `port` for the card; false when it wasn't.
+    func unforward(_ port: UInt16, for id: UUID) -> Bool {
+        guard let index = forwards[id]?.firstIndex(where: { $0.port == port }) else { return false }
+        forwards[id]?.remove(at: index).stop()
+        return true
+    }
+
+    /// The card's forwards as `simulator_list` shows them, nil when none.
+    func forwardList(of id: UUID) -> String? {
+        guard let ports = forwards[id], !ports.isEmpty else { return nil }
+        return "forwards: " + ports.map { String($0.port) }.joined(separator: ", ")
     }
 
     func raise(_ id: UUID) {

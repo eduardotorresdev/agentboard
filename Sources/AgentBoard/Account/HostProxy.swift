@@ -63,14 +63,47 @@ final class HostProxy: @unchecked Sendable {
             let key = "\(host.uuidString):\(port)"
             if let local = forwards[key] { return local.port }
             let open = open
-            guard let made = Self.listen({ client in
-                defer { close(client) }
-                guard let upstream = open(host, port) else { return }
-                Self.pipe(client, upstream)
-                close(upstream)
-            }) else { return nil }
+            guard let made = Self.listen(Self.piping { open(host, port) }) else { return nil }
             forwards[key] = made
             return made.port
+        }
+    }
+
+    /// Listens on `port` of this Mac's loopback, `127.0.0.1` and `[::1]`, and pipes each
+    /// connection to what `open` gives, closing it at once when that is nil (a simulator's
+    /// forward, contract B9). Nil when either address can't be listened on; the result stops both.
+    static func relay(_ port: UInt16, open: @escaping @Sendable () -> Int32?) -> (() -> Void)? {
+        let listeners = ["127.0.0.1", "::1"].compactMap { listen(on: $0, port: port, piping(open)) }
+        let stop = {
+            listeners.forEach { $0.stop(waiting: false) }
+            listeners.forEach { _ = $0.ended.wait(timeout: .now() + 2) }
+        }
+        guard listeners.count == 2 else {
+            stop()
+            return nil
+        }
+        return stop
+    }
+
+    /// Whether something accepts a connection on `port` of this Mac's loopback, IPv4 or IPv6.
+    static func answers(_ port: UInt16) -> Bool {
+        ["127.0.0.1", "::1"].contains { address in
+            loopback(address, port) { info in
+                let fd = socket(info.ai_family, info.ai_socktype, info.ai_protocol)
+                guard fd >= 0 else { return false }
+                defer { close(fd) }
+                return Darwin.connect(fd, info.ai_addr, info.ai_addrlen) == 0
+            } ?? false
+        }
+    }
+
+    /// Each connection piped to a stream from `open`, or closed when it gives none.
+    private static func piping(_ open: @escaping @Sendable () -> Int32?) -> @Sendable (Int32) -> Void {
+        { client in
+            defer { close(client) }
+            guard let upstream = open() else { return }
+            pipe(client, upstream)
+            close(upstream)
         }
     }
 
@@ -258,8 +291,6 @@ final class HostProxy: @unchecked Sendable {
 
     // MARK: Sockets
 
-    /// Listens on a port of this Mac's loopback the system picks, never on another interface,
-    /// and hands each connection to `accepted` on a thread of its own.
     /// A port being listened on, until `stop`.
     private final class Listener: @unchecked Sendable {
         let port: UInt16
@@ -278,24 +309,32 @@ final class HostProxy: @unchecked Sendable {
         }
     }
 
-    private static func listen(_ accepted: @escaping @Sendable (Int32) -> Void) -> Listener? {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return nil }
-        var address = sockaddr_in()
-        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        address.sin_family = sa_family_t(AF_INET)
-        address.sin_addr.s_addr = inet_addr("127.0.0.1")
-        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let bound = withUnsafeMutablePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                bind(fd, $0, length) == 0 && Darwin.listen(fd, 64) == 0 && getsockname(fd, $0, &length) == 0
+    /// Listens on `port` of `address` on this Mac's loopback (0: one the system picks), never on
+    /// another interface, and hands each connection to `accepted` on a thread of its own.
+    private static func listen(on address: String = "127.0.0.1", port: UInt16 = 0, _ accepted: @escaping @Sendable (Int32) -> Void) -> Listener? {
+        let made = loopback(address, port) { info -> (Int32, UInt16)? in
+            let fd = socket(info.ai_family, info.ai_socktype, info.ai_protocol)
+            guard fd >= 0 else { return nil }
+            // A fixed port binds again right after a forward ends; never SO_REUSEPORT, which would share it with another program.
+            var on: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, socklen_t(MemoryLayout<Int32>.size))
+            var bound = sockaddr_storage()
+            var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
+            let listening = withUnsafeMutablePointer(to: &bound) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    bind(fd, info.ai_addr, info.ai_addrlen) == 0 && Darwin.listen(fd, 64) == 0 && getsockname(fd, $0, &length) == 0
+                }
             }
+            guard listening else {
+                close(fd)
+                return nil
+            }
+            // sin_port and sin6_port sit at the same offset.
+            return (fd, withUnsafeBytes(of: &bound) { UInt16(bigEndian: $0.load(fromByteOffset: 2, as: UInt16.self)) })
         }
-        guard bound else {
-            close(fd)
-            return nil
-        }
-        let listener = Listener(port: UInt16(bigEndian: address.sin_port))
+        guard let made = made ?? nil else { return nil }
+        let fd = made.0
+        let listener = Listener(port: made.1)
         Thread.detachNewThread {
             // The thread that accepts closes the port: closed from elsewhere, it would stay open
             // for as long as `accept` waits.
@@ -312,6 +351,17 @@ final class HostProxy: @unchecked Sendable {
             listener.ended.signal()
         }
         return listener
+    }
+
+    /// `body` given the socket address of `address:port`, both numeric; nil when they don't parse.
+    private static func loopback<T>(_ address: String, _ port: UInt16, _ body: (addrinfo) -> T) -> T? {
+        var hints = addrinfo()
+        hints.ai_socktype = SOCK_STREAM
+        hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV
+        var found: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(address, String(port), &hints, &found) == 0, let info = found?.pointee else { return nil }
+        defer { freeaddrinfo(found) }
+        return body(info)
     }
 
     /// A write to a connection the other end closed fails; it doesn't end the app.

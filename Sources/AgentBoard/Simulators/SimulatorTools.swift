@@ -75,6 +75,8 @@ final class SimulatorTools {
                 text = try await app(arguments, on: simulator)
             case "simulator_logs":
                 return .text(try await logs(arguments, on: simulator))
+            case "simulator_forward":
+                return forward(arguments, on: simulator)
             default:
                 return .error("Unknown tool “\(name)”.")
             }
@@ -242,7 +244,8 @@ final class SimulatorTools {
             let runtime = screen?.runtime.isEmpty == false ? ", \(screen!.runtime)" : ""
             let address = screen?.address.isEmpty == false ? screen!.address : nil
             let id = record?.platform == .android ? "serial \(address ?? "none until booted") (for adb -s)" : "UDID \(address ?? record?.udid ?? "not created yet")"
-            return "- \(simulator.name): \(record?.platform.title ?? "") \(device)\(runtime), \(id), \(state)"
+            let forwards = store.forwardList(of: simulator.id).map { ", \($0)" } ?? ""
+            return "- \(simulator.name): \(record?.platform.title ?? "") \(device)\(runtime), \(id), \(state)\(forwards)"
         }
         let guidance = simulators.lazy.compactMap { self.store.record($0.id).flatMap(Self.guidance) }.first
         return (["Connected simulators:\n" + lines.joined(separator: "\n"), guidance].compactMap { $0 }).joined(separator: "\n\n")
@@ -276,6 +279,35 @@ final class SimulatorTools {
         return .success(BuildCard(id: card.id, name: card.name, udid: udid))
     }
 
+    // MARK: simulator_forward (B9)
+
+    private func forward(_ arguments: [String: Any], on simulator: SimulatorElement) -> ToolResult {
+        guard let record = store.record(simulator.id) else { return .error("This simulator is no longer on the board.") }
+        let port: UInt16
+        switch Self.forwardPort(arguments, card: record, settings: MacBuildSettings.load()) {
+        case .success(let asked): port = asked
+        case .failure(let refusal): return .error(refusal.text)
+        }
+        if arguments["close"] as? Bool == true {
+            return store.unforward(port, for: record.id) ? .text("Stopped forwarding port \(port).") : .error("Port \(port) isn't forwarded.")
+        }
+        do {
+            return .text(try store.forward(port, for: record.id))
+        } catch {
+            return .error(error.localizedDescription)
+        }
+    }
+
+    /// The port simulator_forward may take for `card`, or its refusal: a card on this Mac's board,
+    /// an Android card, no consent (B6), a port outside 1024…65535.
+    nonisolated static func forwardPort(_ arguments: [String: Any], card: SimulatorRecord, settings: MacBuildSettings) -> Result<UInt16, Refusal> {
+        guard card.host != nil else { return .failure(Refusal(text: "Your worktree is on this Mac: localhost in the simulator is already yours.")) }
+        if let refusal = settings.refusal(tool: "simulator_forward", remote: true) { return .failure(Refusal(text: refusal)) }
+        guard card.platform == .ios else { return .failure(Refusal(text: "simulator_forward is for iOS cards; Android reaches your machine with adb reverse.")) }
+        guard let port = arguments["port"] as? Int, (1024...65535).contains(port) else { return .failure(Refusal(text: "`port` must be a number from 1024 to 65535.")) }
+        return .success(UInt16(port))
+    }
+
     /// The platform simulator_open asked for, iOS by default on this Mac's board and Android on a
     /// host's; nil when it names neither.
     nonisolated static func platform(_ asked: String?, onHost: Bool) -> SimulatorPlatform? {
@@ -286,7 +318,7 @@ final class SimulatorTools {
     /// What an agent on another machine needs to hear about an iOS card (B7): its shell can't reach it.
     nonisolated static func guidance(for record: SimulatorRecord) -> String? {
         guard record.platform == .ios, record.host != nil else { return nil }
-        return "This device runs on the user's Mac, not on your machine: your shell has no xcrun for it. Build and run your app on it with mac_build (action build, destination simulator); the result comes as a message saying whether the app is running. Inside the app, localhost is the Mac."
+        return "This device runs on the user's Mac, not on your machine: your shell has no xcrun for it. Build and run your app on it with mac_build (action build, destination simulator); the result comes as a message saying whether the app is running. Inside the app, localhost is the Mac: use simulator_forward for a port on your machine."
     }
 }
 

@@ -104,9 +104,65 @@ struct SimulatorTests {
 
     /// Only an iOS card on a host's board tells the agent its shell can't reach the device.
     @Test func anIOSCardOnAHostsBoardSaysHowToRunAnAppOnIt() {
-        #expect(SimulatorTools.guidance(for: record(host: host)) == "This device runs on the user's Mac, not on your machine: your shell has no xcrun for it. Build and run your app on it with mac_build (action build, destination simulator); the result comes as a message saying whether the app is running. Inside the app, localhost is the Mac.")
+        #expect(SimulatorTools.guidance(for: record(host: host)) == "This device runs on the user's Mac, not on your machine: your shell has no xcrun for it. Build and run your app on it with mac_build (action build, destination simulator); the result comes as a message saying whether the app is running. Inside the app, localhost is the Mac: use simulator_forward for a port on your machine.")
         #expect(SimulatorTools.guidance(for: record(host: nil)) == nil)
         #expect(SimulatorTools.guidance(for: record(.android, host: host)) == nil)
+    }
+
+    /// simulator_forward takes a port from 1024 to 65535, only for a host's iOS card, only with consent.
+    @Test func simulatorForwardTakesAHostsIOSCardAndAPortInRange() throws {
+        let on = MacBuildSettings(acceptRemote: true), off = MacBuildSettings(acceptRemote: false)
+        let refusal = { (arguments: [String: Any], card: SimulatorRecord, settings: MacBuildSettings) -> String? in
+            if case .failure(let refused) = SimulatorTools.forwardPort(arguments, card: card, settings: settings) { return refused.text }
+            return nil
+        }
+        let range = "`port` must be a number from 1024 to 65535."
+        #expect(refusal(["port": 8081], record(host: nil), on) == "Your worktree is on this Mac: localhost in the simulator is already yours.")
+        #expect(refusal(["port": 8081], record(.android, host: host), on) == "simulator_forward is for iOS cards; Android reaches your machine with adb reverse.")
+        #expect(refusal(["port": 8081], record(host: host), off) == "This Mac doesn't accept code from other machines. The user turns it on in Settings → Mac build.")
+        for port: Any in [1023, 65536, 0, -1, "8081", 8081.5] { #expect(refusal(["port": port], record(host: host), on) == range, "\(port)") }
+        #expect(refusal([:], record(host: host), on) == range)
+        #expect(try SimulatorTools.forwardPort(["port": 1024], card: record(host: host), settings: on).get() == 1024)
+        #expect(try SimulatorTools.forwardPort(["port": 65535], card: record(host: host), settings: on).get() == 65535)
+    }
+
+    /// A forward belongs to one card: asked again it holds, another card can't take its port, a busy
+    /// port or one that can't be listened on is refused, and it ends on close and with the card.
+    @MainActor @Test func aForwardBelongsToItsCardUntilItEnds() throws {
+        let store = SimulatorStore(database: nil)
+        // Cards of this Mac's board: removing one talks to no device (the tool refuses them, the store doesn't care).
+        let a = store.add(to: "/w", at: .zero, named: "Phone A").id, b = store.add(to: "/w", at: .zero, named: "Phone B").id
+        var listening: [UInt16] = [], stopped: [UInt16] = []
+        let relay = { (port: UInt16, _: @escaping @Sendable () -> Int32?) -> (() -> Void)? in
+            listening.append(port)
+            return { stopped.append(port) }
+        }
+        let free = { (_: UInt16) in false }
+
+        #expect(try store.forward(8081, for: a, answers: free, relay: relay) == "Forwarding port 8081: localhost:8081 in “Phone A” reaches port 8081 on your machine.")
+        #expect(try store.forward(8081, for: a, answers: free, relay: relay) == "Already forwarded.")
+        #expect(failure { try store.forward(8081, for: b, answers: free, relay: relay) } == "Port 8081 is forwarded for “Phone A”.")
+        #expect(failure { try store.forward(5000, for: a, answers: { $0 == 5000 }, relay: relay) } == "Port 5000 is already in use on the Mac.")
+        #expect(failure { try store.forward(5001, for: a, answers: free, relay: { _, _ in nil }) } == "Port 5001 is already in use on the Mac.")
+        #expect(listening == [8081])
+        _ = try store.forward(3000, for: a, answers: free, relay: relay)
+        #expect(store.forwardList(of: a) == "forwards: 8081, 3000")
+        #expect(store.forwardList(of: b) == nil)
+
+        #expect(store.unforward(8081, for: a))
+        #expect(!store.unforward(8081, for: a))
+        #expect(stopped == [8081])
+        #expect(store.forwardList(of: a) == "forwards: 3000")
+
+        store.remove(a)
+        #expect(stopped == [8081, 3000])
+        #expect(store.forwardList(of: a) == nil)
+        #expect(try store.forward(3000, for: b, answers: free, relay: relay) == "Forwarding port 3000: localhost:3000 in “Phone B” reaches port 3000 on your machine.")
+    }
+
+    private func failure(_ body: () throws -> String) -> String? {
+        do { _ = try body() } catch { return error.localizedDescription }
+        return nil
     }
 
     /// A host's card asks for a device of its own by name and deletes it by its UDID; a local card does neither.
