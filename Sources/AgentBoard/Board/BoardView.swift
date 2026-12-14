@@ -2393,8 +2393,6 @@ extension BoardView {
                                     profile: browsers.profile(card.profile ?? BrowserProfile.defaultID).id, frame: card.frame).id
             case .simulator:
                 let android = AndroidEmulators.deviceTypes.contains { $0.name == card.device }
-                // A host's board has only Android emulators: an iOS card is left out.
-                guard host == nil || android else { return UUID() }
                 return simulators.add(android ? .android : .ios, deviceType: card.device, to: worktree, on: host, at: card.frame.origin,
                                       named: card.name, frame: card.frame).id
             case .fileTree:
