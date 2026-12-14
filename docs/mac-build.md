@@ -50,7 +50,7 @@ agent (host)            host core                  Mac app (board)            Ma
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `mac_build` | `action`: build, test, archive; `scheme`; `project?` or `workspace?` (path in the repo; found when only one); `destination?` (device, macos, simulator; device by default; `test` uses the hidden simulator unless macos; simulator builds for the caller's iOS simulator card, then installs and launches it there, `build` only); `configuration?` (Debug; Release for archive); `simulator?` (which connected card, when several); `app?` (the `Name.app` to take when the build leaves several); `directory?` (the app's folder in the repo, where `package.json` or the Xcode project is; the root by default) | `id`, `exit`, `diagnostics[]`, `tests[]`, `artifacts[]`, `command`, `state` |
+| `mac_build` | `action`: build, test, archive; `scheme`; `project?` or `workspace?` (path in the repo; found when only one); `destination?` (device, macos, simulator; device by default; `test` uses the hidden simulator unless macos; simulator builds for the caller's iOS simulator card, then installs and launches it there, `build` only); `configuration?` (Debug; Release for archive); `simulator?` (which connected card, when several); `app?` (the product to take, `Name.app`; needed when the build leaves more than one); `directory?` (the app's folder in the repo, where `package.json` or the Xcode project is; the root by default) | `id`, `exit`, `diagnostics[]`, `tests[]`, `artifacts[]`, `command`, `state`, `warning?`, `log?` |
 | `mac_sign` | `archive` (an archive id); `method`: development, ad-hoc, app-store | `id`, `exit`, `artifacts[]` (the `.ipa`) |
 | `mac_build_status` | `id?` | queue position or running, last 200 log lines |
 | `mac_build_cancel` | `id` | — |
@@ -173,11 +173,14 @@ build.cancel  {id}
    for a bundle, archive or app, a folder) of the output folder itself, not a link and not outside it.
    - A simulator build that exits 0 takes its product from
      `<derived>/Build/Products/<configuration>-iphonesimulator/*.app`: real folders only (no link),
-     never `*-Runner.app`, whose real path stays under `<derived>/Build/Products/`. The only one,
-     else the one `app` names, is copied to `<out>/App.app` and listed with kind `app`. Otherwise
+     never `*-Runner.app`, whose real path stays under `<derived>/Build/Products/`. With `app`, only
+     a product of that name, even among one (Products keeps what earlier builds of the slot left);
+     without it, the only one. It is copied to `<data>/build-outputs/.<id>.app` (no id starts with
+     a dot, so no build's sandbox reaches it), then renamed onto `<out>/App.app`, which succeeds
+     only onto nothing or an empty folder, and listed with kind `app`. Otherwise
      no app and a `warning`: "The build left no app.", "Several apps were built: A.app, B.app. Name
      one with `app`." or "The build left no <app>; found: A.app, B.app."
-   - Any run that exits non-zero with no diagnostics answers `log`: its last 60 output lines, each
+   - Any run that exits non-zero answers `log`: its last 60 output lines, each
      cut at 2000 characters.
 
 ### `build.sign`
