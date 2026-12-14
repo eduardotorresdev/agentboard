@@ -240,9 +240,8 @@ final class MacBuildTools {
         let outputs = DataFolder.url.appendingPathComponent("build-outputs")
         guard let app = Self.artifactFile(artifact.path, outputs: outputs), let bundle = Self.bundleID(of: app, outputs: outputs),
               Self.isBundleID(bundle) else { return Self.launched(simulator: card.name) }
-        let folder = SimulatorHost.folder.appendingPathComponent(card.id.uuidString)
-        let stdout = folder.appendingPathComponent("stdout.log").path, stderr = folder.appendingPathComponent("stderr.log").path
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let (stdout, stderr) = SimulatorTools.outputFiles(of: card.id)
+        try? FileManager.default.createDirectory(atPath: (stdout as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
         for file in [stdout, stderr] { try? FileManager.default.removeItem(atPath: file) }
         let xcrun = "/usr/bin/xcrun"
         let install = await Task.detached { Machine.runLocally(xcrun, Self.installArguments(udid: card.udid, app: app)) }.value

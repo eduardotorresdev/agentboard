@@ -17,6 +17,7 @@ final class SimulatorTools {
     func call(_ name: String, arguments: [String: Any], caller: UUID) async -> ToolResult {
         if name == "simulator_list" { return .text(list(for: caller)) }
         if name == "simulator_open" { return await open(arguments, caller: caller) }
+        if name == "simulator_app", let refusal = MacBuildSettings.load().refusal(tool: name, remote: agents.host != nil) { return .error(refusal) }
         let simulator: SimulatorElement
         switch resolve(arguments["simulator"] as? String, for: caller) {
         case .success(let found): simulator = found
@@ -60,6 +61,8 @@ final class SimulatorTools {
                 text = "Pressed \(button)."
             case "simulator_wait":
                 text = try await wait(arguments, on: id)
+            case "simulator_app":
+                text = try await app(arguments, on: simulator)
             default:
                 return .error("Unknown tool “\(name)”.")
             }
@@ -272,6 +275,80 @@ final class SimulatorTools {
     nonisolated static func guidance(for record: SimulatorRecord) -> String? {
         guard record.platform == .ios, record.host != nil else { return nil }
         return "This device runs on the user's Mac, not on your machine: your shell has no xcrun for it. Build and run your app on it with mac_build (action build, destination simulator); the result comes as a message saying whether the app is running. Inside the app, localhost is the Mac."
+    }
+}
+
+// MARK: The app on an iOS card after its first run (contract B10)
+
+extension SimulatorTools {
+    /// simulator_app: launches, terminates, uninstalls the card's app or opens a URL in it.
+    private func app(_ arguments: [String: Any], on simulator: SimulatorElement) async throws -> String {
+        let action = arguments["action"] as? String ?? ""
+        guard ["launch", "terminate", "uninstall", "openurl"].contains(action) else {
+            throw Refusal(text: "Give `action`: launch, terminate, uninstall or openurl.")
+        }
+        let target = try Self.appTarget(action: action, bundle: arguments["bundle"] as? String, url: arguments["url"] as? String,
+                                        last: store.launches[simulator.id]?.bundle)
+        let udid = try await udid(of: simulator, tool: "simulator_app")
+        let files = Self.outputFiles(of: simulator.id)
+        if action == "launch" {
+            try? FileManager.default.createDirectory(atPath: (files.stdout as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+            for file in [files.stdout, files.stderr] { try? FileManager.default.removeItem(atPath: file) }
+        }
+        let command = Self.appArguments(action, udid: udid, target: target, stdout: files.stdout, stderr: files.stderr)
+        let ran = await Task.detached { Machine.runLocally("/usr/bin/xcrun", command, environment: MacBuildTools.launchEnvironment) }.value
+        guard let ran, ran.status == 0 else {
+            throw Refusal(text: "simctl \(action) failed: \(ran.flatMap(MacBuildTools.lastLine) ?? "it didn't run.")")
+        }
+        switch action {
+        case "launch":
+            guard let pid = MacBuildTools.pid(ran) else { return "Launched \(target)." }
+            store.launches[simulator.id] = (target, pid)
+            return "Launched \(target), pid \(pid)."
+        case "terminate": return "Terminated \(target)."
+        case "uninstall": return "Uninstalled \(target)."
+        default: return "Opened \(target)."
+        }
+    }
+
+    /// The UDID of the card's booted iOS device: simulator_app runs simctl, which has no Android.
+    private func udid(of simulator: SimulatorElement, tool: String) async throws -> String {
+        guard store.record(simulator.id)?.platform == .ios else { throw Refusal(text: "\(tool) is for iOS cards.") }
+        try await store.ready(simulator.id)
+        guard let udid = store.screens[simulator.id]?.address, UUID(uuidString: udid) != nil else {
+            throw Refusal(text: "The simulator didn't start: it has no device.")
+        }
+        return udid
+    }
+
+    /// The files a launch on the card writes the app's stdout and stderr to.
+    nonisolated static func outputFiles(of card: UUID) -> (stdout: String, stderr: String) {
+        let folder = SimulatorHost.folder.appendingPathComponent(card.uuidString)
+        return (folder.appendingPathComponent("stdout.log").path, folder.appendingPathComponent("stderr.log").path)
+    }
+
+    /// What simulator_app acts on: for openurl a URL with a scheme other than file, else a bundle id
+    /// matching B10's pattern, the card's last launched one by default.
+    nonisolated static func appTarget(action: String, bundle: String?, url: String?, last: String?) throws -> String {
+        if action == "openurl" {
+            guard let url = url?.trimmingCharacters(in: .whitespacesAndNewlines), let scheme = URL(string: url)?.scheme,
+                  scheme.first.map({ $0.isASCII && $0.isLetter }) == true else {
+                throw Refusal(text: "openurl needs `url` with a scheme, such as https: or myapp:.")
+            }
+            guard scheme.lowercased() != "file" else { throw Refusal(text: "openurl doesn't open file: URLs.") }
+            return url
+        }
+        guard let bundle = bundle?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? last else {
+            throw Refusal(text: "No app was launched on this card yet: give `bundle`.")
+        }
+        guard MacBuildTools.isBundleID(bundle) else { throw Refusal(text: "“\(bundle)” isn't a bundle id.") }
+        return bundle
+    }
+
+    /// simctl's arguments for a simulator_app action; `target` is the bundle id, or the URL for openurl.
+    nonisolated static func appArguments(_ action: String, udid: String, target: String, stdout: String, stderr: String) -> [String] {
+        action == "launch" ? MacBuildTools.launchArguments(udid: udid, bundle: target, stdout: stdout, stderr: stderr)
+            : ["simctl", action, udid, target]
     }
 }
 
