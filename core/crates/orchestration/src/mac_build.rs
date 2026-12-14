@@ -153,7 +153,6 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
     artifacts.extend(artifact(id, "xcresult", &out, &bundle));
     artifacts.extend(artifact(id, "archive", &out, &out.join("App.xcarchive")));
     let xcode = Command::new("xcodebuild").arg("-version").output().ok().map(|output| String::from_utf8_lossy(&output.stdout).lines().next().unwrap_or_default().to_string());
-    let diagnostics_empty = diagnostics.is_empty();
     Ok(IntentResult {
         id: Some(id.into()),
         exit: Some(exit),
@@ -164,7 +163,7 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
         state: args.state.clone(),
         xcode,
         warning,
-        log: (exit != 0 && diagnostics_empty).then(|| tail.into_inner().into()),
+        log: log(exit, tail.into_inner()),
         ..Default::default()
     })
 }
@@ -638,12 +637,17 @@ fn remove(path: &Path) {
     };
 }
 
-/// Keeps the run's last 60 output lines, each cut at 2000 characters, for a failure with no diagnostics.
+/// Keeps the run's last 60 output lines, each cut at 2000 characters, for a failure.
 fn keep(tail: &mut VecDeque<String>, line: &str) {
     if tail.len() == 60 {
         tail.pop_front();
     }
     tail.push_back(line.chars().take(2000).collect());
+}
+
+/// The answer's `log`: the kept lines of any run that exits non-zero.
+fn log(exit: i64, tail: VecDeque<String>) -> Option<Vec<String>> {
+    (exit != 0).then(|| tail.into())
 }
 
 /// Runs `spec` in a process group of its own, each output line to `line`; its exit code.
@@ -1392,6 +1396,13 @@ mod tests {
         assert_eq!(copy_app(&root.join("Missing.app"), &out, "b6").unwrap_err(), "The build left no app.");
         assert!(std::fs::symlink_metadata(out.join("App.app")).is_err() && std::fs::symlink_metadata(outputs.join(".b6.app")).is_err());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn any_failed_run_answers_its_log() {
+        let tail = VecDeque::from(["ld: error".to_string()]);
+        assert_eq!(log(65, tail.clone()), Some(vec!["ld: error".to_string()]));
+        assert_eq!(log(0, tail), None);
     }
 
     #[test]

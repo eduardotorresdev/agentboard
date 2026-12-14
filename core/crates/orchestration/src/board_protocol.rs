@@ -534,7 +534,7 @@ pub struct IntentResult {
     pub state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xcode: Option<String>,
-    /// `build.run`: the build's last output lines, when it failed with no diagnostics.
+    /// `build.run`: the run's last output lines, when it exited non-zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
