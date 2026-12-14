@@ -592,7 +592,7 @@ fn test_device_name(mirror: &Path, slot: i64) -> String {
 
 /// The app a simulator build left: a real folder `*.app` of `<configuration>-iphonesimulator`
 /// (not `*-Runner.app`, a UI test's host) whose real path stays under `<derived>/Build/Products`;
-/// the only one, else the one `app` names. Otherwise the warning the answer carries.
+/// the one `app` names, else the only one. Otherwise the warning the answer carries.
 fn product(derived: &Path, configuration: &str, app: Option<&str>) -> Result<PathBuf, String> {
     let products = derived.canonicalize().map_err(|_| "The build left no app.")?.join("Build/Products");
     let mut found: Vec<(String, PathBuf)> = std::fs::read_dir(products.join(format!("{configuration}-iphonesimulator")))
@@ -610,9 +610,10 @@ fn product(derived: &Path, configuration: &str, app: Option<&str>) -> Result<Pat
     let names = found.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
     match (found.len(), app) {
         (0, _) => Err("The build left no app.".into()),
-        (1, _) => Ok(found.remove(0).1),
-        (_, None) => Err(format!("Several apps were built: {names}. Name one with `app`.")),
+        // Products keeps what earlier builds of the slot left: a lone app may be another's.
         (_, Some(app)) => found.into_iter().find(|(name, _)| name == app).map(|(_, real)| real).ok_or(format!("The build left no {app}; found: {names}.")),
+        (1, None) => Ok(found.remove(0).1),
+        (_, None) => Err(format!("Several apps were built: {names}. Name one with `app`.")),
     }
 }
 
@@ -1339,7 +1340,8 @@ mod tests {
         assert_eq!(take(None).unwrap_err(), "The build left no app.");
         std::fs::create_dir_all(folder.join("A.app")).unwrap();
         assert_eq!(take(None).unwrap(), folder.join("A.app"));
-        assert_eq!(take(Some("Other.app")).unwrap(), folder.join("A.app"));
+        assert_eq!(take(Some("Other.app")).unwrap_err(), "The build left no Other.app; found: A.app.");
+        assert_eq!(take(Some("A.app")).unwrap(), folder.join("A.app"));
         std::fs::create_dir_all(folder.join("B.app")).unwrap();
         assert_eq!(take(None).unwrap_err(), "Several apps were built: A.app, B.app. Name one with `app`.");
         assert_eq!(take(Some("B.app")).unwrap(), folder.join("B.app"));
