@@ -207,8 +207,8 @@ final class SimulatorStore {
         return record
     }
 
-    /// Takes the card off the board and shuts its device down. An iOS device stays installed;
-    /// an Android card's AVD goes with it.
+    /// Takes the card off the board and shuts its device down. An iOS device stays installed,
+    /// but for the one a host's card owns; an Android card's AVD goes with it.
     func remove(_ id: UUID) {
         guard let record = record(id) else { return }
         agents(record.host)?.dropConnections(touching: id)
@@ -217,8 +217,8 @@ final class SimulatorStore {
         opening[id] = nil
         refs[id] = nil
         let backend = backend(record.platform)
-        // An Android card may have made an AVD without being opened in this run.
-        if screens.removeValue(forKey: id) != nil || record.platform == .android {
+        // An Android card or a host's card may have made a device without being opened in this run.
+        if screens.removeValue(forKey: id) != nil || record.platform == .android || record.host != nil {
             Task { await backend.close(record, deleting: true) }
         }
         try? database?.deleteSimulator(id: id)
@@ -251,7 +251,7 @@ final class SimulatorStore {
         }
         try? database?.saveSimulator(simulators[index])
         agents(old.host)?.elementsChanged()
-        guard screens[id] != nil || old.platform == .android else { return }
+        guard screens[id] != nil || old.platform == .android || old.host != nil else { return }
         let wasShown = screens[id] != nil
         opening[id]?.cancel()
         opening[id] = nil
@@ -260,7 +260,8 @@ final class SimulatorStore {
         onScreenChange?(id)
         let backend = backend(old.platform)
         Task {
-            await backend.close(old, deleting: old.platform == .android)
+            // Android's AVD and a host card's own iOS device go; another iOS device stays.
+            await backend.close(old, deleting: true)
             if wasShown { show(id) }
         }
     }

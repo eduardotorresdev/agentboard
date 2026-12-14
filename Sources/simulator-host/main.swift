@@ -215,6 +215,22 @@ struct Catalog {
         }
         return catalog
     }
+
+    enum Pick: Equatable {
+        case existing(String)
+        case create(String)
+    }
+
+    /// The device a card opens: the UDID on record while it exists; else, for a card that owns its
+    /// device (`create`), a new one by that name; else a free one of the kind, never one made for
+    /// another card or a build (`agentboard-…`), or a new one named after the kind.
+    func pick(udid: String?, create: String?, kind: Kind, runtime: Runtime, taken: Set<String>) -> Pick {
+        let mine = { (device: Device) in create != nil || !device.name.hasPrefix("agentboard-") }
+        if let udid, let device = devices.first(where: { $0.udid == udid }), mine(device) { return .existing(device.udid) }
+        if let create { return .create(create) }
+        let free = devices.first { $0.kind == kind.identifier && $0.runtime == runtime.identifier && !taken.contains($0.udid) && mine($0) }
+        return free.map { .existing($0.udid) } ?? .create(kind.name)
+    }
 }
 
 // MARK: Cards
@@ -626,9 +642,15 @@ final class Host {
             return ["runtime": runtime.name, "deviceTypes": catalog.kinds.map { ["name": $0.name, "identifier": $0.identifier] }]
         case "open": return try open(card, params)
         case "close":
-            guard let screen = onMain({ screens.removeValue(forKey: card) }) else { return [:] }
-            onMain { screen.detach() }
-            _ = try? simctl(["shutdown", screen.udid])
+            if let screen = onMain({ screens.removeValue(forKey: card) }) {
+                onMain { screen.detach() }
+                _ = try? simctl(["shutdown", screen.udid])
+            }
+            // A host card's own device goes with it, by its UDID only.
+            if let udid = params["delete"] as? String, UUID(uuidString: udid) != nil {
+                _ = try? simctl(["shutdown", udid])
+                _ = try? simctl(["delete", udid])
+            }
             return [:]
         case "snapshot":
             let screen = try screen(card), kit = try onMain { try frameworks() }
@@ -672,20 +694,19 @@ final class Host {
         var catalog = try Catalog.read()
         guard let runtime = catalog.runtimes.first else { throw Failure(message: "No iOS runtime is installed.", code: "noRuntime") }
         let taken = onMain { Set(screens.values.map(\.udid)) }
-        var udid = (params["udid"] as? String).flatMap { wanted in catalog.devices.first { $0.udid == wanted }?.udid }
-        if udid == nil {
-            let wanted = params["deviceType"] as? String
-            guard let kind = catalog.kinds.first(where: { $0.name == wanted || $0.identifier == wanted })
-                    ?? catalog.kinds.first(where: { $0.name.hasPrefix("iPhone") }) ?? catalog.kinds.first else {
-                throw Failure(message: "No iOS device type is installed.", code: "noRuntime")
-            }
-            udid = catalog.devices.first { $0.kind == kind.identifier && $0.runtime == runtime.identifier && !taken.contains($0.udid) }?.udid
-            if udid == nil {
-                udid = try simctl(["create", kind.name, kind.identifier, runtime.identifier]).trimmingCharacters(in: .whitespacesAndNewlines)
-                catalog = try Catalog.read()
-            }
+        let wanted = params["deviceType"] as? String
+        guard let kind = catalog.kinds.first(where: { $0.name == wanted || $0.identifier == wanted })
+                ?? catalog.kinds.first(where: { $0.name.hasPrefix("iPhone") }) ?? catalog.kinds.first else {
+            throw Failure(message: "No iOS device type is installed.", code: "noRuntime")
         }
-        guard let udid else { throw Failure(message: "Couldn't find or create a device.") }
+        let udid: String
+        switch catalog.pick(udid: params["udid"] as? String, create: params["create"] as? String, kind: kind, runtime: runtime, taken: taken) {
+        case .existing(let found): udid = found
+        case .create(let name):
+            udid = try simctl(["create", name, kind.identifier, runtime.identifier]).trimmingCharacters(in: .whitespacesAndNewlines)
+            catalog = try Catalog.read()
+        }
+        guard !udid.isEmpty else { throw Failure(message: "Couldn't find or create a device.") }
         guard !taken.contains(udid) else { throw Failure(message: "That device is already on another card.") }
         let wasBooted = catalog.devices.first { $0.udid == udid }?.state == "Booted"
         // Boots headless if needed and returns once the system has finished starting.

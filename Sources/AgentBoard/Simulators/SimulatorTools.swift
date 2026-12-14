@@ -149,17 +149,9 @@ final class SimulatorTools {
     private func open(_ arguments: [String: Any], caller: UUID) async -> ToolResult {
         guard let agent = agents.record(caller) else { return .error("Only agents on the board can add simulators.") }
         let host = agents.host
-        let platform: SimulatorPlatform
-        switch (arguments["platform"] as? String)?.lowercased() {
-        case nil, "": platform = host == nil ? .ios : .android
-        case "ios": platform = .ios
-        case "android": platform = .android
-        case let other?: return .error("Unknown platform “\(other)”: use ios or android.")
-        }
+        let asked = arguments["platform"] as? String
+        guard let platform = Self.platform(asked, onHost: host != nil) else { return .error("Unknown platform “\(asked ?? "")”: use ios or android.") }
         if let refusal = MacBuildSettings.load().refusal(tool: "simulator_open", ios: platform == .ios, remote: host != nil) { return .error(refusal) }
-        if platform == .ios, let host {
-            return .error("iOS Simulators run only on the Mac the board is on, and your worktree is on \(host.name). Use platform android here, or a worktree on this Mac for iOS.")
-        }
         var device = (arguments["device"] as? String)?.trimmingCharacters(in: .whitespaces).nonEmpty
         if platform == .ios, let asked = device?.lowercased(), asked == "phone" || asked == "tablet" {
             device = asked == "phone" ? SimulatorPlatform.ios.defaultDeviceType : await store.ios.types().first { $0.hasPrefix("iPad") }
@@ -173,7 +165,8 @@ final class SimulatorTools {
             try await store.ready(record.id)
             let screen = store.screens[record.id]
             let address = platform == .ios ? "UDID \(screen?.address ?? "unknown")" : "serial \(screen?.address ?? "unknown") (for adb -s)"
-            return .text("Added \(platform.title) “\(record.name)”, connected to you: \(screen?.device ?? record.deviceType), \(screen?.runtime ?? ""), \(address). Booted.")
+            let text = "Added \(platform.title) “\(record.name)”, connected to you: \(screen?.device ?? record.deviceType), \(screen?.runtime ?? ""), \(address). Booted."
+            return .text([text, Self.guidance(for: record)].compactMap { $0 }.joined(separator: "\n\n"))
         } catch {
             return .error("Added simulator “\(record.name)”, connected to you, but its device didn't start: \(error.localizedDescription)")
         }
@@ -236,7 +229,21 @@ final class SimulatorTools {
             let id = record?.platform == .android ? "serial \(address ?? "none until booted") (for adb -s)" : "UDID \(address ?? record?.udid ?? "not created yet")"
             return "- \(simulator.name): \(record?.platform.title ?? "") \(device)\(runtime), \(id), \(state)"
         }
-        return "Connected simulators:\n" + lines.joined(separator: "\n")
+        let guidance = simulators.lazy.compactMap { self.store.record($0.id).flatMap(Self.guidance) }.first
+        return (["Connected simulators:\n" + lines.joined(separator: "\n"), guidance].compactMap { $0 }).joined(separator: "\n\n")
+    }
+
+    /// The platform simulator_open asked for, iOS by default on this Mac's board and Android on a
+    /// host's; nil when it names neither.
+    nonisolated static func platform(_ asked: String?, onHost: Bool) -> SimulatorPlatform? {
+        guard let asked = asked?.lowercased(), !asked.isEmpty else { return onHost ? .android : .ios }
+        return SimulatorPlatform(rawValue: asked)
+    }
+
+    /// What an agent on another machine needs to hear about an iOS card (B7): its shell can't reach it.
+    nonisolated static func guidance(for record: SimulatorRecord) -> String? {
+        guard record.platform == .ios, record.host != nil else { return nil }
+        return "This device runs on the user's Mac, not on your machine: your shell has no xcrun for it. Build and run your app on it with mac_build (action build, destination simulator); the result comes as a message saying whether the app is running. Inside the app, localhost is the Mac."
     }
 }
 
