@@ -53,7 +53,8 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
     own_folders(&mirror, slot_number)?;
     sync(remote, base, args.patch.as_ref().map(|patch| patch.0.as_slice()).unwrap_or_default(), &mirror, &slot, &out)?;
 
-    let container = container(args, &slot)?;
+    let folder = app_folder(&slot, args.directory.as_deref())?;
+    let container = container(args, &folder)?;
     // A simulator build goes to the card's device, which the app booted: none is made or booted here.
     let device = match args.destination.as_deref() {
         Some("simulator") => args.device.clone(),
@@ -68,7 +69,7 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
 
     let step = if args.action.as_deref() == Some("test") { "test" } else { "build" };
     let mut spec = crate::sandbox::wrap(
-        LaunchSpec { executable: command[0].clone(), arguments: command[1..].to_vec(), environment: HashMap::new(), directory: text(&slot) },
+        LaunchSpec { executable: command[0].clone(), arguments: command[1..].to_vec(), environment: HashMap::new(), directory: text(&folder) },
         &text(&slot),
         data,
     );
@@ -171,12 +172,12 @@ fn validate(args: &IntentArgs) -> Result<(), IntentError> {
     }
     owner(args)?;
     let scheme = args.scheme.as_deref().ok_or_else(|| invalid("Missing “scheme”."))?;
-    for (name, value) in [("scheme", Some(scheme)), ("configuration", args.configuration.as_deref()), ("project", args.project.as_deref()), ("workspace", args.workspace.as_deref())] {
+    for (name, value) in [("scheme", Some(scheme)), ("configuration", args.configuration.as_deref()), ("project", args.project.as_deref()), ("workspace", args.workspace.as_deref()), ("directory", args.directory.as_deref())] {
         if value.is_some_and(|value| !plain(value)) {
             return Err(invalid(format!("Invalid “{name}”.")));
         }
     }
-    for (name, value) in [("project", args.project.as_deref()), ("workspace", args.workspace.as_deref())] {
+    for (name, value) in [("project", args.project.as_deref()), ("workspace", args.workspace.as_deref()), ("directory", args.directory.as_deref())] {
         if value.is_some_and(|value| value.starts_with('/') || value.split('/').any(|part| part == "..")) {
             return Err(invalid(format!("“{name}” must be a path inside the repository.")));
         }
@@ -263,21 +264,33 @@ fn command(args: &IntentArgs, container: Option<(&str, &str)>, destination: &str
     list
 }
 
-/// The workspace or project to build: the one given, else the only one at the repo root.
-fn container(args: &IntentArgs, slot: &Path) -> Result<Option<(&'static str, String)>, IntentError> {
+/// The app's folder, `<slot>/<directory>` by its real path: a folder inside the slot's real path,
+/// which a link the repository holds could otherwise take anywhere on this Mac.
+fn app_folder(slot: &Path, directory: Option<&str>) -> Result<PathBuf, IntentError> {
+    let real = slot.canonicalize().map_err(|error| failed(error.to_string()))?;
+    let folder = real.join(directory.unwrap_or_default()).canonicalize().ok().filter(|folder| folder.is_dir() && folder.starts_with(&real));
+    folder.ok_or_else(|| invalid("“directory” isn't a folder in the repository."))
+}
+
+/// The workspace or project to build, relative to the app's folder: the one given, else the
+/// only one in that folder.
+fn container(args: &IntentArgs, folder: &Path) -> Result<Option<(&'static str, String)>, IntentError> {
     if let Some(workspace) = &args.workspace {
         return Ok(Some(("-workspace", workspace.clone())));
     }
     if let Some(project) = &args.project {
         return Ok(Some(("-project", project.clone())));
     }
-    let names: Vec<String> = std::fs::read_dir(slot).map(|read| read.filter_map(|entry| entry.ok()).map(|entry| entry.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+    let names: Vec<String> = std::fs::read_dir(folder).map(|read| read.filter_map(|entry| entry.ok()).map(|entry| entry.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
     for (flag, suffix) in [("-workspace", ".xcworkspace"), ("-project", ".xcodeproj")] {
         let found: Vec<&String> = names.iter().filter(|name| name.ends_with(suffix)).collect();
         match found.len() {
             0 => continue,
             1 => return Ok(Some((flag, found[0].clone()))),
-            _ => return Err(invalid(format!("More than one {suffix} at the repository root; name one."))),
+            _ => return Err(invalid(match &args.directory {
+                Some(directory) => format!("More than one {suffix} in {directory}; name one."),
+                None => format!("More than one {suffix} at the repository root; name one."),
+            })),
         }
     }
     // None at the root: xcodebuild finds a Swift package itself.
@@ -878,6 +891,32 @@ mod tests {
         for app in ["App", "a/App.app", "../App.app", ".app", "-App.app", "App;x.app", "App.app/x", ""] {
             assert_eq!(with("build", Some(udid), Some(app)).unwrap_err().message, "Invalid “app”.", "{app}");
         }
+    }
+
+    #[test]
+    fn directory_is_a_folder_inside_the_repository() {
+        let with = |directory: &str| validate(&IntentArgs { directory: Some(directory.into()), ..args("build") });
+        assert!(with("apps/mobile").is_ok());
+        assert!(with(".").is_ok());
+        for bad in ["../x", "apps/../../x", "/etc", "-C", "a;b", "a\nb", ""] {
+            assert_eq!(with(bad).unwrap_err().code, "invalid", "{bad}");
+        }
+        let root = scratch("directory");
+        let slot = root.join("slot");
+        std::fs::create_dir_all(slot.join("apps/mobile")).unwrap();
+        std::fs::create_dir_all(root.join("outside")).unwrap();
+        std::fs::write(slot.join("file"), "x").unwrap();
+        std::os::unix::fs::symlink(root.join("outside"), slot.join("out")).unwrap();
+        std::os::unix::fs::symlink(slot.join("apps"), slot.join("inner")).unwrap();
+        assert_eq!(app_folder(&slot, None).unwrap(), slot);
+        assert_eq!(app_folder(&slot, Some("apps/mobile")).unwrap(), slot.join("apps/mobile"));
+        // A link the repository holds counts where it leads.
+        assert_eq!(app_folder(&slot, Some("inner/mobile")).unwrap(), slot.join("apps/mobile"));
+        for bad in ["missing", "file", "out"] {
+            let error = app_folder(&slot, Some(bad)).unwrap_err();
+            assert_eq!((error.code.as_str(), error.message.as_str()), ("invalid", "“directory” isn't a folder in the repository."), "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

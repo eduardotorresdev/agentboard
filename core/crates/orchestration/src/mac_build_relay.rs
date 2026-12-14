@@ -32,6 +32,7 @@ impl<'a> ToolProvider<Turn<'a>> for MacBuildRelay {
                     "configuration": {"type": "string", "description": "Debug by default, Release for archive."},
                     "simulator": {"type": "string", "description": "Which connected simulator card, by name or id. Needed only when several are connected."},
                     "app": {"type": "string", "description": "The product to take (Name.app) when the build leaves more than one."},
+                    "directory": {"type": "string", "description": "The app's folder inside the repository (where `package.json` or the Xcode project is). The root when left out."},
                 }, "required": ["action", "scheme"]}),
             ),
             tool(

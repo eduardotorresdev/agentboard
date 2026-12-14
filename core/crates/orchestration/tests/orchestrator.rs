@@ -1033,6 +1033,7 @@ fn the_tools_are_listed_with_their_instructions() {
     assert_eq!(build["properties"]["destination"]["enum"], json!(["device", "macos", "simulator"]));
     assert_eq!(build["properties"]["simulator"]["type"], "string");
     assert_eq!(build["properties"]["app"]["type"], "string");
+    assert_eq!(build["properties"]["directory"]["description"], "The app's folder inside the repository (where `package.json` or the Xcode project is). The root when left out.");
     assert_eq!(build["required"], json!(["action", "scheme"]));
     let start = &tools[3]["inputSchema"];
     assert_eq!(start["required"], json!(["command"]));
