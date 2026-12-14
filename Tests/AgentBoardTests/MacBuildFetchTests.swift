@@ -99,7 +99,7 @@ struct MacBuildFetchTests {
         #expect(MacBuildTools.installArguments(udid: udid, app: "/data/build-outputs/b1/App.app")
                 == ["simctl", "install", udid, "/data/build-outputs/b1/App.app"])
         #expect(MacBuildTools.launchArguments(udid: udid, bundle: "com.example.app", stdout: "/s/out.log", stderr: "/s/err.log")
-                == ["simctl", "launch", "--stdout=/s/out.log", "--stderr=/s/err.log", udid, "com.example.app"])
+                == ["simctl", "launch", "--terminate-running-process", "--stdout=/s/out.log", "--stderr=/s/err.log", udid, "com.example.app"])
         #expect(MacBuildTools.launchEnvironment == ["SIMCTL_CHILD_NSUnbufferedIO": "YES"])
     }
 
@@ -118,6 +118,17 @@ struct MacBuildFetchTests {
         let notInstalled = MacBuildTools.launched(simulator: "iPhone 17", bundle: "com.example.app", install: refused, output: "")
         #expect(notInstalled == .init(simulator: "iPhone 17", bundle: "com.example.app", error: "simctl install failed: The app is not signed.", output: ""))
 
+        let longer = String(repeating: "y", count: 4500) + "not signed"
+        let failedLong = MacBuildTools.launched(simulator: "iPhone 17", bundle: "com.example.app", install: refused, output: longer)
+        #expect(failedLong.output == String(longer.suffix(4000)))
+
+        let slow = CoreClient.Ran(status: Machine.timedOut)
+        #expect(MacBuildTools.launched(simulator: "iPhone 17", bundle: "com.example.app", install: slow).error == "simctl install timed out after 120 s.")
+        #expect(MacBuildTools.launched(simulator: "iPhone 17", bundle: "com.example.app", install: installed, launch: slow).error
+                == "simctl launch timed out after 30 s.")
+        #expect(MacBuildTools.launched(simulator: "iPhone 17", refused: MacBuildSettings.noConsent, bundle: "com.example.app")
+                == .init(simulator: "iPhone 17", error: "This Mac doesn't accept code from other machines. The user turns it on in Settings → Mac build."))
+
         let notLaunched = MacBuildTools.launched(simulator: "iPhone 17", bundle: "com.example.app", install: installed, launch: CoreClient.Ran(status: 0))
         #expect(notLaunched.error == "simctl launch failed: it didn't run." && notLaunched.pid == nil)
 
@@ -127,6 +138,63 @@ struct MacBuildFetchTests {
             #expect(MacBuildTools.launched(simulator: "iPhone 17", bundle: bundle, install: installed, launch: started, alive: true)
                     == .init(simulator: "iPhone 17", error: "The app's bundle id isn't valid."), "\(bundle ?? "nil")")
         }
+    }
+
+    /// A bounded run ends its own wait: a program that outlives it, or leaves a child holding its
+    /// pipes, answers `timedOut` in about the time given.
+    @Test func aBoundedRunEndsItsOwnWait() {
+        let quick = Machine.runLocally("/bin/echo", ["hi"], timeout: 10)
+        #expect(quick?.status == 0 && String(decoding: quick?.output ?? Data(), as: UTF8.self) == "hi\n")
+        for script in ["sleep 5", "sleep 5 & echo started"] {
+            let start = Date()
+            let ran = Machine.runLocally("/bin/sh", ["-c", script], timeout: 0.5)
+            #expect(ran?.status == Machine.timedOut, "\(script)")
+            #expect(Date().timeIntervalSince(start) < 3, "\(script)")
+        }
+    }
+
+    /// Contract B4's checks before the queue, in order: consent, the action, an iOS card, booted.
+    @MainActor @Test func theChecksBeforeTheQueueKeepTheirOrder() async {
+        let ios = SimulatorRecord(id: UUID(), worktree: "/w", name: "iPhone 17", deviceType: "iPhone 17", frame: .zero)
+        var android = ios
+        android.platform = .android
+        android.name = "Pixel 7"
+        var asked: [String] = []
+        let check = { (consent: String?, destination: String?, action: String?, card: Result<SimulatorRecord, SimulatorTools.Refusal>,
+                       boot: Result<String, SimulatorTools.Refusal>) async -> String in
+            let result = await MacBuildTools.preQueue(consent: consent, destination: destination, action: action,
+                                                      card: { asked.append("card"); return card },
+                                                      boot: { _ in asked.append("boot"); return try boot.get() })
+            switch result {
+            case .failure(let refusal): return refusal.text
+            case .success(let card): return card?.udid ?? "no card"
+            }
+        }
+        let udid = "8E2C1A40-5B7D-4C3E-9F10-2A6B7C8D9E0F"
+        let none = SimulatorTools.Refusal(text: SimulatorTools.openFirst), down = SimulatorTools.Refusal(text: "The simulator didn't start: no runtime")
+        #expect(await check(MacBuildSettings.noConsent, "simulator", "test", .failure(none), .failure(down)) == MacBuildSettings.noConsent)
+        #expect(await check(nil, "simulator", "test", .failure(none), .failure(down)) == "“simulator” only builds; use test or archive without it.")
+        #expect(asked.isEmpty)
+        #expect(await check(nil, "simulator", nil, .failure(none), .failure(down)) == "Open an iOS simulator first: simulator_open with platform ios.")
+        #expect(await check(nil, "simulator", "build", .success(android), .failure(down)) == "Pixel 7 is an Android emulator; mac_build runs iOS apps.")
+        #expect(asked == ["card", "card"])
+        #expect(await check(nil, "simulator", "build", .success(ios), .failure(down)) == "The simulator didn't start: no runtime")
+        #expect(await check(nil, "simulator", "build", .success(ios), .success(udid)) == udid)
+        #expect(await check(nil, "device", "test", .failure(none), .failure(down)) == "no card")
+        #expect(asked == ["card", "card", "card", "boot", "card", "boot"])
+    }
+
+    /// Every tool that needs the card's device says the same when it doesn't start.
+    @Test func aDeviceThatDoesntStartIsSaidOneWay() async throws {
+        struct Down: LocalizedError { var errorDescription: String? { "No iOS runtime is installed." } }
+        let refusal = { (ready: () async throws -> String?) async -> String? in
+            do { _ = try await SimulatorTools.booted(ready) } catch { return error.localizedDescription }
+            return nil
+        }
+        #expect(await refusal { throw Down() } == "The simulator didn't start: No iOS runtime is installed.")
+        #expect(await refusal { nil } == "The simulator didn't start: it has no device.")
+        #expect(await refusal { "not-a-udid" } == "The simulator didn't start: it has no device.")
+        #expect(try await SimulatorTools.booted { "8E2C1A40-5B7D-4C3E-9F10-2A6B7C8D9E0F" } == "8E2C1A40-5B7D-4C3E-9F10-2A6B7C8D9E0F")
     }
 
     @Test func anAnswerCarryingProgramOutputSaysSoFirst() throws {

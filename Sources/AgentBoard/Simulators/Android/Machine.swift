@@ -53,6 +53,52 @@ struct Machine: Sendable {
         return CoreClient.Ran(status: process.terminationStatus, output: outputData, error: errorData)
     }
 
+    /// The status `runLocally(…, timeout:)` answers when the program didn't end in time.
+    static let timedOut: Int32 = -1
+
+    /// `runLocally` that gives up after `timeout` seconds: it kills the program and answers
+    /// `timedOut` with what it printed so far, without waiting for the pipes to close (a process
+    /// the program started may still hold them).
+    static func runLocally(_ executable: String, _ arguments: [String], environment: [String: String] = [:], timeout: Double) -> CoreClient.Ran? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        if !environment.isEmpty { process.environment = ProcessInfo.processInfo.environment.merging(environment) { $1 } }
+        process.standardInput = FileHandle.nullDevice
+        let output = Pipe(), error = Pipe()
+        process.standardOutput = output
+        process.standardError = error
+        let lock = NSLock()
+        var printed = [Data(), Data()]
+        let closed = DispatchGroup()
+        for (index, pipe) in [output, error].enumerated() {
+            closed.enter()
+            pipe.fileHandleForReading.readabilityHandler = { handle in
+                let data = handle.availableData
+                guard !data.isEmpty else {
+                    handle.readabilityHandler = nil
+                    closed.leave()
+                    return
+                }
+                lock.withLock { printed[index].append(data) }
+            }
+        }
+        let ended = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in ended.signal() }
+        let stopReading = { [output, error] in for pipe in [output, error] { pipe.fileHandleForReading.readabilityHandler = nil } }
+        guard (try? process.run()) != nil else {
+            stopReading()
+            return nil
+        }
+        let deadline = DispatchTime.now() + timeout
+        guard ended.wait(timeout: deadline) == .success, closed.wait(timeout: deadline) == .success else {
+            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            stopReading()
+            return lock.withLock { CoreClient.Ran(status: timedOut, output: printed[0], error: printed[1]) }
+        }
+        return lock.withLock { CoreClient.Ran(status: process.terminationStatus, output: printed[0], error: printed[1]) }
+    }
+
     static func connectLocally(_ port: UInt16) -> Int32? {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }

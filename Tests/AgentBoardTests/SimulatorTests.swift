@@ -3,6 +3,7 @@ import Testing
 @testable import AgentBoard
 @testable import simulator_host
 import AgentRuntime
+import Connections
 
 /// Simulator cards: where a click lands on the device, how a snapshot names its elements, and
 /// what the database keeps.
@@ -109,21 +110,80 @@ struct SimulatorTests {
         #expect(SimulatorTools.guidance(for: record(.android, host: host)) == nil)
     }
 
-    /// simulator_forward takes a port from 1024 to 65535, only for a host's iOS card, only with consent.
+    /// simulator_forward in E1's order: an Android card, a caller on this Mac's board, consent (not
+    /// for `close`), then a port from 1024 to 65535.
     @Test func simulatorForwardTakesAHostsIOSCardAndAPortInRange() throws {
         let on = MacBuildSettings(acceptRemote: true), off = MacBuildSettings(acceptRemote: false)
         let refusal = { (arguments: [String: Any], card: SimulatorRecord, settings: MacBuildSettings) -> String? in
-            if case .failure(let refused) = SimulatorTools.forwardPort(arguments, card: card, settings: settings) { return refused.text }
+            if case .failure(let refused) = SimulatorTools.forwardPort(arguments, card: card, remote: card.host != nil, settings: settings) { return refused.text }
             return nil
         }
         let range = "`port` must be a number from 1024 to 65535."
-        #expect(refusal(["port": 8081], record(host: nil), on) == "Your worktree is on this Mac: localhost in the simulator is already yours.")
-        #expect(refusal(["port": 8081], record(.android, host: host), on) == "simulator_forward is for iOS cards; Android reaches your machine with adb reverse.")
+        let android = "simulator_forward is for iOS cards; Android reaches your machine with adb reverse."
+        #expect(refusal(["port": 8081], record(host: nil), off) == "Your worktree is on this Mac: localhost in the simulator is already yours.")
+        #expect(refusal(["port": 8081], record(.android, host: host), off) == android)
+        #expect(refusal(["port": 8081], record(.android, host: nil), on) == android)
         #expect(refusal(["port": 8081], record(host: host), off) == "This Mac doesn't accept code from other machines. The user turns it on in Settings → Mac build.")
+        #expect(refusal(["port": 80, "close": true], record(host: host), off) == range)
+        #expect(try SimulatorTools.forwardPort(["port": 8081, "close": true], card: record(host: host), remote: true, settings: off).get() == 8081)
         for port: Any in [1023, 65536, 0, -1, "8081", 8081.5] { #expect(refusal(["port": port], record(host: host), on) == range, "\(port)") }
         #expect(refusal([:], record(host: host), on) == range)
-        #expect(try SimulatorTools.forwardPort(["port": 1024], card: record(host: host), settings: on).get() == 1024)
-        #expect(try SimulatorTools.forwardPort(["port": 65535], card: record(host: host), settings: on).get() == 65535)
+        #expect(try SimulatorTools.forwardPort(["port": 1024], card: record(host: host), remote: true, settings: on).get() == 1024)
+        #expect(try SimulatorTools.forwardPort(["port": 65535], card: record(host: host), remote: true, settings: on).get() == 65535)
+    }
+
+    /// The tools' consent (B6 amended): a host's call on an iOS card, but for close, list and ending a forward.
+    @Test func consentGatesAHostsIOSCardButClosingListingAndEndingAForward() {
+        let off = MacBuildSettings(acceptRemote: false), on = MacBuildSettings(acceptRemote: true)
+        let refused = { (tool: String, arguments: [String: Any], card: SimulatorRecord, remote: Bool, settings: MacBuildSettings) in
+            SimulatorTools.consentRefusal(tool, arguments: arguments, card: card, remote: remote, settings: settings)
+        }
+        for tool in ["simulator_snapshot", "simulator_tap", "simulator_app", "simulator_logs", "simulator_forward"] {
+            #expect(refused(tool, [:], record(host: host), true, off) == MacBuildSettings.noConsent, "\(tool)")
+            #expect(refused(tool, [:], record(host: host), true, on) == nil)
+            #expect(refused(tool, [:], record(.android, host: host), true, off) == nil)
+            #expect(refused(tool, [:], record(host: nil), false, off) == nil)
+        }
+        for (tool, arguments) in [("simulator_close", [:]), ("simulator_list", [:]), ("simulator_forward", ["close": true])] as [(String, [String: Any])] {
+            #expect(refused(tool, arguments, record(host: host), true, off) == nil, "\(tool)")
+        }
+        #expect(refused("simulator_forward", ["close": false], record(host: host), true, off) == MacBuildSettings.noConsent)
+    }
+
+    /// A card's line in simulator_list ends with what it forwards.
+    @Test func aCardsListLineEndsWithItsForwards() {
+        #expect(SimulatorTools.listLine(record(host: host), screen: nil, forwards: [8081, 3000])
+            == "- iPhone 17: iOS Simulator iPhone 17, UDID not created yet, not started (any simulator tool boots it), forwards: 8081, 3000")
+        #expect(SimulatorTools.listLine(record(host: host), screen: nil, forwards: []).hasSuffix("boots it)"))
+    }
+
+    /// Taking a card off or changing its device closes the device when it was open, an Android card's, or a host card's.
+    @Test func aHostsCardAlwaysLosesItsDevice() {
+        #expect(!SimulatorStore.closesDevice(record(host: nil), wasOpen: false))
+        #expect(SimulatorStore.closesDevice(record(host: nil), wasOpen: true))
+        #expect(SimulatorStore.closesDevice(record(host: host), wasOpen: false))
+        #expect(SimulatorStore.closesDevice(record(.android, host: nil), wasOpen: false))
+    }
+
+    /// A card's output files go with it and with a new device type, and so does its last launch.
+    @MainActor @Test func aCardsOutputGoesWithItAndWithANewDevice() throws {
+        let store = SimulatorStore(database: nil)
+        let changed = store.add(to: "/w", at: .zero).id, removed = store.add(to: "/w", at: .zero).id
+        for id in [changed, removed] {
+            let files = SimulatorTools.freshOutputFiles(of: id)
+            try Data("hi".utf8).write(to: URL(fileURLWithPath: files.stdout))
+            store.launches[id] = ("com.a", 42)
+        }
+        store.setDeviceType("iPhone 17 Pro", for: changed)
+        store.remove(removed)
+        for id in [changed, removed] {
+            #expect(!FileManager.default.fileExists(atPath: SimulatorTools.outputFiles(of: id).stdout))
+            #expect(store.launches[id] == nil)
+        }
+        try? FileManager.default.removeItem(at: SimulatorTools.outputFolder(of: changed))
+        // An agent's device argument becomes a name only cleaned.
+        let raw = "iPhone 17\n\u{202E}evil"
+        #expect(store.add(deviceType: raw, to: "/w", at: .zero).name == BoardName.clean(raw))
     }
 
     /// A forward belongs to one card: asked again it holds, another card can't take its port, a busy
@@ -146,18 +206,67 @@ struct SimulatorTests {
         #expect(failure { try store.forward(5001, for: a, answers: free, relay: { _, _ in nil }) } == "Port 5001 is already in use on the Mac.")
         #expect(listening == [8081])
         _ = try store.forward(3000, for: a, answers: free, relay: relay)
-        #expect(store.forwardList(of: a) == "forwards: 8081, 3000")
-        #expect(store.forwardList(of: b) == nil)
+        #expect(store.forwardedPorts(of: a) == [8081, 3000])
+        #expect(store.forwardedPorts(of: b).isEmpty)
 
-        #expect(store.unforward(8081, for: a))
-        #expect(!store.unforward(8081, for: a))
+        #expect(try store.forward(8081, for: a, close: true, answers: free, relay: relay) == "Stopped forwarding port 8081.")
+        #expect(failure { try store.forward(8081, for: a, close: true, answers: free, relay: relay) } == "Port 8081 isn't forwarded.")
+        #expect(failure { try store.forward(9999, for: b, close: true, answers: { _ in true }, relay: relay) } == "Port 9999 isn't forwarded.")
+        #expect(listening == [8081, 3000])
         #expect(stopped == [8081])
-        #expect(store.forwardList(of: a) == "forwards: 3000")
+        #expect(store.forwardedPorts(of: a) == [3000])
 
         store.remove(a)
         #expect(stopped == [8081, 3000])
-        #expect(store.forwardList(of: a) == nil)
+        #expect(store.forwardedPorts(of: a).isEmpty)
         #expect(try store.forward(3000, for: b, answers: free, relay: relay) == "Forwarding port 3000: localhost:3000 in “Phone B” reaches port 3000 on your machine.")
+    }
+
+    /// At most 8 ports a card: asked again holds first, then the cap, then the other card and the probe.
+    @MainActor @Test func aCardForwardsEightPortsAtMost() throws {
+        let store = SimulatorStore(database: nil)
+        let a = store.add(to: "/w", at: .zero, named: "Phone A").id, b = store.add(to: "/w", at: .zero, named: "Phone B").id
+        let relay = { (_: UInt16, _: @escaping @Sendable () -> Int32?) -> (() -> Void)? in {} }
+        let free = { (_: UInt16) in false }
+        _ = try store.forward(9000, for: b, answers: free, relay: relay)
+        for port in UInt16(8000)..<8008 { _ = try store.forward(port, for: a, answers: free, relay: relay) }
+        let cap = "“Phone A” already forwards 8 ports: close one with `close: true`."
+        #expect(try store.forward(8003, for: a, answers: free, relay: relay) == "Already forwarded.")
+        #expect(failure { try store.forward(8100, for: a, answers: free, relay: relay) } == cap)
+        #expect(failure { try store.forward(9000, for: a, answers: { _ in true }, relay: relay) } == cap)
+        _ = try store.forward(8000, for: a, close: true, answers: free, relay: relay)
+        #expect(failure { try store.forward(9000, for: a, answers: { _ in true }, relay: relay) } == "Port 9000 is forwarded for “Phone B”.")
+    }
+
+    /// The opener a host card's forward reads at each connection reaches its host's port, and nothing
+    /// without consent; forgetting the host ends its cards' forwards and no other.
+    @MainActor @Test func aHostCardsForwardOpensItsHostOnlyWithConsentAndEndsWithTheHost() throws {
+        let store = SimulatorStore(database: nil)
+        final class Opened: @unchecked Sendable { var calls: [String] = [] }
+        let opened = Opened()
+        store.openStream = { host, port in
+            opened.calls.append("\(host.uuidString.prefix(4)):\(port)")
+            return 7
+        }
+        let card = store.add(to: "/w", on: host, at: .zero).id, local = store.add(to: "/w", at: .zero).id
+        var openers: [@Sendable () -> Int32?] = [], stopped: [UInt16] = []
+        let relay = { (port: UInt16, open: @escaping @Sendable () -> Int32?) -> (() -> Void)? in
+            openers.append(open)
+            return { stopped.append(port) }
+        }
+        final class Consent: @unchecked Sendable { var on = true }
+        let consent = Consent()
+        _ = try store.forward(8081, for: card, answers: { _ in false }, relay: relay, consent: { consent.on })
+        _ = try store.forward(3000, for: local, answers: { _ in false }, relay: relay, consent: { consent.on })
+        #expect(openers[0]() == 7)
+        #expect(opened.calls == ["6F1D:8081"])
+        consent.on = false
+        #expect(openers[0]() == nil)
+        #expect(opened.calls == ["6F1D:8081"])
+
+        store.endForwards(on: host)
+        #expect(stopped == [8081])
+        #expect(store.forwardedPorts(of: card).isEmpty && store.forwardedPorts(of: local) == [3000])
     }
 
     private func failure(_ body: () throws -> String) -> String? {

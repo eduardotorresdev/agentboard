@@ -48,12 +48,13 @@ struct MacBuildSettings: Codable, Equatable {
     /// `simulator_open` for iOS: each builds or runs that machine's code here.
     static let consentTools: Set<String> = ["mac_build", "mac_sign", "simulator_forward", "simulator_app"]
 
+    /// B6's one refusal for every call from another machine while consent is off.
+    static let noConsent = "This Mac doesn't accept code from other machines. The user turns it on in Settings → Mac build."
+
     /// The refusal for a call of `tool`, or nil when it may go on. `remote`: the call comes through
     /// a host's store; `ios`: it opens an iOS simulator.
     func refusal(tool: String, ios: Bool = false, remote: Bool) -> String? {
-        if remote, !acceptRemote, Self.consentTools.contains(tool) || (tool == "simulator_open" && ios) {
-            return "This Mac doesn't accept code from other machines. The user turns it on in Settings → Mac build."
-        }
+        if remote, !acceptRemote, Self.consentTools.contains(tool) || (tool == "simulator_open" && ios) { return Self.noConsent }
         if tool == "mac_sign", !allowSigning { return "Signing is off on this Mac." }
         return nil
     }
