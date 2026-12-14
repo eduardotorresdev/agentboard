@@ -102,28 +102,15 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
         None
     };
     let real_slot = slot.canonicalize().map_err(|error| failed(error.to_string()))?;
+    let prepared = preparation(package.as_ref(), &folder);
     let pnpm = package.is_some() && dependencies(&folder, &real_slot).1[0] == "pnpm";
     let caches = caches.canonicalize().unwrap_or(caches);
-    let environment = if package.is_some() { environment(&user_path(), std::env::var("LANG").ok().as_deref(), &caches, pnpm) } else { HashMap::new() };
-    // Every command of the run, the preparation's included, runs under the build's profile: install scripts are the repository's code.
-    let launch = |command: &[String], directory: &Path| {
-        let mut spec = crate::sandbox::wrap(
-            LaunchSpec { executable: command[0].clone(), arguments: command[1..].to_vec(), environment: environment.clone(), directory: text(directory) },
-            &text(&slot),
-            data,
-        );
-        if let Some(profile) = &profile {
-            spec.arguments = ["-p".to_string(), profile.clone(), spec.executable].into_iter().chain(spec.arguments).collect();
-            spec.executable = "/usr/bin/sandbox-exec".into();
-        }
-        spec
-    };
-    if let Some(package) = &package {
+    let environment = if prepared.is_some() { environment(&user_path(), std::env::var("LANG").ok().as_deref(), &caches, pnpm) } else { HashMap::new() };
+    let launch = |command: &[String], directory: &Path| launch(command, directory, &environment, &slot, data, profile.as_deref());
+    if let Some(prepared) = prepared {
         let path = environment.get("PATH").cloned().unwrap_or_default();
         let step = |name: &str, command: &[String], directory: &Path| -> Result<(i64, VecDeque<String>), IntentError> {
-            if !found(&command[0], &path) {
-                return Err(IntentError { code: "tools".into(), message: missing(&command[0]) });
-            }
+            installed(&command[0], &path)?;
             say(name, command.join(" "));
             let tail = RefCell::new(VecDeque::new());
             let exit = execute(id, &launch(command, directory), &|line| {
@@ -133,7 +120,7 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
             Ok((exit, tail.into_inner()))
         };
         let stamps = mirror.join("stamps").join(slot_number.to_string());
-        if let Some((exit, command, log)) = prepare(&folder, &real_slot, listed(package, "expo"), ios_tracked, &stamps, &step)? {
+        if let Some((exit, command, log)) = prepare(&folder, &real_slot, prepared, ios_tracked, &stamps, &step)? {
             return Ok(IntentResult { id: Some(id.into()), exit: Some(exit), diagnostics: Some(Vec::new()), tests: Some(Vec::new()), artifacts: Some(Vec::new()), command: Some(command), state: args.state.clone(), log: Some(log.into()), ..Default::default() });
         }
     }
@@ -362,44 +349,138 @@ fn container(args: &IntentArgs, folder: &Path, javascript: bool) -> Result<Optio
     Ok(None)
 }
 
+/// A command of the run as the launcher starts it, under the build's profile when there is one:
+/// every command, the preparation's included, since install scripts are the repository's code.
+fn launch(command: &[String], directory: &Path, environment: &HashMap<String, String>, slot: &Path, data: &Path, profile: Option<&str>) -> LaunchSpec {
+    let mut spec = crate::sandbox::wrap(LaunchSpec { executable: command[0].clone(), arguments: command[1..].to_vec(), environment: environment.clone(), directory: text(directory) }, &text(slot), data);
+    if let Some(profile) = profile {
+        spec.arguments = ["-p".to_string(), profile.to_string(), spec.executable].into_iter().chain(spec.arguments).collect();
+        spec.executable = "/usr/bin/sandbox-exec".into();
+    }
+    spec
+}
+
+/// Code `tools` when a preparation's program is not on `path`.
+fn installed(program: &str, path: &str) -> Result<(), IntentError> {
+    if found(program, path) { Ok(()) } else { Err(IntentError { code: "tools".into(), message: missing(program) }) }
+}
+
 /// The failed step of a preparation: its exit code, argument array and last lines.
 type Failure = (i64, Vec<String>, VecDeque<String>);
 
-/// Readies a React Native or Expo app in `folder` for xcodebuild: its packages, for Expo its
-/// `ios` folder when the repository holds none, and its pods. `step` runs one command (its
-/// progress name, argument array, folder); a step whose inputs, stamped in `stamps`, did not
-/// change and whose output folder is there is skipped. The failed step, if one fails.
-fn prepare(folder: &Path, slot: &Path, expo: bool, ios_tracked: bool, stamps: &Path, step: &dyn Fn(&str, &[String], &Path) -> Result<(i64, VecDeque<String>), IntentError>) -> Result<Option<Failure>, IntentError> {
+/// What a prepared run readies: a React Native or Expo app, or a native app's pods (a
+/// `<directory>/Podfile` with no JavaScript trigger).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Prepared {
+    JavaScript { expo: bool },
+    Pods,
+}
+
+/// What `folder` needs before xcodebuild: a JavaScript app (`package` lists React Native or Expo),
+/// else the pods of its own `Podfile`, else nothing.
+fn preparation(package: Option<&Value>, folder: &Path) -> Option<Prepared> {
+    match package {
+        Some(package) => Some(Prepared::JavaScript { expo: listed(package, "expo") }),
+        None if regular(&folder.join("Podfile")) => Some(Prepared::Pods),
+        None => None,
+    }
+}
+
+/// Readies an app in `folder` for xcodebuild: for a JavaScript app its packages, for Expo its
+/// `ios` folder when the repository holds none, and its pods; for `Prepared::Pods`, only the pods
+/// of `folder`. `step` runs one command (its progress name, argument array, folder). A step whose
+/// inputs, stamped in `stamps`, did not change and whose output is there is skipped; a stamp is
+/// removed before its step and written, hashed anew, only after it succeeded. The failed step, if
+/// one fails.
+fn prepare(folder: &Path, slot: &Path, prepared: Prepared, ios_tracked: bool, stamps: &Path, step: &dyn Fn(&str, &[String], &Path) -> Result<(i64, VecDeque<String>), IntentError>) -> Result<Option<Failure>, IntentError> {
     let _ = std::fs::create_dir_all(stamps);
-    let run = |name: &str, command: Vec<String>, directory: &Path| -> Result<Option<Failure>, IntentError> {
-        let (exit, log) = step(name, &command, directory)?;
-        Ok((exit != 0).then_some((exit, command, log)))
+    let run = |name: &str, command: &[String], directory: &Path| -> Result<Option<Failure>, IntentError> {
+        let (exit, log) = step(name, command, directory)?;
+        Ok((exit != 0).then(|| (exit, command.to_vec(), log)))
     };
-    let (lock_folder, install, inputs) = dependencies(folder, slot);
-    let deps = stamp(&install, &inputs, "");
-    if !fresh(&stamps.join("deps"), &deps, &lock_folder.join("node_modules")) {
-        if let Some(failure) = run("deps", install, &lock_folder)? {
-            return Ok(Some(failure));
+    // The stamp the pods follow; `None` when unreadable, so neither pods nor prebuild is fresh.
+    let mut deps = Some(String::new());
+    let pods_folder = match prepared {
+        Prepared::Pods => folder.to_path_buf(),
+        Prepared::JavaScript { expo } => {
+            let (lock_folder, install, mut files) = dependencies(folder, slot);
+            files.extend([folder.join("package.json"), lock_folder.join("package.json")]);
+            files.dedup();
+            let hash = || patches(&lock_folder).and_then(|patches| stamp(&install, &[files.clone(), patches].concat(), ""));
+            let file = stamps.join("deps");
+            let mut now = hash();
+            if !fresh(&file, now.as_deref(), &lock_folder.join("node_modules")) {
+                let _ = std::fs::remove_file(&file);
+                if let Some(failure) = run("deps", &install, &lock_folder)? {
+                    return Ok(Some(failure));
+                }
+                now = hash();
+                write_stamp(&file, now.as_deref());
+            }
+            deps = now;
+            if expo && !ios_tracked {
+                if let Some(failure) = prebuild(folder, deps.as_deref(), stamps, &run)? {
+                    return Ok(Some(failure));
+                }
+            }
+            folder.join("ios")
         }
-        let _ = std::fs::write(stamps.join("deps"), &deps);
-    }
-    if expo && !ios_tracked {
-        if let Some(failure) = run("prebuild", words(&["npx", "expo", "prebuild", "--platform", "ios", "--no-install"]), folder)? {
-            return Ok(Some(failure));
-        }
-    }
-    let ios = folder.join("ios");
-    if std::fs::symlink_metadata(&ios).is_ok_and(|meta| meta.is_dir()) && regular(&ios.join("Podfile")) {
+    };
+    if std::fs::symlink_metadata(&pods_folder).is_ok_and(|meta| meta.is_dir()) && regular(&pods_folder.join("Podfile")) {
         let install = words(&["pod", "install"]);
-        let pods = stamp(&install, &[ios.join("Podfile"), ios.join("Podfile.lock")], &deps);
-        if !fresh(&stamps.join("pods"), &pods, &ios.join("Pods")) {
-            if let Some(failure) = run("pods", install, &ios)? {
+        let hash = || deps.as_deref().and_then(|deps| stamp(&install, &[pods_folder.join("Podfile"), pods_folder.join("Podfile.lock")], deps));
+        let file = stamps.join("pods");
+        if !(fresh(&file, hash().as_deref(), &pods_folder.join("Pods")) && holds(&pods_folder, ".xcworkspace")) {
+            let _ = std::fs::remove_file(&file);
+            if let Some(failure) = run("pods", &install, &pods_folder)? {
                 return Ok(Some(failure));
             }
-            let _ = std::fs::write(stamps.join("pods"), &pods);
+            // After the step: the Podfile.lock pod install left is the one the next run finds.
+            write_stamp(&file, hash().as_deref());
         }
     }
     Ok(None)
+}
+
+/// Expo's prebuild, run on every build. Its stamp only chooses what comes first: when it differs
+/// from the last successful prebuild's, or `ios` holds no project, the folder is removed by a step
+/// of its own, in the sandbox like the others, before prebuild writes it again.
+fn prebuild(folder: &Path, deps: Option<&str>, stamps: &Path, run: &dyn Fn(&str, &[String], &Path) -> Result<Option<Failure>, IntentError>) -> Result<Option<Failure>, IntentError> {
+    let command = words(&["npx", "expo", "prebuild", "--platform", "ios", "--no-install"]);
+    let inputs: Vec<PathBuf> = ["app.json", "app.config.js", "app.config.ts", "app.config.mjs", "app.config.cjs", "package.json"].iter().map(|name| folder.join(name)).collect();
+    let hash = || deps.and_then(|deps| stamp(&command, &inputs, deps));
+    let file = stamps.join("prebuild");
+    let ios = folder.join("ios");
+    let built = std::fs::symlink_metadata(&ios).is_ok_and(|meta| meta.is_dir()) && holds(&ios, ".xcodeproj");
+    let same = hash().is_some_and(|now| std::fs::read_to_string(&file).is_ok_and(|last| last == now));
+    let _ = std::fs::remove_file(&file);
+    if !(same && built) {
+        if let Some(failure) = run("prebuild", &words(&["/bin/rm", "-rf", "ios"]), folder)? {
+            return Ok(Some(failure));
+        }
+    }
+    if let Some(failure) = run("prebuild", &command, folder)? {
+        return Ok(Some(failure));
+    }
+    write_stamp(&file, hash().as_deref());
+    Ok(None)
+}
+
+/// Whether `folder` holds an entry named `*<suffix>`.
+fn holds(folder: &Path, suffix: &str) -> bool {
+    std::fs::read_dir(folder).into_iter().flatten().flatten().any(|entry| entry.file_name().to_string_lossy().ends_with(suffix))
+}
+
+/// The regular files directly under `<lock folder>/patches` (patch-package's), by name; none when
+/// it is no real folder, `None` past 200, which makes the step not fresh.
+fn patches(lock_folder: &Path) -> Option<Vec<PathBuf>> {
+    let folder = lock_folder.join("patches");
+    if !std::fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_dir()) {
+        return Some(Vec::new());
+    }
+    let mut found: Vec<PathBuf> = std::fs::read_dir(&folder).ok()?.flatten().filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file())).map(|entry| entry.path()).collect();
+    found.sort();
+    (found.len() <= 200).then_some(found)
 }
 
 /// Where the packages install and with what: the folder of the nearest lockfile from `folder` up
@@ -429,28 +510,38 @@ fn listed(package: &Value, name: &str) -> bool {
     ["dependencies", "devDependencies"].iter().any(|key| package[key].get(name).is_some())
 }
 
-/// A step's inputs as one hash: its command, each file's path and content, and `before` (the
-/// stamp of a step it follows).
-fn stamp(command: &[String], files: &[PathBuf], before: &str) -> String {
+/// A step's inputs as one hash: its command, each file's path and content (or that it is absent),
+/// and `before` (the stamp of a step it follows). `None` when a file can't be read as its own: the
+/// step is then not fresh.
+fn stamp(command: &[String], files: &[PathBuf], before: &str) -> Option<String> {
     let mut hash = Sha256::new();
     hash.update(command.join("\0").as_bytes());
     for file in files {
         hash.update(format!("\0{}\0", text(file)).as_bytes());
-        match own_file(file) {
-            Some(bytes) => {
-                hash.update((bytes.len() as u64).to_le_bytes());
-                hash.update(&bytes);
+        match open_own(file).ok()? {
+            Some(handle) => {
+                let length = std::io::copy(&mut std::io::Read::take(handle, CAP + 1), &mut hash).ok()?;
+                if length > CAP {
+                    return None;
+                }
+                hash.update(length.to_le_bytes());
             }
             None => hash.update(b"-"),
         }
     }
     hash.update(before.as_bytes());
-    hex(&hash.finalize())
+    Some(hex(&hash.finalize()))
 }
 
 /// Whether a step can be skipped: its output folder is there and its stamp is the last one written.
-fn fresh(file: &Path, stamp: &str, output: &Path) -> bool {
-    output.is_dir() && std::fs::read_to_string(file).is_ok_and(|last| last == stamp)
+fn fresh(file: &Path, stamp: Option<&str>, output: &Path) -> bool {
+    output.is_dir() && stamp.is_some_and(|stamp| std::fs::read_to_string(file).is_ok_and(|last| last == stamp))
+}
+
+fn write_stamp(file: &Path, stamp: Option<&str>) {
+    if let Some(stamp) = stamp {
+        let _ = std::fs::write(file, stamp);
+    }
 }
 
 /// A file itself, not a link: the core reads it outside the sandbox, and a link could lead anywhere.
@@ -458,8 +549,29 @@ fn regular(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
+/// The most the core reads of one of the repository's files.
+const CAP: u64 = 64 << 20;
+
+/// `path` opened as its own regular file under `CAP`, never through a link (checked on the handle,
+/// so no swap between a check and the open); `None` when absent, an error for anything else.
+fn open_own(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // O_NONBLOCK: a FIFO the build left would block the open forever.
+    let file = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > CAP {
+        return Err(std::io::Error::other("not a regular file under the cap"));
+    }
+    Ok(Some(file))
+}
+
 fn own_file(path: &Path) -> Option<Vec<u8>> {
-    regular(path).then(|| std::fs::read(path).ok()).flatten()
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(open_own(path).ok()??, CAP + 1), &mut bytes).ok()?;
+    (bytes.len() as u64 <= CAP).then_some(bytes)
 }
 
 /// Whether `ios` counts as tracked: the base tracks a file under it (`base`, `git ls-files`), or
@@ -1344,6 +1456,10 @@ mod tests {
         for lock in ["bun.lock", "bun.lockb", "pnpm-lock.yaml"] {
             std::fs::remove_file(app.join(lock)).unwrap();
         }
+        // npm's lockfile beside Yarn's: Yarn wins.
+        std::fs::write(app.join("package-lock.json"), "{}").unwrap();
+        assert_eq!(found().1, "yarn install --frozen-lockfile");
+        std::fs::remove_file(app.join("package-lock.json")).unwrap();
         std::fs::write(app.join(".yarnrc.yml"), "nodeLinker: node-modules\n").unwrap();
         assert_eq!(found().1, "yarn install --immutable");
         // A lockfile that is a link is not read: it could lead out of the repository.
@@ -1354,25 +1470,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// Runs `prepare` on `folder` with a step that only records what it was asked and makes the
-    /// output folder a real run would, answering `exit` for the step named `failing`.
-    fn prepared(folder: &Path, expo: bool, ios_tracked: bool, failing: Option<&str>) -> (Vec<String>, Option<Failure>) {
+    /// Runs `prepare` on `folder` with a step that only records what it was asked and leaves what a
+    /// real run would (packages; for prebuild an ios folder with a project, `rm -rf ios` removing
+    /// it; pods, a workspace and a new `Podfile.lock`), answering 1 for the step named `failing`
+    /// and `cancelled` for the one named `cancelling`.
+    fn preparing(folder: &Path, prepared: Prepared, ios_tracked: bool, failing: Option<&str>, cancelling: Option<&str>) -> (Vec<String>, Result<Option<Failure>, IntentError>) {
         let asked = RefCell::new(Vec::new());
         let step = |name: &str, command: &[String], directory: &Path| -> Result<(i64, VecDeque<String>), IntentError> {
             asked.borrow_mut().push(format!("{name}: {} in {}", command.join(" "), directory.strip_prefix(folder).map(text).unwrap_or_default()));
+            if cancelling == Some(name) {
+                return Err(stopped());
+            }
             if failing == Some(name) {
                 return Ok((1, VecDeque::from(["boom".to_string()])));
             }
-            match name {
-                "deps" => std::fs::create_dir_all(directory.join("node_modules")).unwrap(),
-                "pods" => std::fs::create_dir_all(directory.join("Pods")).unwrap(),
+            match (name, command[0].as_str()) {
+                ("deps", _) => std::fs::create_dir_all(directory.join("node_modules")).unwrap(),
+                ("prebuild", "/bin/rm") => remove(&directory.join("ios")),
+                ("prebuild", _) => std::fs::create_dir_all(directory.join("ios/App.xcodeproj")).unwrap(),
+                ("pods", _) => {
+                    std::fs::create_dir_all(directory.join("Pods")).unwrap();
+                    std::fs::create_dir_all(directory.join("App.xcworkspace")).unwrap();
+                    std::fs::write(directory.join("Podfile.lock"), "PODFILE CHECKSUM: fake").unwrap();
+                }
                 _ => {}
             }
             Ok((0, VecDeque::new()))
         };
-        let failure = prepare(folder, folder, expo, ios_tracked, &folder.join(".stamps"), &step).unwrap();
-        (asked.into_inner(), failure)
+        let result = prepare(folder, folder, prepared, ios_tracked, &folder.join(".stamps"), &step);
+        (asked.into_inner(), result)
     }
+
+    fn prepared(folder: &Path, prepared: Prepared, ios_tracked: bool, failing: Option<&str>) -> (Vec<String>, Option<Failure>) {
+        let (asked, result) = preparing(folder, prepared, ios_tracked, failing, None);
+        (asked, result.unwrap())
+    }
+
+    const EXPO: Prepared = Prepared::JavaScript { expo: true };
+    const BARE: Prepared = Prepared::JavaScript { expo: false };
 
     #[test]
     fn prebuild_runs_for_expo_when_the_repository_holds_no_ios_folder() {
@@ -1381,12 +1516,22 @@ mod tests {
         assert!(!listed(&serde_json::json!({"dependencies": []}), "expo"));
         let folder = scratch("prebuild");
         std::fs::write(folder.join("package-lock.json"), "{}").unwrap();
-        let prebuild = "prebuild: npx expo prebuild --platform ios --no-install in ";
-        assert_eq!(prepared(&folder, true, false, None).0, ["deps: npm ci in ", prebuild]);
-        // It keeps no stamp: it runs on every build of such an app.
-        assert_eq!(prepared(&folder, true, false, None).0, [prebuild]);
-        assert_eq!(prepared(&folder, true, true, None).0, Vec::<String>::new());
-        assert_eq!(prepared(&folder, false, false, None).0, Vec::<String>::new());
+        std::fs::write(folder.join("app.json"), "{\"expo\": {}}").unwrap();
+        let (rm, prebuild) = ("prebuild: /bin/rm -rf ios in ", "prebuild: npx expo prebuild --platform ios --no-install in ");
+        assert_eq!(prepared(&folder, EXPO, false, None).0, ["deps: npm ci in ", rm, prebuild]);
+        // It runs on every build; with its inputs unchanged and a project there, nothing is removed first.
+        assert_eq!(prepared(&folder, EXPO, false, None).0, [prebuild]);
+        std::fs::write(folder.join("app.json"), "{\"expo\": {\"name\": \"B\"}}").unwrap();
+        assert_eq!(prepared(&folder, EXPO, false, None).0, [rm, prebuild]);
+        assert_eq!(prepared(&folder, EXPO, false, None).0, [prebuild]);
+        std::fs::remove_dir_all(folder.join("ios/App.xcodeproj")).unwrap();
+        assert_eq!(prepared(&folder, EXPO, false, None).0, [rm, prebuild]);
+        // A failing prebuild stops the run: the pods it would have reached are not installed.
+        std::fs::write(folder.join("ios/Podfile"), "pod 'A'").unwrap();
+        let (asked, failure) = prepared(&folder, EXPO, false, Some("prebuild"));
+        assert_eq!((asked, failure.map(|failure| failure.0)), (vec![prebuild.to_string()], Some(1)));
+        assert_eq!(prepared(&folder, EXPO, true, None).0, ["pods: pod install in ios"]);
+        assert_eq!(prepared(&folder, BARE, false, None).0, Vec::<String>::new());
         let _ = std::fs::remove_dir_all(folder);
     }
 
@@ -1397,23 +1542,119 @@ mod tests {
         std::fs::write(folder.join("yarn.lock"), "one").unwrap();
         std::fs::write(folder.join("ios/Podfile"), "pod 'A'").unwrap();
         let (deps, pods) = ("deps: yarn install --frozen-lockfile in ", "pods: pod install in ios");
-        assert_eq!(prepared(&folder, false, true, None).0, [deps, pods]);
-        assert_eq!(prepared(&folder, false, true, None).0, Vec::<String>::new());
+        assert_eq!(prepared(&folder, BARE, true, None).0, [deps, pods]);
+        // The pods stamp is taken after the step, from the Podfile.lock pod install wrote.
+        assert_eq!(prepared(&folder, BARE, true, None).0, Vec::<String>::new());
         // The pods follow the packages: a new lockfile runs both.
         std::fs::write(folder.join("yarn.lock"), "two").unwrap();
-        assert_eq!(prepared(&folder, false, true, None).0, [deps, pods]);
+        assert_eq!(prepared(&folder, BARE, true, None).0, [deps, pods]);
         std::fs::write(folder.join("ios/Podfile.lock"), "A: 1").unwrap();
-        assert_eq!(prepared(&folder, false, true, None).0, [pods]);
+        assert_eq!(prepared(&folder, BARE, true, None).0, [pods]);
         std::fs::remove_dir_all(folder.join("node_modules")).unwrap();
-        assert_eq!(prepared(&folder, false, true, None).0, [deps]);
+        assert_eq!(prepared(&folder, BARE, true, None).0, [deps]);
         std::fs::remove_dir_all(folder.join("ios/Pods")).unwrap();
-        assert_eq!(prepared(&folder, false, true, None).0, [pods]);
+        assert_eq!(prepared(&folder, BARE, true, None).0, [pods]);
+        std::fs::remove_dir_all(folder.join("ios/App.xcworkspace")).unwrap();
+        assert_eq!(prepared(&folder, BARE, true, None).0, [pods]);
+        // What the deps stamp reads: package.json and the patches folder's files.
+        std::fs::write(folder.join("package.json"), "{}").unwrap();
+        assert_eq!(prepared(&folder, BARE, true, None).0, [deps, pods]);
+        std::fs::create_dir_all(folder.join("patches")).unwrap();
+        std::fs::write(folder.join("patches/a+1.0.0.patch"), "x").unwrap();
+        assert_eq!(prepared(&folder, BARE, true, None).0, [deps, pods]);
+        // Yarn 2 moved in: another command, so both run again.
+        std::fs::write(folder.join(".yarnrc.yml"), "nodeLinker: node-modules\n").unwrap();
+        let immutable = "deps: yarn install --immutable in ";
+        assert_eq!(prepared(&folder, BARE, true, None).0, [immutable, pods]);
         // A failed step stamps nothing, stops the rest and answers its command and lines.
         std::fs::write(folder.join("yarn.lock"), "three").unwrap();
-        let (asked, failure) = prepared(&folder, true, false, Some("deps"));
-        assert_eq!(asked, [deps]);
-        assert_eq!(failure, Some((1, vec!["yarn".to_string(), "install".into(), "--frozen-lockfile".into()], VecDeque::from(["boom".to_string()]))));
-        assert_eq!(prepared(&folder, false, true, None).0, [deps, pods]);
+        let (asked, failure) = prepared(&folder, BARE, true, Some("deps"));
+        assert_eq!(asked, [immutable]);
+        assert_eq!(failure, Some((1, vec!["yarn".to_string(), "install".into(), "--immutable".into()], VecDeque::from(["boom".to_string()]))));
+        // Back to the lockfile of the last success, the step runs anyway: the failed one may have left half its packages.
+        std::fs::write(folder.join("yarn.lock"), "two").unwrap();
+        assert_eq!(prepared(&folder, BARE, true, None).0, [immutable]);
+        // The same for a cancelled step.
+        std::fs::write(folder.join("yarn.lock"), "three").unwrap();
+        assert_eq!(preparing(&folder, BARE, true, None, Some("deps")).1.unwrap_err().code, "cancelled");
+        std::fs::write(folder.join("yarn.lock"), "two").unwrap();
+        assert_eq!(prepared(&folder, BARE, true, None).0, [immutable]);
+        // A failed pods runs again next time, though its inputs are back to its last success.
+        std::fs::write(folder.join("ios/Podfile"), "pod 'B'").unwrap();
+        assert_eq!(prepared(&folder, BARE, true, Some("pods")).1.map(|failure| failure.0), Some(1));
+        std::fs::write(folder.join("ios/Podfile"), "pod 'A'").unwrap();
+        std::fs::write(folder.join("ios/Podfile.lock"), "PODFILE CHECKSUM: fake").unwrap();
+        assert_eq!(prepared(&folder, BARE, true, None).0, [pods]);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn a_native_app_with_a_podfile_installs_its_pods_in_its_folder() {
+        let folder = scratch("native-pods");
+        std::fs::write(folder.join("Podfile"), "pod 'A'").unwrap();
+        // The choice `run` makes: JavaScript first, else a Podfile of the folder's own.
+        let react = serde_json::json!({"dependencies": {"react-native": "0.80.0"}});
+        assert_eq!(preparation(Some(&react), &folder), Some(BARE));
+        assert_eq!(preparation(None, &folder), Some(Prepared::Pods));
+        assert_eq!(preparation(None, &folder.join("ios")), None);
+        assert_eq!(prepared(&folder, Prepared::Pods, false, None).0, ["pods: pod install in "]);
+        assert_eq!(prepared(&folder, Prepared::Pods, false, None).0, Vec::<String>::new());
+        std::fs::write(folder.join("Podfile"), "pod 'B'").unwrap();
+        assert_eq!(prepared(&folder, Prepared::Pods, false, None).0, ["pods: pod install in "]);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn a_file_the_core_cannot_read_as_its_own_makes_its_step_not_fresh() {
+        let folder = scratch("own-files");
+        let command = words(&["npm", "ci"]);
+        std::fs::write(folder.join("lock"), "x").unwrap();
+        let read = stamp(&command, &[folder.join("lock")], "").unwrap();
+        assert_ne!(stamp(&command, &[folder.join("absent")], ""), None);
+        assert_ne!(stamp(&command, &[folder.join("absent")], "").unwrap(), read);
+        std::os::unix::fs::symlink(folder.join("lock"), folder.join("link")).unwrap();
+        let big = std::fs::File::create(folder.join("big")).unwrap();
+        big.set_len(CAP + 1).unwrap();
+        for file in ["link", "big"] {
+            assert_eq!(stamp(&command, &[folder.join(file)], ""), None, "{file}");
+            assert_eq!(own_file(&folder.join(file)), None, "{file}");
+        }
+        assert_eq!(own_file(&folder.join("lock")).as_deref(), Some(&b"x"[..]));
+        // Not fresh, even with a stamp file and an output there.
+        std::fs::create_dir_all(folder.join("out")).unwrap();
+        std::fs::write(folder.join("stamp"), &read).unwrap();
+        assert!(fresh(&folder.join("stamp"), Some(&read), &folder.join("out")) && !fresh(&folder.join("stamp"), None, &folder.join("out")));
+        // Patches: only a real folder's regular files, sorted, and at most 200.
+        let patches_folder = folder.join("app/patches");
+        std::fs::create_dir_all(patches_folder.join("nested")).unwrap();
+        for name in ["b.patch", "a.patch"] {
+            std::fs::write(patches_folder.join(name), "x").unwrap();
+        }
+        std::os::unix::fs::symlink(folder.join("lock"), patches_folder.join("c.patch")).unwrap();
+        assert_eq!(patches(&folder.join("app")), Some(vec![patches_folder.join("a.patch"), patches_folder.join("b.patch")]));
+        for n in 0..199 {
+            std::fs::write(patches_folder.join(format!("p{n}.patch")), "x").unwrap();
+        }
+        assert_eq!(patches(&folder.join("app")), None);
+        std::fs::create_dir_all(folder.join("linked")).unwrap();
+        std::os::unix::fs::symlink(&patches_folder, folder.join("linked/patches")).unwrap();
+        assert_eq!(patches(&folder.join("linked")), Some(Vec::new()));
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn every_step_runs_through_sandbox_exec_with_the_profile() {
+        let folder = scratch("launch");
+        let env = HashMap::from([("CI".to_string(), "1".to_string())]);
+        let spec = launch(&words(&["/bin/rm", "-rf", "ios"]), &folder, &env, &folder, &folder, Some("(version 1)"));
+        assert_eq!(spec.executable, "/usr/bin/sandbox-exec");
+        assert_eq!(spec.arguments[..2], ["-p", "(version 1)"]);
+        assert!(spec.arguments.ends_with(&words(&["/bin/rm", "-rf", "ios"])), "{:?}", spec.arguments);
+        assert_ne!(launch(&words(&["npm", "ci"]), &folder, &env, &folder, &folder, None).executable, "/usr/bin/sandbox-exec");
+        // A program missing from the PATH ends the run with code tools.
+        let error = installed("pod", "/nowhere").unwrap_err();
+        assert_eq!((error.code.as_str(), error.message.as_str()), ("tools", "CocoaPods isn't installed on this Mac."));
+        assert!(installed("rm", "/bin").is_ok());
         let _ = std::fs::remove_dir_all(folder);
     }
 
