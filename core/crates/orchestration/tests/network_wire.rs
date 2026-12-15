@@ -67,6 +67,15 @@ fn the_camel_case_names_of_the_other_arguments_did_not_change() {
 }
 
 #[test]
+fn the_workspace_fields_go_on_the_wire_by_these_names() {
+    let args = IntentArgs { organization: Some("O".into()), name: Some("T".into()), ..Default::default() };
+    assert_eq!(serde_json::to_value(args).unwrap(), json!({"organization": "O", "name": "T"}));
+    let workspace = IntentWorkspace { path: "/w".into(), organization: "O".into(), title: None };
+    let result = IntentResult { workspaces: Some(vec![workspace]), ..Default::default() };
+    assert_eq!(serde_json::to_value(result).unwrap(), json!({"workspaces": [{"path": "/w", "organization": "O"}]}));
+}
+
+#[test]
 fn the_network_intents_match_their_golden_files() {
     let request = |name: &str| match round_trip::<BoardRequest>(&format!("request_intent_{name}")) {
         BoardRequest::Intent { id: asked, intent, args } => {

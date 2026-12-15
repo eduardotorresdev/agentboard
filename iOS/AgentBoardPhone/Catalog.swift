@@ -69,6 +69,8 @@ struct Worktree: Identifiable, Hashable, Codable {
     /// Its place in its project, and the project's in its organization, as the Mac's sidebar has them.
     var position: Int? = nil
     var projectPosition: Int? = nil
+    /// Set when the host's core listed it as a loose workspace, wherever its folder is (optional so older saved ones still decode).
+    var listedLoose: Bool? = nil
     var id: String { host + ":" + path }
     /// As the Mac's sidebar (`WorktreeTitle`): its name, else "Main" or the folder made readable; never the branch.
     var title: String {
@@ -81,7 +83,7 @@ struct Worktree: Identifiable, Hashable, Codable {
         return words.isEmpty ? folder : words.prefix(1).uppercased() + words.dropFirst()
     }
     /// A workspace of no project (`LooseWorkspace`), shown under its organization, not a project.
-    var isLoose: Bool { project.isEmpty && LooseWorkspace.organization(of: path) != nil }
+    var isLoose: Bool { listedLoose == true || (project.isEmpty && LooseWorkspace.organization(of: path) != nil) }
     /// Project, then worktree, as the Mac's `ProjectStore.Place.title`.
     var place: String { [project, title].filter { !$0.isEmpty }.joined(separator: " - ") }
 }
@@ -270,7 +272,7 @@ struct AccountCatalog: CatalogSource {
         // What the host's board shows (and the catalog lists for it) that git didn't: its loose
         // workspaces, and cards in a folder outside any clone.
         let host = link.host.id.lowercased()
-        let loose = await LooseWorkspace.list(on: link).map { Worktree(path: $0.path, organization: $0.organization, host: host, name: $0.name) }
+        let loose = await LooseWorkspace.list(on: link).map { Worktree(path: $0.path, organization: $0.organization, host: host, name: $0.name, listedLoose: true) }
         for extra in loose + Self.listed(on: host, in: document) + link.worktrees.map({ Worktree(path: $0, host: host) })
         where !found.contains(where: { $0.path == extra.path }) {
             found.append(extra)

@@ -107,6 +107,13 @@ final class BoardController {
     func organize() { view?.organize() }
     /// The canvas as a template (see `CanvasTemplate`).
     func template() -> CanvasTemplate? { view?.template() }
+    /// The same, with each agent's conversation kept (see `CanvasTemplate.Card.conversation`).
+    func template(keepingConversations: Bool) -> CanvasTemplate? { view?.template(keepingConversations: keepingConversations) }
+    /// The worktree the canvas shows.
+    var shownWorktree: String? { view?.worktree }
+    /// Removes the cards a template carries, stopping its agents and runners; true when others
+    /// (pictures, videos, drawings, event sources) are left on the canvas.
+    func removeCarriedCards() -> Bool { view?.removeCarriedCards() ?? false }
     /// Replaces the canvas with `template`; asks first when that ends what is on it.
     func apply(_ template: CanvasTemplate) {
         guard let view else { return }
@@ -2344,8 +2351,25 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
 extension BoardView {
     fileprivate var hasCards: Bool { !itemFrames.isEmpty }
 
+    fileprivate func removeAllCards() {
+        deleteCards(Set(itemFrames.map(\.id)))
+        syncLayers()
+    }
+
+    fileprivate func removeCarriedCards() -> Bool {
+        deleteCards(Set(templateCards().map(\.0)))
+        syncLayers()
+        return hasCards || !store.sketches(in: worktree).isEmpty || !store.eventSources(in: worktree).isEmpty
+    }
+
     /// The worktree's canvas as a template.
-    fileprivate func template() -> CanvasTemplate {
+    fileprivate func template(keepingConversations: Bool = false) -> CanvasTemplate {
+        let cards = templateCards(keepingConversations: keepingConversations)
+        return CanvasTemplate(cards: cards.map(\.1), lines: CanvasTemplate.lines(worktreeConnections, among: cards.map(\.0)))
+    }
+
+    /// The cards a template carries, by their ids here.
+    private func templateCards(keepingConversations: Bool = false) -> [(UUID, CanvasTemplate.Card)] {
         typealias Card = CanvasTemplate.Card
         let host = store.host?.id
         var cards: [(UUID, Card)] = store.agents(in: worktree).map { record in
@@ -2354,7 +2378,8 @@ extension BoardView {
                      directory: CanvasTemplate.relative($0.directory, to: worktree))
             }
             return (record.id, runner ?? Card(kind: .agent, name: record.name, frame: record.frame, provider: record.providerID,
-                                              orchestrates: record.orchestrates))
+                                              orchestrates: record.orchestrates,
+                                              conversation: keepingConversations ? record.conversation ?? record.id : nil))
         }
         cards += store.postIts(in: worktree).map { ($0.id, Card(kind: .postIt, name: $0.name, frame: $0.frame, text: $0.text)) }
         cards += browsers.browsers(in: worktree, on: host).map {
@@ -2363,13 +2388,13 @@ extension BoardView {
         cards += localSimulators.map { ($0.id, Card(kind: .simulator, name: $0.name, frame: $0.frame, device: $0.deviceType)) }
         cards += fileTrees.trees(in: worktree, on: host).map { ($0.id, Card(kind: .fileTree, name: $0.name, frame: $0.frame)) }
         cards += chats.chats(in: worktree, on: host).map { ($0.id, Card(kind: .chat, name: $0.name, frame: $0.frame)) }
-        return CanvasTemplate(cards: cards.map(\.1), lines: CanvasTemplate.lines(worktreeConnections, among: cards.map(\.0)))
+        return cards
     }
 
     /// Removes every card of the worktree and lays `template` out in their place: agents start
     /// fresh, runners wait to be started.
     fileprivate func apply(_ template: CanvasTemplate) {
-        deleteCards(Set(itemFrames.map(\.id)))
+        removeAllCards()
         let host = store.host?.id
         let ids = template.cards.map { card -> UUID in
             switch card.kind {
@@ -2377,7 +2402,7 @@ extension BoardView {
                 let runner = card.command.map { RunnerSpec(command: $0, directory: CanvasTemplate.resolve(card.directory ?? "", in: worktree), owner: nil) }
                 let record = AgentRecord(id: UUID(), worktree: worktree, providerID: card.provider ?? AgentRecord.runnerProviderID,
                                          name: AgentRecord.uniqueName(card.name, among: store.agents(in: worktree)), frame: card.frame,
-                                         runner: runner, organization: store.organizationID, orchestrates: card.orchestrates)
+                                         runner: runner, organization: store.organizationID, orchestrates: card.orchestrates, conversation: card.conversation)
                 store.insert(record)
                 return record.id
             case .postIt:

@@ -89,6 +89,13 @@ final class ProjectStore {
     var errorMessage: String?
     /// The shown organization's workspaces of no project (see `LooseWorkspace`), oldest first.
     private(set) var looseWorkspaces: [Worktree] = []
+    /// This Mac's loose workspaces, of every organization once its core answered, else the shown one's from the database.
+    @ObservationIgnored private var localLoose: [IntentWorkspace] = []
+    @ObservationIgnored private var localLooseListed = false
+    /// Other hosts' loose workspaces, as last listed (see `Database.hostLooseWorkspaces`): an offline host's still show.
+    @ObservationIgnored private var hostLoose: [UUID: [IntentWorkspace]] = [:]
+    /// The core's title of each loose workspace, by folder.
+    @ObservationIgnored private var looseTitles: [String: String] = [:]
     @ObservationIgnored private var workspacesToken: Int32 = 0
 
     let database: Database?
@@ -145,13 +152,14 @@ final class ProjectStore {
         }
     }
 
-    /// Makes a loose workspace in the shown organization and returns it.
+    /// Makes a loose workspace in the shown organization on this Mac without its core, and returns it.
     @discardableResult
     func addLooseWorkspace() -> Worktree? {
         do {
             let workspace = try LooseWorkspace.make(in: organizationID)
             try database?.addLooseWorkspace(workspace.path, to: organizationID)
-            looseWorkspaces.append(workspace)
+            localLoose.append(IntentWorkspace(path: workspace.path, organization: organizationID.uuidString))
+            refreshLooseWorkspaces()
             return workspace
         } catch {
             errorMessage = "\(error)"
@@ -159,14 +167,118 @@ final class ProjectStore {
         }
     }
 
+    /// Makes a loose workspace in the shown organization on `host` (nil: this Mac), where that
+    /// machine's core keeps it, and returns it.
+    func makeLooseWorkspace(on host: UUID?) async throws -> Worktree {
+        let core = if let host { try await hostCore(host) } else { localIntents }
+        guard let core else { return try makeLocalLooseWorkspace() }
+        let made: IntentResult
+        do {
+            made = try await core.ask("workspace.create", IntentArgs(organization: organizationID.uuidString))
+        } catch let error as IntentError where error.code == "unknown" {
+            guard let host else { return try makeLocalLooseWorkspace() }
+            throw olderVersion(host)
+        }
+        guard let workspace = made.workspaces?.first ?? made.path.map({ IntentWorkspace(path: $0, organization: organizationID.uuidString) }) else {
+            throw GitError(message: L("The workspace wasn't made."))
+        }
+        if let host { hostLoose[host, default: []].append(workspace); keepHostLoose(host) } else { localLoose.append(workspace) }
+        refreshLooseWorkspaces()
+        return Worktree(path: workspace.path, branch: nil, host: host)
+    }
+
+    private func makeLocalLooseWorkspace() throws -> Worktree {
+        guard let workspace = addLooseWorkspace() else { throw GitError(message: errorMessage ?? "") }
+        return workspace
+    }
+
+    private func olderVersion(_ host: UUID) -> GitError {
+        let name = hosts?.account.hosts.first { $0.id == host }?.name ?? L("the host")
+        return GitError(message: L("\(name) runs an older version. Update it to use its workspaces."))
+    }
+
     /// Takes the loose workspace off the sidebar. Its folder stays, so nothing agents made in it is lost.
     func removeLooseWorkspace(_ workspace: Worktree) {
+        let host = workspace.host
+        guard host != nil || localIntents != nil else { return removeLocalLooseWorkspace(workspace.path) }
+        Task {
+            do {
+                let core = if let host { try await hostCore(host) } else { localIntents }
+                do {
+                    _ = try await core?.ask("workspace.remove", IntentArgs(path: workspace.path))
+                } catch let error as IntentError where error.code == "unknown" {
+                    guard let host else { return removeLocalLooseWorkspace(workspace.path) }
+                    throw olderVersion(host)
+                }
+                if let host {
+                    hostLoose[host]?.removeAll { $0.path == workspace.path }
+                    keepHostLoose(host)
+                } else {
+                    localLoose.removeAll { $0.path == workspace.path }
+                }
+                refreshLooseWorkspaces()
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func removeLocalLooseWorkspace(_ path: String) {
         do {
-            try database?.removeLooseWorkspace(workspace.path)
-            looseWorkspaces.removeAll { $0 == workspace }
+            try database?.removeLooseWorkspace(path)
+            localLoose.removeAll { $0.path == path }
+            refreshLooseWorkspaces()
         } catch {
             errorMessage = "\(error)"
         }
+    }
+
+    /// Whether `path` is a loose workspace on `host` (nil: this Mac), in any organization.
+    func isLooseWorkspace(path: String, on host: UUID?) -> Bool {
+        (host.map { hostLoose[$0] } ?? localLoose)?.contains { $0.path == path } == true
+    }
+
+    /// The loose workspaces to show: this Mac's, then each host's in `hostOrder`, of `organization`,
+    /// in the order listed.
+    nonisolated static func shownLooseWorkspaces(local: [IntentWorkspace], hosts: [UUID: [IntentWorkspace]],
+                                                 hostOrder: [UUID], organization: UUID) -> [Worktree] {
+        func shown(_ list: [IntentWorkspace], on host: UUID?) -> [Worktree] {
+            list.filter { UUID(uuidString: $0.organization) == organization }.map { Worktree(path: $0.path, branch: nil, host: host) }
+        }
+        return shown(local, on: nil) + hostOrder.flatMap { shown(hosts[$0] ?? [], on: $0) }
+    }
+
+    private func refreshLooseWorkspaces() {
+        let account = hosts?.account.hosts.map(\.id) ?? []
+        let order = account + hostLoose.keys.filter { !account.contains($0) }.sorted { $0.uuidString < $1.uuidString }
+        looseWorkspaces = Self.shownLooseWorkspaces(local: localLoose, hosts: hostLoose, hostOrder: order, organization: organizationID)
+        looseTitles = Dictionary(((localLoose + hostLoose.values.flatMap { $0 }).compactMap { w in w.title.map { (w.path, $0) } }),
+                                 uniquingKeysWith: { first, _ in first })
+    }
+
+    private func keepHostLoose(_ host: UUID) {
+        try? database?.setHostLooseWorkspaces(hostLoose[host] ?? [], host: host)
+    }
+
+    /// Asks this Mac's core which loose workspaces it keeps; until it answers, the database's show.
+    private func listLocalLooseWorkspaces() {
+        guard hosts != nil else { return }
+        Task {
+            guard let core = await intentCore(nil),
+                  let listed = try? await core.ask("workspace.list", IntentArgs()).workspaces else { return }
+            localLoose = listed
+            localLooseListed = true
+            refreshLooseWorkspaces()
+        }
+    }
+
+    /// Asks `host`'s core which loose workspaces it keeps. One that can't be reached, or is too old, keeps what was known.
+    private func listHostLooseWorkspaces(on host: UUID) async {
+        guard let core = await intentCore(host),
+              let listed = try? await core.ask("workspace.list", IntentArgs()).workspaces else { return }
+        hostLoose[host] = listed
+        keepHostLoose(host)
+        refreshLooseWorkspaces()
     }
 
     /// Lists the worktree as one of the project's workspaces. Worktrees agents make for themselves
@@ -226,7 +338,7 @@ final class ProjectStore {
 
     /// The same for a worktree that may not be in the shown organization (Needs you).
     func displayName(ofPath path: String) -> String {
-        if LooseWorkspace.contains(path) { return aliases[path] ?? LooseWorkspace.defaultTitle }
+        if LooseWorkspace.contains(path) { return aliases[path] ?? looseTitles[path] ?? LooseWorkspace.defaultTitle }
         // NSString, not URL(fileURLWithPath:): that one asks the disk whether the path is a
         // folder, on every sidebar redraw, and a host's path (/home/…) waits on the automounter.
         return WorktreeTitle.resolve(user: aliases[path], agent: agentTitles[path], folder: (path as NSString).lastPathComponent)
@@ -246,6 +358,15 @@ final class ProjectStore {
             guard let self, aliases[path] == alias else { return }
             aliases[path] = before
             errorMessage = "\(error)"
+        }
+        // The loose workspace's machine keeps the title too, so the phone and other computers show it.
+        if LooseWorkspace.contains(path) {
+            looseTitles[path] = alias
+            let host = worktree.host
+            Task {
+                let core = if let host { await intentCore(host) } else { localIntents }
+                _ = try? await core?.ask("workspace.rename", IntentArgs(name: alias ?? "", path: path))
+            }
         }
     }
 
@@ -434,7 +555,12 @@ final class ProjectStore {
             if !organizations.contains(where: { $0.id == organizationID }) { organizationID = OrganizationHome.defaultID }
             projects = try database.projects(in: organizationID)
             watcher.watch(projects.map(\.path))
-            looseWorkspaces = try database.looseWorkspaces(in: organizationID).map { Worktree(path: $0, branch: nil) }
+            if !localLooseListed {
+                localLoose = try database.looseWorkspaces(in: organizationID).map { IntentWorkspace(path: $0, organization: organizationID.uuidString) }
+            }
+            hostLoose = try database.hostLooseWorkspaces()
+            refreshLooseWorkspaces()
+            listLocalLooseWorkspaces()
             // Names of paths missing on disk stay: a volume may be unmounted. Only removing the
             // worktree in the app forgets them.
             aliases = try database.aliases()
@@ -456,6 +582,7 @@ final class ProjectStore {
     /// change. Nothing polls.
     func hostConnected(_ host: UUID) {
         networks.hostConnected(host)
+        Task { await listHostLooseWorkspaces(on: host) }
         for repository in Set(projects.map(\.path)) {
             Task { await listHostWorktrees(of: repository, on: host) }
         }
@@ -508,7 +635,7 @@ final class ProjectStore {
     func hostCore(_ host: UUID) async throws -> AgentStore {
         if let core = await intentCore(host) { return core }
         let name = hosts?.account.hosts.first { $0.id == host }?.name ?? L("the host")
-        if hosts?.store(for: host).core != nil { throw GitError(message: L("\(name) runs an older version. Update it to use its workspaces.")) }
+        if hosts?.store(for: host).core != nil { throw olderVersion(host) }
         throw GitError(message: L("Couldn't reach \(name). It may be offline."))
     }
 

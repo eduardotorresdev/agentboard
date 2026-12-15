@@ -372,6 +372,7 @@
 "Can't reach %@. Its agents keep running there; reconnecting…" = "Sem conexão com %@. Os agentes continuam rodando lá; reconectando…";
 "the host" = "o host";
 "Couldn't reach %@. It may be offline." = "Não foi possível falar com %@. Ele pode estar offline.";
+"The workspace wasn't made." = "O workspace não foi criado.";
 "origin has no branch to start %@ from. Push one, then try again." = "O origin não tem branch de onde começar %@. Envie uma e tente de novo.";
 "This project has no origin remote, so its workspaces can only be on this Mac." = "Este projeto não tem remoto origin, então seus workspaces só podem ficar neste Mac.";
 "The branch %@ isn't on origin. Push it, then try again." = "A branch %@ não está no origin. Envie-a e tente de novo.";
@@ -1023,3 +1024,15 @@
 "The agent is working: it reads this once its turn ends." = "O agente está trabalhando: ele lê isto quando o turno acabar.";
 "An agent is working. Interrupts it so it reads this now." = "Um agente está trabalhando. Interrompe para que ele leia isto agora.";
 "Chat title" = "Título do bate-papo";
+"The workspace is larger than 64 MB compressed, too large to transfer." = "O espaço de trabalho tem mais de 64 MB compactado, grande demais para transferir.";
+"The host didn't answer." = "O host não respondeu.";
+"Transfer Workspace" = "Transferir workspace";
+"Transfer…" = "Transferir…";
+"Transfer" = "Transferir";
+"Its files, cards and agents' conversations move there. Agents and runners stop here and start again there. Pictures, videos and drawings stay here." = "Os arquivos, os cards e as conversas dos agentes vão para lá. Agentes e runners param aqui e começam de novo lá. Imagens, vídeos e desenhos ficam aqui.";
+"Copying files…" = "Copiando arquivos…";
+"Copying conversations…" = "Copiando conversas…";
+"Opening…" = "Abrindo…";
+"Open the workspace first." = "Abra o workspace primeiro.";
+"The workspace didn't open on the destination. Its board is kept there as a template." = "O workspace não abriu no destino. O board dele ficou guardado lá como template.";
+"Couldn't carry the conversation of %@. Those agents start fresh." = "Não foi possível levar a conversa de %@. Esses agentes começam do zero.";

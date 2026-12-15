@@ -63,6 +63,8 @@ final class HostStores {
     @ObservationIgnored private var bulkClosing: [UUID: Task<Void, Never>] = [:]
     /// Seconds an unused bulk connection is kept.
     @ObservationIgnored var bulkIdle: Double = 30
+    /// Whether `host`'s bulk connection is open.
+    func hasBulk(_ host: UUID) -> Bool { bulk[host] != nil }
 
     /// Runs a program on `host` over its bulk connection, opened now if there is none; the
     /// outer nil when it can't be opened.

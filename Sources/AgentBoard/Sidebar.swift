@@ -22,6 +22,8 @@ struct Sidebar: View {
     @State private var pendingRemoval: PendingRemoval?
     /// The project a worktree is being added to.
     @State private var addingWorktreeTo: Project?
+    /// The loose workspace whose Transfer dialog is open.
+    @State private var transferring: Worktree?
     /// The project whose network is being chosen.
     @State private var networkOf: Project?
     @Namespace private var selectionSpace
@@ -134,6 +136,11 @@ struct Sidebar: View {
                 withAnimation(.snappy(duration: 0.3)) {
                     selection = WorktreeSelection(projectID: project.id, worktree: worktree)
                 }
+            }
+        }
+        .sheet(item: $transferring) { workspace in
+            TransferWorkspaceDialog(store: store, hosts: hosts, board: board, workspace: workspace) { destination in
+                withAnimation(.snappy(duration: 0.3)) { selection = WorktreeSelection(projectID: nil, worktree: destination) }
             }
         }
         .sheet(item: $networkOf) { project in
@@ -336,34 +343,76 @@ struct Sidebar: View {
                 .tracking(Theme.Font.eyebrowTracking)
                 .foregroundStyle(Theme.inkMuted)
             Spacer(minLength: 4)
-            SidebarIconButton(symbol: LooseWorkspace.symbol, title: L("New Loose Workspace"),
-                              help: L("A folder of its own, outside any project, with no git: agents set it up as they need."),
-                              action: addLooseWorkspace)
+            if remoteHosts.isEmpty {
+                SidebarIconButton(symbol: LooseWorkspace.symbol, title: L("New Loose Workspace"),
+                                  help: looseHelp, action: { addLooseWorkspace(on: nil) })
+            } else {
+                Menu { looseHostItems } label: {
+                    Image(systemName: LooseWorkspace.symbol)
+                        .font(Theme.Font.caption.weight(.bold))
+                        .foregroundStyle(Theme.inkMuted)
+                        .frame(width: 22, height: 22)
+                        .background(Theme.surface, in: .rect(cornerRadius: Theme.Radius.thumb, style: .continuous))
+                        .contentShape(.rect)
+                }
+                .menuStyle(.button)
+                .buttonStyle(.plain)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help(looseHelp)
+                .accessibilityLabel(L("New Loose Workspace"))
+            }
             SidebarIconButton(symbol: "plus", title: L("Add Project"), help: L("Clone, create, or open a project."), action: onAddProject)
         }
         .padding(.leading, 8)
         .padding(.top, 4)
         .contextMenu {
             Button(L("Add Project"), action: onAddProject)
-            Button(L("New Loose Workspace"), action: addLooseWorkspace)
+            if remoteHosts.isEmpty {
+                Button(L("New Loose Workspace")) { addLooseWorkspace(on: nil) }
+            } else {
+                Menu(L("New Loose Workspace")) { looseHostItems }
+            }
             Button(L("Refresh")) {
                 store.reload()
             }
         }
     }
 
-    /// Makes a loose workspace, opens it and starts naming it.
-    private func addLooseWorkspace() {
-        guard let workspace = store.addLooseWorkspace() else { return }
-        withAnimation(.snappy(duration: 0.3)) { selection = WorktreeSelection(projectID: nil, worktree: workspace) }
-        renaming = workspace
+    private var looseHelp: String { L("A folder of its own, outside any project, with no git: agents set it up as they need.") }
+
+    /// The hosts of the account, when it has any.
+    private var remoteHosts: [Host] { hosts.account.account == nil ? [] : hosts.account.hosts }
+
+    /// This Mac and each host, to make a loose workspace on.
+    @ViewBuilder private var looseHostItems: some View {
+        Button(L("This Mac")) { addLooseWorkspace(on: nil) }
+        ForEach(remoteHosts) { host in
+            Button(host.online ? host.name : L("\(host.name) (offline)")) { addLooseWorkspace(on: host.id) }
+                .disabled(!host.online)
+        }
+    }
+
+    /// Makes a loose workspace on `host` (nil: this Mac), opens it and starts naming it.
+    private func addLooseWorkspace(on host: UUID?) {
+        Task {
+            do {
+                let workspace = try await store.makeLooseWorkspace(on: host)
+                withAnimation(.snappy(duration: 0.3)) { selection = WorktreeSelection(projectID: nil, worktree: workspace) }
+                renaming = workspace
+            } catch {
+                store.errorMessage = error.localizedDescription
+            }
+        }
     }
 
     /// A workspace of no project, over the projects.
     private func looseRow(for workspace: Worktree) -> some View {
         let tag = WorktreeSelection(projectID: nil, worktree: workspace)
         let source: WorktreeRow.Source = store.isNamedByUser(workspace) ? .user : .fallback
+        let host = workspace.host.flatMap { id in hosts.account.hosts.first { $0.id == id } }
         return WorktreeRow(name: store.displayName(of: workspace), source: source, contents: contents(of: workspace),
+                           host: workspace.host == nil ? nil : host?.name ?? "", isOffline: host?.online == false,
                            isLoose: true, isSelected: selection == tag, isRenaming: renaming == workspace,
                            selectionSpace: selectionSpace,
                            onSelect: { withAnimation(.snappy(duration: 0.3)) { selection = tag } },
@@ -378,6 +427,12 @@ struct Sidebar: View {
             .contextMenu {
                 Button(L("Rename")) { renaming = workspace }
                 if source == .user { Button(L("Reset Name")) { store.rename(workspace, to: "") } }
+                if workspace.host != nil || (hosts.account.account != nil && !hosts.account.hosts.isEmpty) {
+                    Button(L("Transfer…")) {
+                        withAnimation(.snappy(duration: 0.3)) { selection = tag }
+                        transferring = workspace
+                    }
+                }
                 Divider()
                 Button(L("Remove from Sidebar"), role: .destructive) {
                     if selection == tag { selection = nil }
@@ -749,6 +804,13 @@ private struct WorktreeRow: View {
             }
             title
             Spacer(minLength: 0)
+            if isLoose, let host {
+                Image(systemName: isOffline ? "icloud.slash" : "icloud")
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(Theme.inkMuted)
+                    .help(isOffline ? L("\(host) · offline") : host)
+                    .accessibilityLabel(isOffline ? L("\(host) · offline") : host)
+            }
             Circle()
                 .fill(Self.dotColor(status))
                 .frame(width: 6, height: 6)

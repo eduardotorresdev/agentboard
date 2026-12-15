@@ -151,6 +151,10 @@ answer   {"id":"<uuid>","ok":{…}}  |  {"id":"<uuid>","error":{"code":"…","me
 | `worktree.create` | `project`, `branch`, `base?` | `path`, `branch`, `warning?` | `Git.createWorktree(on:)` (10–15 round trips) |
 | `worktree.remove` | `worktree`, `force` | — | `Git.removeWorktree` via `run` |
 | `worktree.pendingWork` | `worktree` | changed files, unpushed commits | `Git.pendingWork` via `run` |
+| `workspace.create` | `organization`, `name?` | `path`, `workspaces` (the new one) | loose workspaces kept by the app |
+| `workspace.list` | `organization?` | `workspaces` (`path`, `organization`, `title?`) | loose workspaces kept by the app |
+| `workspace.remove` | `path` | — (the folder stays) | loose workspaces kept by the app |
+| `workspace.rename` | `path`, `name` (empty clears) | — | `worktree_aliases` for loose workspaces |
 | `git.status` | `worktree`, `files?` | branch, ahead, behind, changed; with `files`, each changed file's state (`M`, `A`, `D`, `U`) | the file tree's `git status` via `run` |
 | `git.pull` | `worktree` | result | `Git.pull` via `run` |
 | `git.commitAndPush` | `worktree`, `message` | result | `Git.commitAndPush` via `run` |

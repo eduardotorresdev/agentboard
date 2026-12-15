@@ -337,8 +337,8 @@ func theRealKeychainKeepsReplacesAndForgetsAToken() {
     try large.write(to: URL(fileURLWithPath: file))
     #expect(await store.run("cat", [file], bulk: true)?.output == large)
     #expect(count() == 2)
-    // Idle, it is closed; the next large one opens another.
-    try await Task.sleep(for: .seconds(2))
+    // Idle, it is closed; the next large one opens another. Waited for, not slept: a loaded run closes it late.
+    try await waitUntil { !hosts.hasBulk(host) }
     #expect(await store.run("wc", ["-c"], input: large)?.status == 0)
     #expect(count() == 3 && store.core === own)
 

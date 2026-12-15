@@ -20,6 +20,19 @@ final class LooseWorkspaceTests: XCTestCase {
                                 .init(path: "/b/organizations/x/workspaces/1", organization: org, name: "Scratch")])
     }
 
+    func testMapsAnIntentAnswer() {
+        let answer: [String: Any] = ["workspaces": [["path": "/h/agentboard/workspaces/\(org.uuidString)", "organization": org.uuidString],
+                                                    ["path": "/h/b", "organization": org.uuidString, "title": "Scratch"], ["title": "x"]]]
+        XCTAssertEqual(LooseWorkspace.listed(answer), [.init(path: "/h/agentboard/workspaces/\(org.uuidString)", organization: org, name: nil),
+                                                       .init(path: "/h/b", organization: org, name: "Scratch")])
+        XCTAssertEqual(LooseWorkspace.listed([:]), [])
+    }
+
+    func testAListedWorkspaceIsLooseWhateverItsFolder() {
+        XCTAssertTrue(Worktree(path: "/h/agentboard/workspaces/X", organization: org, host: "h", listedLoose: true).isLoose)
+        XCTAssertFalse(Worktree(path: "/h/agentboard/workspaces/X", host: "h").isLoose)
+    }
+
     func testLooseWorkspacesGoUnderTheirOrganizationNotAProject() {
         let path = "/h/organizations/\(org.uuidString.lowercased())/workspaces/1"
         let browse = Browse(organizations: [Organization(id: org, name: "Acme")],

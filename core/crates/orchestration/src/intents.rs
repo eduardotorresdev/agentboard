@@ -25,6 +25,9 @@ pub fn perform_with(intent: &str, args: &IntentArgs, home: &Path, data_folder: &
     if intent.starts_with("network.") {
         return crate::network_intents::perform(&crate::network_intents::Live, intent, args, home, data_folder);
     }
+    if intent.starts_with("workspace.") {
+        return workspace(intent, args, home, data_folder);
+    }
     // The project's network the intent carries is recorded first; git that reaches a remote runs
     // in the project's namespace until `_namespace` drops (a core that can't says why: `invalid`).
     let _namespace = crate::network_intents::prepare(&crate::network_intents::Live, intent, args, home, data_folder, progress)?;
@@ -459,6 +462,24 @@ fn text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+/// `workspace.*`: the loose workspaces of this machine, in the board's database file.
+fn workspace(intent: &str, args: &IntentArgs, home: &Path, data_folder: &Path) -> Result<IntentResult, IntentError> {
+    let db = crate::loose_workspaces::open(data_folder).map_err(|error| failed(error.to_string()))?;
+    let path = || args.path.as_deref().ok_or_else(|| invalid("path is required"));
+    let done = |error: rusqlite::Error| failed(error.to_string());
+    match intent {
+        "workspace.create" => {
+            let organization = args.organization.as_deref().ok_or_else(|| invalid("organization is required"))?;
+            let made = crate::loose_workspaces::create(&db, home, organization, args.name.as_deref())?;
+            Ok(IntentResult { path: Some(made.path.clone()), workspaces: Some(vec![made]), ..Default::default() })
+        }
+        "workspace.list" => Ok(IntentResult { workspaces: Some(crate::loose_workspaces::list(&db, args.organization.as_deref())?), ..Default::default() }),
+        "workspace.remove" => crate::loose_workspaces::remove(&db, path()?).map(|_| IntentResult::default()).map_err(done),
+        "workspace.rename" => crate::loose_workspaces::rename(&db, path()?, args.name.as_deref().unwrap_or("")).map(|_| IntentResult::default()),
+        other => Err(IntentError { code: "unknown".into(), message: format!("no such intent: {other}") }),
+    }
+}
+
 fn invalid(message: impl Into<String>) -> IntentError {
     IntentError { code: "invalid".into(), message: message.into() }
 }
@@ -483,6 +504,21 @@ mod tests {
 
     fn args(repository: &Path) -> IntentArgs {
         IntentArgs { project: Some(text(repository)), ..Default::default() }
+    }
+
+    #[test]
+    fn workspace_intents_answer_over_the_data_folders_database() {
+        let (root, _) = repository();
+        let org = "00000000-0000-0000-0000-00000000000A".to_string();
+        let made = perform("workspace.create", &IntentArgs { organization: Some(org.clone()), name: Some("Notes".into()), ..Default::default() }, &root, &root).unwrap();
+        let path = made.path.clone().unwrap();
+        assert_eq!(made.workspaces.unwrap()[0].title.as_deref(), Some("Notes"));
+        let listed = perform("workspace.list", &IntentArgs { organization: Some(org), ..Default::default() }, &root, &root).unwrap().workspaces.unwrap();
+        assert_eq!(listed.len(), 1);
+        perform("workspace.rename", &IntentArgs { path: Some(path.clone()), name: Some(String::new()), ..Default::default() }, &root, &root).unwrap();
+        perform("workspace.remove", &IntentArgs { path: Some(path), ..Default::default() }, &root, &root).unwrap();
+        assert!(perform("workspace.list", &IntentArgs::default(), &root, &root).unwrap().workspaces.unwrap().is_empty());
+        assert_eq!(perform("workspace.create", &IntentArgs::default(), &root, &root).unwrap_err().code, "invalid");
     }
 
     #[test]

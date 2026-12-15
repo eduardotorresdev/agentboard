@@ -1,8 +1,7 @@
 import Foundation
 
-/// A workspace of no project: a folder of its own in an organization's folder on a Mac host, with
-/// no git, as the Mac's `LooseWorkspace` (Sources/AgentBoard/LooseWorkspace.swift). The Mac keeps
-/// the list in its database; the phone reads and adds to it there, then tells the board to reload.
+/// A workspace of no project: a plain folder with no git. Each host's core keeps the list
+/// (`workspace.*` intents); the phone reads and adds to it there, then tells a Mac board to reload.
 enum LooseWorkspace {
     static let symbol = "scribble.variable"
     static let defaultTitle = "Workspace"
@@ -43,7 +42,22 @@ enum LooseWorkspace {
         }
     }
 
+    /// The `Listed` of a `workspace.list` / `workspace.create` answer.
+    static func listed(_ answer: [String: Any]) -> [Listed] {
+        (answer["workspaces"] as? [[String: Any]] ?? []).compactMap { item in
+            guard let path = item["path"] as? String, !path.isEmpty else { return nil }
+            let title = item["title"] as? String
+            return Listed(path: path, organization: (item["organization"] as? String).flatMap(UUID.init(uuidString:)),
+                          name: title?.isEmpty == false ? title : nil)
+        }
+    }
+
     @MainActor static func list(on link: HostLink) async -> [Listed] {
+        do {
+            return listed(try await link.ask("workspace.list", [:], timeout: 20))
+        } catch let failure as IntentFailure where failure.code == "unknown" {
+        } catch { return [] }
+        // For cores from before `workspace.*`.
         guard let ran = await link.run("sh", ["-c", listScript]), ran.status == 0 else { return [] }
         return parse(String(decoding: ran.output, as: UTF8.self))
     }
@@ -64,6 +78,13 @@ enum LooseWorkspace {
 
     /// The new workspace's folder on `link`'s host, or nil when it couldn't be made.
     @MainActor static func make(on link: HostLink, organization: UUID) async -> String? {
+        do {
+            let path = try await link.ask("workspace.create", ["organization": organization.uuidString], timeout: 20)["path"] as? String
+            _ = await link.run("sh", ["-c", "notifyutil -p \(changed) 2>/dev/null; true"])
+            return path?.isEmpty == false ? path : nil
+        } catch let failure as IntentFailure where failure.code == "unknown" {
+        } catch { return nil }
+        // For cores from before `workspace.*`.
         let arguments = ["-c", makeScript, "sh", organization.uuidString.lowercased(), UUID().uuidString, organization.uuidString]
         guard let ran = await link.run("sh", arguments), ran.status == 0 else { return nil }
         let path = String(decoding: ran.output, as: UTF8.self)

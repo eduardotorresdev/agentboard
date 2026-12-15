@@ -19,8 +19,13 @@ enum LooseWorkspace {
         OrganizationHome.folder(organization).appendingPathComponent("board", isDirectory: true).path
     }
 
-    /// Whether `path` is a loose workspace's folder, in any organization.
+    /// A host's loose workspaces' folder, relative to the host's home.
+    static let hostFolder = "agentboard/workspaces"
+
+    /// Whether `path` is a loose workspace's folder, in any organization, or on a host.
     static func contains(_ path: String) -> Bool {
+        let tail = path.split(separator: "/", omittingEmptySubsequences: false).suffix(3)
+        if tail.count == 3, tail.dropLast().joined(separator: "/") == hostFolder, !tail.last!.isEmpty { return true }
         guard path.hasPrefix(root) else { return false }
         let parts = Array(path.dropFirst(root.count).split(separator: "/", omittingEmptySubsequences: false).dropFirst())
         return parts == ["board"] || (parts.count == 2 && parts[0] == "workspaces" && !parts[1].isEmpty) || isProjectBoard(parts)

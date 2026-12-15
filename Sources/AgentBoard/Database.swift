@@ -135,6 +135,13 @@ final class Database {
                 branch TEXT,
                 PRIMARY KEY (host, path)
             );
+            CREATE TABLE IF NOT EXISTS host_loose_workspaces (
+                host TEXT NOT NULL,
+                path TEXT NOT NULL,
+                organization TEXT NOT NULL,
+                title TEXT,
+                PRIMARY KEY (host, path)
+            );
             CREATE TABLE IF NOT EXISTS templates (
                 id TEXT PRIMARY KEY,
                 project TEXT NOT NULL,
@@ -452,7 +459,8 @@ final class Database {
         guard sqlite3_step(stmt) == SQLITE_DONE else { throw error() }
     }
 
-    /// The organization's loose workspaces (see `LooseWorkspace`), by folder, oldest first.
+    /// The organization's loose workspaces on this Mac (see `LooseWorkspace`), by folder, oldest first.
+    /// This Mac's core owns the table; the app reads it while the core isn't connected.
     func looseWorkspaces(in organization: UUID) throws -> [String] {
         let stmt = try prepare("SELECT path FROM loose_workspaces WHERE organization = ? ORDER BY rowid")
         defer { sqlite3_finalize(stmt) }
@@ -468,6 +476,44 @@ final class Database {
         bind(stmt, 1, path)
         bind(stmt, 2, organization.uuidString)
         guard sqlite3_step(stmt) == SQLITE_DONE else { throw error() }
+    }
+
+    /// What other hosts' cores listed as their loose workspaces when last asked, by host, in their order.
+    func hostLooseWorkspaces() throws -> [UUID: [IntentWorkspace]] {
+        let stmt = try prepare("SELECT host, path, organization, title FROM host_loose_workspaces ORDER BY rowid")
+        defer { sqlite3_finalize(stmt) }
+        var result: [UUID: [IntentWorkspace]] = [:]
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let host = UUID(uuidString: String(cString: sqlite3_column_text(stmt, 0))) else { continue }
+            result[host, default: []].append(IntentWorkspace(path: String(cString: sqlite3_column_text(stmt, 1)),
+                                                             organization: String(cString: sqlite3_column_text(stmt, 2)),
+                                                             title: sqlite3_column_text(stmt, 3).map { String(cString: $0) }))
+        }
+        return result
+    }
+
+    /// Replaces what `host`'s core listed.
+    func setHostLooseWorkspaces(_ workspaces: [IntentWorkspace], host: UUID) throws {
+        try execute("BEGIN")
+        do {
+            let clear = try prepare("DELETE FROM host_loose_workspaces WHERE host = ?")
+            defer { sqlite3_finalize(clear) }
+            bind(clear, 1, host.uuidString)
+            guard sqlite3_step(clear) == SQLITE_DONE else { throw error() }
+            for workspace in workspaces {
+                let stmt = try prepare("INSERT OR REPLACE INTO host_loose_workspaces (host, path, organization, title) VALUES (?, ?, ?, ?)")
+                defer { sqlite3_finalize(stmt) }
+                bind(stmt, 1, host.uuidString)
+                bind(stmt, 2, workspace.path)
+                bind(stmt, 3, workspace.organization)
+                if let title = workspace.title { bind(stmt, 4, title) } else { sqlite3_bind_null(stmt, 4) }
+                guard sqlite3_step(stmt) == SQLITE_DONE else { throw error() }
+            }
+            try execute("COMMIT")
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
     }
 
     func removeLooseWorkspace(_ path: String) throws {

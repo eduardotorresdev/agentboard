@@ -15,6 +15,8 @@ struct CanvasTemplate: Identifiable, Codable, Equatable {
         /// Agents: which agent the card runs, and whether it coordinates the ones connected to it.
         var provider: String?
         var orchestrates: Bool?
+        /// Agents: their conversation, kept only when a workspace is transferred; saved templates never carry it, so their agents start fresh.
+        var conversation: UUID?
         /// Runners: what they run, and where (see `relative`).
         var command: String?
         var directory: String?

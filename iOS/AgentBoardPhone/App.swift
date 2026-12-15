@@ -563,7 +563,7 @@ struct BrowseView: View {
             return
         }
         workspaceError = nil
-        let worktree = Worktree(path: folder, organization: organization, host: link.host.id.lowercased())
+        let worktree = Worktree(path: folder, organization: organization, host: link.host.id.lowercased(), listedLoose: true)
         path.append(worktree)
         await browse()
     }

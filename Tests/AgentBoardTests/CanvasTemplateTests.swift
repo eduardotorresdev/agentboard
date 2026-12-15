@@ -5,6 +5,16 @@ import Testing
 @testable import AgentBoard
 
 struct CanvasTemplateTests {
+    @Test func oldTemplatesHaveNoConversation() throws {
+        let json = #"{"kind":"agent","name":"A","frame":[[0,0],[10,10]],"provider":"claude"}"#
+        #expect(try JSONDecoder().decode(CanvasTemplate.Card.self, from: Data(json.utf8)).conversation == nil)
+    }
+
+    @Test func aConversationRoundTrips() throws {
+        let card = CanvasTemplate.Card(kind: .agent, name: "A", frame: .zero, conversation: UUID())
+        #expect(try JSONDecoder().decode(CanvasTemplate.Card.self, from: JSONEncoder().encode(card)) == card)
+    }
+
     @Test func runnerFoldersFollowTheWorktree() {
         #expect(CanvasTemplate.relative("/p/a", to: "/p/a") == "")
         #expect(CanvasTemplate.relative("/p/a/web", to: "/p/a") == "web")

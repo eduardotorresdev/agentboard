@@ -400,6 +400,9 @@ pub struct IntentArgs {
     /// `network.profile.remove`: the profile's id.
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "profile_id")]
     pub profile_id: Option<String>,
+    /// `workspace.create` and `workspace.list`: an organization's id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
 }
 
 /// Every field, as the derive would, except the secrets: a key or password shows as `(redacted)`.
@@ -472,6 +475,15 @@ pub struct IntentWorktree {
     pub workspace: bool,
 }
 
+/// A loose workspace: a plain folder of no project, kept by the core of the machine it is on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IntentWorkspace {
+    pub path: String,
+    pub organization: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct IntentEntry {
     pub name: String,
@@ -502,6 +514,9 @@ pub struct IntentResult {
     pub problem: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktrees: Option<Vec<IntentWorktree>>,
+    /// `workspace.create` (the new one) and `workspace.list`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspaces: Option<Vec<IntentWorkspace>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed_files: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

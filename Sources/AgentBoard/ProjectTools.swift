@@ -38,7 +38,7 @@ final class ProjectTools {
     private func resolveWorktree(_ arguments: [String: Any], caller: UUID) -> ToolResult {
         guard let record = agents.record(caller) else { return .error("Your card isn't on the board.") }
         let path = arguments["path"] as? String ?? ""
-        let isBoard = agents.host == nil && (try? projects.database?.looseWorkspaces(in: record.organizationID))?.contains(path) == true
+        let isBoard = projects.isLooseWorkspace(path: path, on: agents.host?.id)
         guard isBoard || projects.project(ofWorktree: path, on: agents.host?.id, in: record.organizationID) != nil else {
             return .error("No worktree at \(path) on your host in your organization's projects. project_list shows them.")
         }
@@ -49,7 +49,7 @@ final class ProjectTools {
         guard let record = agents.record(caller) else { return .error("Your card isn't on the board.") }
         let title = arguments["title"] as? String ?? ""
         let isLoose = LooseWorkspace.contains(record.worktree)
-            || (try? projects.database?.looseWorkspaces(in: record.organizationID))?.contains(record.worktree) == true
+            || projects.isLooseWorkspace(path: record.worktree, on: agents.host?.id)
         if isLoose { return .text("You are in a loose workspace, not a worktree: only the user titles it.") }
         switch projects.setAgentTitle(title, path: record.worktree, in: record.organizationID, on: agents.host?.id) {
         case .applied: return .text("The worktree is titled “\(WorktreeTitle.clean(title) ?? title)”.")

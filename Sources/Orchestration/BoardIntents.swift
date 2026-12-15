@@ -61,11 +61,13 @@ public struct IntentArgs: Codable, Sendable, Equatable {
     public var vpnSecret: VpnSecret?
     /// `network.profile.remove`.
     public var profileId: String?
+    /// `workspace.create` and `workspace.list`: an organization's id.
+    public var organization: String?
 
     enum CodingKeys: String, CodingKey {
         case project, origin, name, branch, base, worktree, force, message, path, paths, depth, range, hash, data, offset, size, files,
              id, remote, state, action, scheme, workspace, destination, configuration, archive, method, ipa, version, build, patch, slot, device, app, owner, directory,
-             appStoreKey, network
+             appStoreKey, network, organization
         case vpnProfile = "vpn_profile"
         case vpnSecret = "vpn_secret"
         case profileId = "profile_id"
@@ -75,7 +77,7 @@ public struct IntentArgs: Codable, Sendable, Equatable {
                 worktree: String? = nil, force: Bool? = nil, message: String? = nil, path: String? = nil, paths: [String]? = nil,
                 depth: Int? = nil, range: IntentRange? = nil, hash: String? = nil, data: Data? = nil, offset: Int? = nil,
                 size: Int? = nil, files: Bool? = nil, id: String? = nil, remote: String? = nil, state: String? = nil, action: String? = nil, scheme: String? = nil, workspace: String? = nil, destination: String? = nil, configuration: String? = nil, archive: String? = nil, method: String? = nil, ipa: String? = nil, version: String? = nil, build: String? = nil, patch: Data? = nil, slot: Int? = nil, device: String? = nil, app: String? = nil, owner: String? = nil, directory: String? = nil, appStoreKey: AppStoreKey? = nil,
-                network: ProjectNetwork? = nil, vpnProfile: VpnProfile? = nil, vpnSecret: VpnSecret? = nil, profileId: String? = nil) {
+                network: ProjectNetwork? = nil, vpnProfile: VpnProfile? = nil, vpnSecret: VpnSecret? = nil, profileId: String? = nil, organization: String? = nil) {
         self.project = project; self.origin = origin; self.name = name; self.branch = branch; self.base = base
         self.worktree = worktree; self.force = force; self.message = message; self.path = path; self.paths = paths
         self.depth = depth; self.range = range; self.hash = hash; self.data = data; self.offset = offset; self.size = size
@@ -104,6 +106,7 @@ public struct IntentArgs: Codable, Sendable, Equatable {
         self.vpnProfile = vpnProfile
         self.vpnSecret = vpnSecret
         self.profileId = profileId
+        self.organization = organization
     }
 }
 
@@ -151,6 +154,16 @@ public struct IntentWorktree: Codable, Sendable, Equatable {
     }
 }
 
+/// A loose workspace: a plain folder of no project, kept by the core of the machine it is on.
+public struct IntentWorkspace: Codable, Sendable, Equatable {
+    public var path: String
+    public var organization: String
+    public var title: String?
+    public init(path: String, organization: String, title: String? = nil) {
+        self.path = path; self.organization = organization; self.title = title
+    }
+}
+
 public struct IntentEntry: Codable, Sendable, Equatable {
     public var name: String
     /// `file`, `folder` or `missing`.
@@ -169,6 +182,8 @@ public struct IntentResult: Codable, Sendable, Equatable {
     public var start: String?
     public var problem: String?
     public var worktrees: [IntentWorktree]?
+    /// `workspace.create` (the new one) and `workspace.list`.
+    public var workspaces: [IntentWorkspace]?
     public var changedFiles: Int?
     public var unpushedCommits: Int?
     public var ahead: Int?
@@ -206,7 +221,7 @@ public struct IntentResult: Codable, Sendable, Equatable {
     public var networks: [NetworkStatus]?
 
     enum CodingKeys: String, CodingKey {
-        case path, branch, warning, folder, start, problem, worktrees, changedFiles, unpushedCommits, ahead, behind, changed,
+        case path, branch, warning, folder, start, problem, worktrees, workspaces, changedFiles, unpushedCommits, ahead, behind, changed,
              result, entries, data, files, paths, size, id, exit, diagnostics, tests, artifacts, command, state, xcode, log, identity,
              profiles, buildNumber, processing, review, networks
         case localPath = "local_path"
@@ -215,8 +230,9 @@ public struct IntentResult: Codable, Sendable, Equatable {
     public init(path: String? = nil, branch: String? = nil, warning: String? = nil, folder: String? = nil, start: String? = nil,
                 problem: String? = nil, worktrees: [IntentWorktree]? = nil, changedFiles: Int? = nil, unpushedCommits: Int? = nil,
                 ahead: Int? = nil, behind: Int? = nil, changed: Int? = nil, result: String? = nil, entries: [IntentEntry]? = nil,
-                data: Data? = nil, localPath: String? = nil, files: [String: String]? = nil, paths: [String]? = nil, size: Int? = nil, id: String? = nil, exit: Int? = nil, diagnostics: [BuildDiagnostic]? = nil, tests: [BuildTest]? = nil, artifacts: [BuildArtifact]? = nil, command: [String]? = nil, state: String? = nil, xcode: String? = nil, log: [String]? = nil, identity: String? = nil, profiles: [String]? = nil, buildNumber: String? = nil, processing: String? = nil, review: String? = nil, networks: [NetworkStatus]? = nil) {
+                data: Data? = nil, localPath: String? = nil, files: [String: String]? = nil, paths: [String]? = nil, size: Int? = nil, id: String? = nil, exit: Int? = nil, diagnostics: [BuildDiagnostic]? = nil, tests: [BuildTest]? = nil, artifacts: [BuildArtifact]? = nil, command: [String]? = nil, state: String? = nil, xcode: String? = nil, log: [String]? = nil, identity: String? = nil, profiles: [String]? = nil, buildNumber: String? = nil, processing: String? = nil, review: String? = nil, networks: [NetworkStatus]? = nil, workspaces: [IntentWorkspace]? = nil) {
         self.path = path; self.branch = branch; self.warning = warning; self.folder = folder; self.start = start
+        self.workspaces = workspaces
         self.problem = problem; self.worktrees = worktrees; self.changedFiles = changedFiles; self.unpushedCommits = unpushedCommits
         self.ahead = ahead; self.behind = behind; self.changed = changed; self.result = result; self.entries = entries
         self.data = data; self.localPath = localPath; self.files = files; self.paths = paths; self.size = size
