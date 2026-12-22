@@ -90,6 +90,11 @@ pub fn wrap(spec: LaunchSpec, worktree: &str, data_folder: &Path) -> LaunchSpec 
     let worktree = Path::new(worktree);
     let visible: Vec<PathBuf> = repository(worktree, &home, data_folder).into_iter().chain([worktree.to_path_buf()]).collect();
     let etc = namespace.as_ref().map(Namespace::etc_binds).unwrap_or_default();
+    let mut environment = spec.environment;
+    if let Some(cache) = package_cache(worktree) {
+        // The user's own choice stays.
+        environment.entry("BUN_INSTALL_CACHE_DIR".into()).or_insert_with(|| cache.join("bun").to_string_lossy().into_owned());
+    }
     let mut arguments = arguments(&home, &visible, data_folder, Some(&spec.directory), &etc);
     arguments.push(spec.executable);
     arguments.extend(spec.arguments);
@@ -98,7 +103,32 @@ pub fn wrap(spec: LaunchSpec, worktree: &str, data_folder: &Path) -> LaunchSpec 
         Some(namespace) => in_namespace(namespace, bwrap, arguments, waiter.as_deref()),
         None => (bwrap.to_string(), arguments),
     };
-    LaunchSpec { executable, arguments, environment: spec.environment, directory: spec.directory }
+    LaunchSpec { executable, arguments, environment, directory: spec.directory }
+}
+
+/// The folder in a git worktree where its programs keep what installs link from. Linux refuses
+/// a hard link between two mounts, even of one disk, and a worktree is a mount of its own in the
+/// sandbox: from the cache in home, bun copies every package into each `node_modules`; from here
+/// it links, in this worktree and in those agents make inside it. pnpm already does this by
+/// itself (a store in the worktree), and npm always copies.
+/// Only in a git worktree, whose git never sees it: a loose workspace is moved whole to another
+/// host, and would take the cache along. `None` when the folder can't be had.
+fn package_cache(worktree: &Path) -> Option<PathBuf> {
+    if !worktree.join(".git").exists() {
+        return None;
+    }
+    let cache = worktree.join(".agentboard-cache");
+    let _ = std::fs::create_dir(&cache);
+    // Programs inside write here, and this runs outside: a link they left is never followed, and
+    // only a file that isn't there yet is written.
+    if !std::fs::symlink_metadata(&cache).is_ok_and(|found| found.is_dir()) {
+        return None;
+    }
+    let ignore = cache.join(".gitignore");
+    if let Ok(mut file) = std::fs::OpenOptions::new().write(true).create_new(true).open(&ignore) {
+        let _ = std::io::Write::write_all(&mut file, b"*\n");
+    }
+    ignore.exists().then_some(cache)
 }
 
 /// `spec` with its links to the host's loopback (the board's tools, in arguments and environment)
@@ -232,7 +262,8 @@ fn arguments(home: &Path, visible: &[PathBuf], data_folder: &Path, directory: Op
     }
     // Where a board puts a host's projects and their worktrees (docs/hosts.md).
     let projects = home.join("agentboard");
-    if visible.iter().any(|path| path.starts_with(&projects)) {
+    let hides_projects = visible.iter().any(|path| path.starts_with(&projects));
+    if hides_projects {
         list.extend(["--tmpfs".to_string(), text(&projects)]);
     }
     list.extend(["--tmpfs".to_string(), text(data_folder)]);
@@ -251,6 +282,12 @@ fn arguments(home: &Path, visible: &[PathBuf], data_folder: &Path, directory: Op
     }
     for path in visible.iter().filter(|path| path.exists()) {
         bind(&mut list, "--bind", path, path);
+    }
+    // Read-only once what is let back in has its place: a folder made there (`git worktree add
+    // ../other`) would live in memory and vanish with the sandbox, while git kept its record.
+    // Only this mount: the worktree and its repository, mounted over it, stay writable.
+    if hides_projects {
+        list.extend(["--remount-ro".to_string(), text(&projects)]);
     }
     // Processes of their own: the core and the other worktrees' programs can't be signalled or
     // read. Not a session of their own, though: the program would lose its terminal (no Ctrl+C,
@@ -305,6 +342,8 @@ mod tests {
         assert!(at("--bind", &home) < at("--tmpfs", &home.join("agentboard")));
         assert!(at("--tmpfs", &home.join("agentboard")) < at("--bind", &repository));
         assert!(at("--tmpfs", &home.join("agentboard")) < at("--bind", &worktree));
+        // Read-only only after bwrap made the places of what is let back in.
+        assert!(at("--bind", &worktree) < at("--remount-ro", &home.join("agentboard")));
         assert!(at("--tmpfs", &data) < at("--bind", &data.join("organizations")));
         assert!(at("--tmpfs", &data) < at("--ro-bind", &data.join("agent-plugin")));
         assert!(at("--tmpfs", &data) < at("--ro-bind", &data.join("attachments")));
@@ -347,6 +386,69 @@ mod tests {
         std::fs::create_dir_all(&real).unwrap();
         std::fs::write(outside.join(".git"), format!("gitdir: {}\n", real.display())).unwrap();
         assert_eq!(super::repository(&outside, &home, &data), Some(std::fs::canonicalize(root.join("repo/.git")).unwrap()));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_git_worktree_gets_a_package_cache_git_never_sees() {
+        let root = std::env::temp_dir().join(format!("sandbox-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let worktree = root.join("work");
+        std::fs::create_dir_all(&worktree).unwrap();
+        // A loose workspace has none.
+        assert_eq!(package_cache(&worktree), None);
+        assert!(!worktree.join(".agentboard-cache").exists());
+
+        let git = |arguments: &[&str]| std::process::Command::new("git").arg("-C").arg(&worktree).args(arguments).output().unwrap();
+        assert!(git(&["init", "-q"]).status.success());
+        let cache = package_cache(&worktree).unwrap();
+        std::fs::create_dir(cache.join("bun")).unwrap();
+        std::fs::write(cache.join("bun/package"), "x").unwrap();
+        assert_eq!(package_cache(&worktree), Some(cache.clone()), "the same one at the next launch");
+        let status = git(&["status", "--porcelain", "--untracked-files=all"]);
+        assert!(status.status.success() && status.stdout.is_empty(), "{}", String::from_utf8_lossy(&status.stdout));
+
+        // Links a program left there lead the core nowhere.
+        std::fs::remove_dir_all(&cache).unwrap();
+        let outside = root.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &cache).unwrap();
+        assert_eq!(package_cache(&worktree), None);
+        assert!(!outside.join(".gitignore").exists());
+        std::fs::remove_file(&cache).unwrap();
+        std::fs::create_dir(&cache).unwrap();
+        std::fs::write(outside.join("kept"), "mine").unwrap();
+        std::os::unix::fs::symlink(outside.join("kept"), cache.join(".gitignore")).unwrap();
+        package_cache(&worktree);
+        assert_eq!(std::fs::read_to_string(outside.join("kept")).unwrap(), "mine");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// In a real sandbox: a sibling worktree is refused instead of made in memory, and a file of
+    /// the package cache links into a worktree made inside. Nothing to check without `bwrap`.
+    #[test]
+    fn a_sandboxed_worktree_links_its_packages_and_refuses_siblings() {
+        let Some(bwrap) = bwrap() else { return };
+        let root = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("sandbox-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let worktree = home.join("agentboard/projects/app-worktrees/fix");
+        let repository = home.join("agentboard/projects/app/.git");
+        let data = home.join(".local/share/agentboard");
+        for folder in [&worktree.join(".git"), &worktree.join("inner"), &repository, &data] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let cache = package_cache(&worktree).unwrap();
+        std::fs::write(cache.join("package"), "x").unwrap();
+        std::fs::write(home.join("package"), "x").unwrap();
+
+        let mut list = arguments(&home, &[repository, worktree.clone()], &data, Some(&worktree.to_string_lossy()), &[]);
+        let script = "ln .agentboard-cache/package inner/linked && echo LINKED; ln ~/package inner/home 2>/dev/null || echo HOME_REFUSED; \
+            mkdir ../sibling 2>/dev/null || echo SIBLING_REFUSED; touch here ../../app/.git/there ~/anywhere && echo WRITABLE";
+        list.extend(["/bin/sh", "-c", script].map(String::from));
+        let output = std::process::Command::new(bwrap).args(&list).env("HOME", &home).stdin(std::process::Stdio::null()).output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert_eq!(text, "LINKED\nHOME_REFUSED\nSIBLING_REFUSED\nWRITABLE\n", "{}", String::from_utf8_lossy(&output.stderr));
         let _ = std::fs::remove_dir_all(root);
     }
 

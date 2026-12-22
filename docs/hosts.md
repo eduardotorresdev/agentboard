@@ -84,6 +84,12 @@ same gate (`GOAL.md`); the Rust core ships on Linux first.
   host (MCP servers with their keys), the agents' logins and `~/.ssh` are readable by every
   agent on it. So that nothing inside can make them, the host creates, empty, `~/.gitconfig`,
   `~/.config/git`, `~/.config/autostart` and `~/.local/share/systemd` when it has none.
+  `~/agentboard` itself is read-only inside, but for the worktree and its repository's `.git`:
+  a worktree an agent makes beside its own is refused, as it would live in memory and vanish with
+  the sandbox; agents make theirs inside their worktree. Linux refuses hard links between mounts,
+  and a worktree is one, so each git worktree has a package cache of its own for bun
+  (`.agentboard-cache`, unseen by git, named in `BUN_INSTALL_CACHE_DIR` unless the user set it):
+  installs in it and in the worktrees inside it link from there instead of copying.
   `AGENTBOARD_SANDBOX=0` turns the sandbox off. A project can also get a network of its own,
   with a VPN only it uses (Linux hosts only; docs/project-network.md).
 - **Out of memory**: the host's service is delegated its cgroup (`Delegate=yes`); the core moves
