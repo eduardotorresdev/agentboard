@@ -184,6 +184,10 @@ struct ChatView: View {
         }
         target.members = agents.map(\.id)
         target.working = agents.contains { store.workingAgents.contains($0.id) }
+        if replying == nil, let message = ChatMessage.suggesting(chats.messages[id] ?? []) {
+            // To the agent that asked alone; the others in a group didn't.
+            target.suggestions = .init(id: message.id, texts: message.suggestions ?? []) { chats.send($0, from: id, replyingTo: message) }
+        }
         return target
     }
 

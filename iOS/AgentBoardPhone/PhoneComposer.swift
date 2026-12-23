@@ -9,7 +9,6 @@ extension HostLink {
         var target = ComposerTarget(id: id, placeholder: placeholder, send: send)
         target.notice = composerNotices[id]
         target.clearNotice = { self.composerNotices[id] = nil }
-        target.uploads = uploads[id] ?? []
         target.elements = { self.mentionables(in: worktree, except: id) }
         target.remote = { query in self.agentsElsewhere(than: worktree).filter { $0.matches(query) }.map(PickerItem.remote) }
         target.takes = { $0.hasImages || !$0.hasStrings && $0.hasURLs }
@@ -34,18 +33,18 @@ extension HostLink {
         }
     }
 
-    /// Copies files to the host, one after the other, and adds them to the composer's next message.
+    /// Puts files in the composer's next message and copies them to the host, one after the other.
     func attach(_ files: [PendingAttachment], to id: UUID) {
         let fits = files.filter { $0.data.count <= PendingAttachment.limit }
         if fits.count < files.count { composerNotices[id] = String(localized: "Files over 16 MB were left out.") }
-        let sending = fits.map { (file: $0, upload: Upload(name: $0.name)) }
-        uploads[id, default: []] += sending.map(\.upload)
+        let cards = ComposerDrafts.attach(fits.map(\.name), sending: true, to: id)
         Task {
-            for (file, upload) in sending {
-                do { ComposerDrafts.add([try await uploadAttachment(file.data, named: file.name)], to: id) } catch {
+            for (file, card) in zip(fits, cards) {
+                var path: String?
+                do { path = try await uploadAttachment(file.data, named: file.name) { ComposerDrafts.progress($0, of: card, in: id) } } catch {
                     composerNotices[id] = String(localized: "Couldn't attach \(file.name): \(error.localizedDescription)")
                 }
-                uploads[id]?.removeAll { $0.id == upload.id }
+                ComposerDrafts.attached(card, at: path, in: id)
             }
         }
     }

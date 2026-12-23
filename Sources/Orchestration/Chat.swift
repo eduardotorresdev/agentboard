@@ -18,9 +18,11 @@ public struct ChatMessage: Codable, Hashable, Identifiable, Sendable {
     public var files: [String]?
     /// The agents it reached; nil in messages from before groups.
     public var to: [UUID]?
+    /// Short answers its agent offers the user, one tap each.
+    public var suggestions: [String]?
 
     public init(id: UUID = UUID(), chat: UUID, agent: UUID, mine: Bool, text: String, time: Date = Date(), files: [String]? = nil,
-                to: [UUID]? = nil) {
+                to: [UUID]? = nil, suggestions: [String]? = nil) {
         self.id = id
         self.chat = chat
         self.agent = agent
@@ -29,11 +31,17 @@ public struct ChatMessage: Codable, Hashable, Identifiable, Sendable {
         self.time = time
         self.files = files
         self.to = to
+        self.suggestions = suggestions
     }
 
     /// Whether it went to `agent`: the user's to it, or another agent's naming it.
     public func reached(_ agent: UUID) -> Bool {
         to?.contains(agent) ?? (mine && self.agent == agent)
+    }
+
+    /// The newest message of a chat (`messages`) with answers to offer; none once the user wrote after it.
+    public static func suggesting(_ messages: [ChatMessage]) -> ChatMessage? {
+        messages.reversed().prefix { !$0.mine }.first { $0.suggestions?.isEmpty == false }
     }
 
     /// Most an agent's message holds: the user reads it at a glance.

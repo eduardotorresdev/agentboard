@@ -23,9 +23,16 @@ struct ChatMessage: Codable, Hashable, Identifiable {
     var files: [String]? = nil
     /// The agents it reached; nil in messages from before groups.
     var to: [UUID]? = nil
+    /// Short answers its agent offers the user, one tap each.
+    var suggestions: [String]? = nil
 
     /// Whether it went to `agent`: the user's to it, or another agent's naming it.
     func reached(_ agent: UUID) -> Bool { to?.contains(agent) ?? (mine && self.agent == agent) }
+
+    /// The newest message of a chat (`messages`) with answers to offer; none once the user wrote after it.
+    static func suggesting(_ messages: [ChatMessage]) -> ChatMessage? {
+        messages.reversed().prefix { !$0.mine }.first { $0.suggestions?.isEmpty == false }
+    }
 
     /// Whether the agent hasn't answered the last message that reached it in this chat yet.
     static func waiting(_ messages: [ChatMessage], chat: UUID, agent: UUID) -> Bool {
@@ -276,6 +283,13 @@ struct ChatPage: View {
                                          send: { send($0, files: $1, now: $2) })
         target.members = agents.map(\.id)
         target.working = agents.contains { link.workingAgents.contains($0.id) }
+        if replying == nil, let message = ChatMessage.suggesting(link.chatMessages.filter { $0.chat == element.id }) {
+            // To the agent that asked alone; the others in a group didn't.
+            target.suggestions = .init(id: message.id, texts: message.suggestions ?? []) {
+                link.send(BoardSay.sendChat(element.id, to: message.agent, $0, replyTo: message.id))
+                return nil
+            }
+        }
         return target
     }
 
@@ -416,7 +430,7 @@ struct ChatFile: View {
 
     private var row: some View {
         HStack(spacing: 10) {
-            Image(systemName: Self.symbol(for: type)).font(Theme.Font.heading).foregroundStyle(Theme.accentText)
+            Image(systemName: Attachment.symbol(for: name)).font(Theme.Font.heading).foregroundStyle(Theme.accentText)
                 .frame(width: 36, height: 36)
                 .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
             VStack(alignment: .leading, spacing: 2) {
@@ -437,17 +451,6 @@ struct ChatFile: View {
         let kind = (path as NSString).pathExtension.uppercased()
         let shown = size.map { ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) }
         return [kind.isEmpty ? nil : kind, shown].compactMap { $0 }.joined(separator: " · ")
-    }
-
-    private static func symbol(for type: UTType?) -> String {
-        guard let type else { return "doc" }
-        if type.conforms(to: .pdf) { return "doc.richtext" }
-        if type.conforms(to: .image) { return "photo" }
-        if type.conforms(to: .movie) { return "film" }
-        if type.conforms(to: .audio) { return "waveform" }
-        if type.conforms(to: .archive) { return "doc.zipper" }
-        if type.conforms(to: .sourceCode) || type.conforms(to: .text) { return "doc.text" }
-        return "doc"
     }
 
     private static func size(of url: URL) -> Int? { try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize }

@@ -32,6 +32,9 @@ pub struct ChatMessage {
     /// an agent's to the user alone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub to: Vec<Uuid>,
+    /// Short answers its agent offers the user; boards show them by the field, one tap each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggestions: Vec<String>,
 }
 
 /// An agent writing an answer in a chat: a message reached it there, and it has neither answered
@@ -44,6 +47,9 @@ pub struct Typing {
 
 /// Most an agent's message holds: the user reads it at a glance.
 pub const LIMIT: usize = 2000;
+/// Most answers a message offers, and the characters each holds: they show in one row.
+pub const SUGGESTIONS: usize = 4;
+pub const SUGGESTION: usize = 40;
 
 pub fn chat_kind() -> ElementKind {
     ElementKind("chat".into())
@@ -76,6 +82,24 @@ fn check_files(files: &[String]) -> Result<(), String> {
     match files.iter().find(|file| !std::path::Path::new(file).is_absolute() || !std::path::Path::new(file).is_file()) {
         Some(file) => Err(format!("No file at {file}; `files` takes absolute paths of files.")),
         None => Ok(()),
+    }
+}
+
+/// The answers a message offers, trimmed and without empty or repeated ones; why not, when they don't fit a row.
+fn suggestions(arguments: &Map<String, Value>) -> Result<Vec<String>, String> {
+    let mut kept: Vec<String> = Vec::new();
+    for text in arguments.get("suggestions").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.chars().count() > SUGGESTION {
+            return Err(format!("A suggestion is too long: at most {SUGGESTION} characters each."));
+        }
+        if !text.is_empty() && !kept.contains(&text) {
+            kept.push(text);
+        }
+    }
+    match kept.len() > SUGGESTIONS {
+        true => Err(format!("Too many suggestions: at most {SUGGESTIONS}.")),
+        false => Ok(kept),
     }
 }
 
@@ -189,7 +213,7 @@ pub(crate) fn send_chat(turn: &mut Turn, chat: Uuid, agent: Uuid, text: &str, fi
     let (reached, missed) = reach(turn, &name, id, None, text, &files, &to, &members, urgent);
     let Some(&first) = reached.first() else { return Err(missed.join("; ")) };
     typing(turn, chat, &reached);
-    turn.board.add_chat_messages(vec![ChatMessage { id, chat, agent: first, mine: true, text: text.to_string(), time: now(), files, to: reached }]);
+    turn.board.add_chat_messages(vec![ChatMessage { id, chat, agent: first, mine: true, text: text.to_string(), time: now(), files, to: reached, suggestions: vec![] }]);
     Ok(())
 }
 
@@ -260,12 +284,13 @@ impl<'a> ToolProvider<Turn<'a>> for ChatTools {
     fn tools(&self, _turn: &mut Turn<'a>, _caller: Uuid) -> Vec<ToolDefinition> {
         vec![ToolDefinition::with_schema(
             "chat_send",
-            "Writes to a chat card connected to you, where the user reads it formatted: write it in markdown or HTML (headings, lists, tables, code, links). When a message comes from a chat, answer it with this, not in your terminal. In a chat joined to more agents, write @Name to reach one of them too. `reply_to` answers one message: it goes quoted ahead of your text, straight to the agent who wrote it, without naming it. Send pictures, PDFs or any other file with `files`: the user sees them in the message and opens them with a tap. An .html file there is a page: the user sees it live in the message, its styles and scripts running, and opens it large; send one for what a message can't hold (a report, a chart, a mockup), self-contained in the one file. Be brief: at most 2000 characters; the user reads it at a glance. `chat` names the card, needed only when more than one is connected to you.",
+            "Writes to a chat card connected to you, where the user reads it formatted: write it in markdown or HTML (headings, lists, tables, code, links). When a message comes from a chat, answer it with this, not in your terminal. In a chat joined to more agents, write @Name to reach one of them too. `reply_to` answers one message: it goes quoted ahead of your text, straight to the agent who wrote it, without naming it. Send pictures, PDFs or any other file with `files`: the user sees them in the message and opens them with a tap. An .html file there is a page: the user sees it live in the message, its styles and scripts running, and opens it large; send one for what a message can't hold (a report, a chart, a mockup), self-contained in the one file. When you ask the user something with a few likely answers, give them in `suggestions`: they show by the field and go with one tap. Be brief: at most 2000 characters; the user reads it at a glance. `chat` names the card, needed only when more than one is connected to you.",
             json!({"type": "object", "properties": {
                 "text": {"type": "string", "description": "The message, in markdown or HTML; may be empty when sending files."},
                 "chat": {"type": "string", "description": "Name or id of the chat card."},
                 "files": {"type": "array", "items": {"type": "string"}, "description": "Absolute paths of files to send with the message."},
                 "reply_to": {"type": "string", "description": "Id of the message you answer, as it came with it. Quotes it, and reaches its author when an agent wrote it."},
+                "suggestions": {"type": "array", "items": {"type": "string"}, "description": "Up to 4 answers the user would likely give, in the user's own voice and language, a few words each (at most 40 characters). Leave out when there is nothing to answer."},
                 "now": {"type": "boolean", "description": "While the agents it reaches are busy with a task, interrupts them so they read this now instead of after it. Only when it can't wait."},
             }, "required": []}),
         ), ToolDefinition::with_schema(
@@ -353,6 +378,7 @@ fn send(turn: &mut Turn, arguments: &Map<String, Value>, caller: Uuid) -> Result
         return Err("`text` and `files` are empty.".to_string());
     }
     check_files(&files)?;
+    let suggestions = suggestions(arguments)?;
     let chat = connected_chat(turn, arguments, caller)?;
     let count = text.chars().count();
     if count > LIMIT {
@@ -384,7 +410,7 @@ fn send(turn: &mut Turn, arguments: &Map<String, Value>, caller: Uuid) -> Result
     // It answered; the agents it reached write theirs now.
     turn.board.set_typing(|typing| typing.retain(|entry| !(entry.chat == chat.id && entry.agent == caller)));
     typing(turn, chat.id, &reached);
-    turn.board.add_chat_messages(vec![ChatMessage { id, chat: chat.id, agent: caller, mine: false, text, time: now(), files, to: reached }]);
+    turn.board.add_chat_messages(vec![ChatMessage { id, chat: chat.id, agent: caller, mine: false, text, time: now(), files, to: reached, suggestions }]);
     match missed.is_empty() {
         true => Ok(format!("Sent to chat “{}”.", chat.name)),
         false => Ok(format!("Sent to chat “{}”; it didn't reach {}.", chat.name, missed.join("; "))),
@@ -397,11 +423,20 @@ mod tests {
 
     #[test]
     fn a_reply_quotes_only_what_the_message_itself_says() {
-        let message = |text: &str, files: Vec<String>| ChatMessage { id: Uuid::new(), chat: Uuid::new(), agent: Uuid::new(), mine: false, text: text.into(), time: 0.0, files, to: vec![] };
+        let message = |text: &str, files: Vec<String>| ChatMessage { id: Uuid::new(), chat: Uuid::new(), agent: Uuid::new(), mine: false, text: text.into(), time: 0.0, files, to: vec![], suggestions: vec![] };
         assert_eq!(quoting(&message("Shall I run\nthe tests?", vec![]), "yes"), "> Shall I run\n> the tests?\n\nyes");
         assert_eq!(quoting(&message("> before\n\nnow", vec![]), "ok"), "> now\n\nok");
         assert_eq!(quoting(&message("", vec!["/tmp/a.png".into()]), "nice"), "> a.png\n\nnice");
         assert_eq!(quoting(&message(&"é".repeat(301), vec![]), "long"), format!("> {}…\n\nlong", "é".repeat(300)));
+    }
+
+    #[test]
+    fn suggestions_fit_one_row() {
+        let given = |list: Value| suggestions(json!({"suggestions": list}).as_object().unwrap());
+        assert_eq!(given(json!([" Ship\nit ", "", "Ship it", "Wait"])), Ok(vec!["Ship it".to_string(), "Wait".to_string()]));
+        assert_eq!(given(Value::Null), Ok(vec![]));
+        assert!(given(json!(["a", "b", "c", "d", "e"])).is_err());
+        assert!(given(json!(["x".repeat(41)])).is_err());
     }
 
     #[test]

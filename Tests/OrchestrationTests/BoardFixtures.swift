@@ -76,7 +76,7 @@ struct BoardFixtures {
         ChatRecord(id: ids[3], worktree: "/work/tree", name: "Chat", frame: CGRect(x: 0, y: 900.5, width: 560, height: 680), organization: ids[7])
     }
     private static var chatMessage: ChatMessage {
-        ChatMessage(id: ids[4], chat: ids[3], agent: ids[0], mine: false, text: "Done: “all” tests pass ✅", time: date)
+        ChatMessage(id: ids[4], chat: ids[3], agent: ids[0], mine: false, text: "Done: “all” tests pass ✅", time: date, suggestions: ["Ship it", "Wait"])
     }
     private static var eventSource: EventSourceRecord {
         let rule = EventRule(instruction: "Note “urgent” ones", action: .notify, windowStart: 540, windowEnd: 1080, perHour: 3)

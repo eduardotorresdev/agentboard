@@ -141,7 +141,7 @@ struct AgentComposer: View {
 
     private func target(_ record: AgentRecord) -> ComposerTarget {
         let blocker = store.promptBlocker(id)
-        var target = store.composerTarget(id, in: record.worktree, placeholder: blocker ?? L("Write to the agent; @ mentions a card")) {
+        var target = store.composerTarget(id, in: record.worktree, placeholder: blocker ?? L("Message \(record.name)")) {
             store.send($0, files: $1, now: $2, to: id, in: record.worktree)
         }
         target.blocker = blocker
@@ -177,7 +177,16 @@ extension AgentStore {
         var target = ComposerTarget(id: id, placeholder: placeholder, send: send)
         let attach = { (sources: [ImageSource]) in
             guard !sources.isEmpty else { return }
-            Task { ComposerDrafts.add(await self.attachmentPaths(sources, for: id), to: id) }
+            let files = ComposerDrafts.attach(sources.map(Self.attachmentName), sending: self.host != nil, to: id)
+            Task {
+                var missed: [String] = []
+                for (source, file) in zip(sources, files) {
+                    let path = await self.attachmentPath(source) { ComposerDrafts.progress($0, of: file, in: id) }
+                    ComposerDrafts.attached(file, at: path, in: id)
+                    if path == nil { missed.append(Self.attachmentName(source)) }
+                }
+                if !missed.isEmpty { self.composerNotices[id] = L("Couldn't attach \(missed.joined(separator: ", ")).") }
+            }
         }
         target.notice = composerNotices[id]
         target.clearNotice = { self.composerNotices[id] = nil }

@@ -155,7 +155,7 @@ struct TerminalPage: View {
     }
 
     private var target: ComposerTarget {
-        var target = link.composerTarget(card.id, in: card.worktree, placeholder: String(localized: "Write to the agent; @ mentions a card")) {
+        var target = link.composerTarget(card.id, in: card.worktree, placeholder: String(localized: "Message \(card.name)")) {
             send($0, files: $1, now: $2)
         }
         target.working = link.workingAgents.contains(card.id)

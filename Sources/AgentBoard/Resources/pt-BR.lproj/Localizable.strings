@@ -350,7 +350,7 @@
 "Messages wait while you have text typed in the terminal. Delivers them now; your typed text is submitted with the first one." = "Mensagens esperam enquanto há texto digitado no terminal. Entrega agora; o texto digitado é enviado junto com a primeira.";
 "Not sent: %@." = "Não enviado: %@.";
 "Send" = "Enviar";
-"Write to the agent; @ mentions a card" = "Escreva ao agente; @ menciona um card";
+"Message %@" = "Mensagem para %@";
 "The running core is older than this board; reopen the app to send from here." = "O núcleo em execução é mais antigo que este quadro; reabra o app para enviar daqui.";
 "It is waiting for your answer." = "Ele está esperando sua resposta.";
 "It is still starting." = "Ele ainda está iniciando.";
@@ -656,6 +656,10 @@
 "Sent 1 annotation to %@" = "1 anotação enviada para %@";
 "Sent %lld annotations to %@" = "%lld anotações enviadas para %@";
 "Other projects" = "Outros projetos";
+"This board" = "Este quadro";
+"Outside this chat" = "Fora do bate-papo";
+"Sends once the files get there." = "Envia assim que os arquivos chegarem.";
+"Sends this answer." = "Envia esta resposta.";
 "Sign out of this Mac?" = "Sair deste Mac?";
 "Sign Out" = "Sair";
 "Remove this Mac from its hosts first (it needs approval there again)" = "Remover este Mac dos hosts antes (precisará ser aprovado lá de novo)";

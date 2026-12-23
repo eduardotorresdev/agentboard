@@ -71,6 +71,36 @@ struct PickerQueryTests {
         #expect(view.chipRange != nil)
     }
 
+    /// In a chat `@` names its agents alone, the whole name is enough, and the rest of the board comes after `@@`.
+    @MainActor @Test func aChatNamesItsOwnAgents() {
+        let agent = { BoardMention(name: $0, type: "agent", id: UUID()) }
+        let (po, dev, dev2, plan) = (agent("po"), agent("dev"), agent("dev 2"), BoardMention(name: "Plan", type: "postit", id: UUID()))
+        let far = PickerItem.remote(RemoteAgent(project: "Shop", worktree: "Main", isBoard: false, agent: agent("far")))
+        var target = ComposerTarget(id: UUID(), placeholder: "") { _, _, _ in nil }
+        target.elements = { [plan, po, dev, dev2] }
+        target.remote = { _ in [far] }
+        #expect(target.mentionables.count == 4)
+        #expect(target.beyond("") == [far])
+        target.members = [po.id, dev.id, dev2.id]
+        #expect(target.mentionables == [po, dev, dev2])
+        #expect(target.beyond("") == [.header("This board"), .mention(plan), .header("Other projects"), far])
+        #expect(target.beyond("nothing here") == [far])
+
+        let view = ComposerTextView()
+        view.target = target
+        defer { ComposerDrafts.forget(target.id) }
+        for key in "ask @po" { view.insertText(String(key), replacementRange: view.selectedRange()) }
+        #expect(BoardMention.mentions(in: view.textStorage!) == [po])
+        // No space of its own: the one typed next is the only one.
+        view.insertText(" ", replacementRange: view.selectedRange())
+        #expect(BoardMention.serialize(view.textStorage!, naming: [po.id]) == "ask @po ")
+        // “dev 2” can still follow.
+        for key in "@dev" { view.insertText(String(key), replacementRange: view.selectedRange()) }
+        #expect(BoardMention.mentions(in: view.textStorage!) == [po])
+        for key in " 2" { view.insertText(String(key), replacementRange: view.selectedRange()) }
+        #expect(BoardMention.mentions(in: view.textStorage!) == [po, dev2])
+    }
+
     @MainActor @Test func aWholeNameBecomesAMentionUnlessALongerOneCanFollow() {
         let mentions = ["Claude", "Claude 2", "Plan"].map { BoardMention(name: $0, type: "agent", id: UUID()) }
         #expect(ComposerTextView.finished("see @plan", in: mentions)?.mention == mentions[2])

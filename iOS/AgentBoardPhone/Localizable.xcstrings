@@ -332,12 +332,42 @@
         }
       }
     },
-    "Write to the agent; @ mentions a card": {
+    "This board": {
       "localizations": {
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Escreva ao agente; @ menciona um card"
+            "value": "Este quadro"
+          }
+        }
+      }
+    },
+    "Outside this chat": {
+      "localizations": {
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fora do bate-papo"
+          }
+        }
+      }
+    },
+    "Sends once the files get there.": {
+      "localizations": {
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Envia assim que os arquivos chegarem."
+          }
+        }
+      }
+    },
+    "Sends this answer.": {
+      "localizations": {
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Envia esta resposta."
           }
         }
       }

@@ -20,15 +20,15 @@ struct ReplySwipe: Equatable {
 }
 
 extension View {
-    /// Dragging the view to the right calls `reply`: two fingers on the trackpad anywhere over it,
-    /// or the mouse from where there is no text (there a drag selects it). Nil: it doesn't move.
+    /// Dragging the view to the right calls `reply`: two fingers on the trackpad, or the mouse. Over
+    /// text the mouse also selects: a quick flick to the right answers, any other drag selects.
+    /// Nil: it doesn't move.
     func swipeToReply(_ reply: (() -> Void)?) -> some View { modifier(SwipeToReply(reply: reply)) }
 }
 
 private struct SwipeToReply: ViewModifier {
     let reply: (() -> Void)?
     @State private var swipe = ReplySwipe()
-    @State private var monitor: Any?
 
     func body(content: Content) -> some View {
         content
@@ -38,9 +38,8 @@ private struct SwipeToReply: ViewModifier {
                 var moved = ReplySwipe()
                 moved.move(by: drag.translation)
                 update(moved)
-            }.onEnded { _ in finish() }, isEnabled: reply != nil)
-            .onHover { inside in if inside { watch() } else { unwatch() } }
-            .onDisappear { unwatch() }
+            }.onEnded { _ in finish(true) }, isEnabled: reply != nil)
+            .background { if reply != nil { SwipeEvents(moved: update, ended: finish) } }
     }
 
     private func update(_ moved: ReplySwipe) {
@@ -48,43 +47,119 @@ private struct SwipeToReply: ViewModifier {
         swipe = moved
     }
 
-    private func finish() {
-        if swipe.answers { reply?() }
+    private func finish(_ lifted: Bool) {
+        if lifted, swipe.answers { reply?() }
         withAnimation(.snappy) { swipe = ReplySwipe() }
     }
+}
 
-    /// SwiftUI has no two-finger drag on the Mac: the scroll events are read while the pointer is
-    /// over the message, and those of a swipe go no further, or they would pan the board.
-    private func watch() {
-        guard reply != nil, monitor == nil else { return }
-        // The swipe's own scrolling goes on after the fingers lift.
-        var swallowing = false
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
-            if !event.momentumPhase.isEmpty { return swallowing ? nil : event }
-            if event.phase.contains(.began) {
-                swallowing = false
-                swipe = ReplySwipe()
-            }
-            guard !event.phase.isEmpty, !event.modifierFlags.contains(.command) else { return event }
-            if event.phase.contains(.cancelled) {
-                withAnimation(.snappy) { swipe = ReplySwipe() }
-                return swallowing ? nil : event
-            }
-            if event.phase.contains(.ended) {
-                finish()
-                return swallowing ? nil : event
-            }
-            var moved = swipe
-            moved.move(by: CGSize(width: event.scrollingDeltaX, height: event.scrollingDeltaY))
-            update(moved)
-            swallowing = moved.claimed == true
-            return swallowing ? nil : event
+/// Reads the swipes over the message ahead of every view: SwiftUI has no two-finger drag on the
+/// Mac, and its selectable text keeps each press for itself. What isn't a swipe goes on untouched.
+private struct SwipeEvents: NSViewRepresentable {
+    let moved: (ReplySwipe) -> Void
+    /// Whether the fingers or the button went up; false when the swipe was called off.
+    let ended: (Bool) -> Void
+
+    func makeNSView(context: Context) -> SwipeEventsView { SwipeEventsView() }
+    func updateNSView(_ view: SwipeEventsView, context: Context) { (view.moved, view.ended) = (moved, ended) }
+}
+
+final class SwipeEventsView: NSView {
+    var moved: (ReplySwipe) -> Void = { _ in }
+    var ended: (Bool) -> Void = { _ in }
+    private var monitor: Any?
+    private var swipe = ReplySwipe()
+    /// The two-finger gesture under way began over this message.
+    private var scrolling = false
+    /// It moves the message: its scrolling goes no further, not even what goes on after the
+    /// fingers lift, or it would pan the board.
+    private var swallowing = false
+    /// Where the mouse pressed, while it drags the message.
+    private var pressed: CGPoint?
+
+    /// How far the mouse goes within `flick` of the press to drag the message rather than select its
+    /// text: who selects aims at a letter first.
+    static let reach: CGFloat = 16
+    static let flick: TimeInterval = 0.08
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = window == nil ? nil : NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] event in
+            guard let self else { return event }
+            return takes(event) ? nil : event
         }
     }
 
-    private func unwatch() {
-        if let monitor { NSEvent.removeMonitor(monitor) }
-        monitor = nil
-        if swipe != ReplySwipe() { withAnimation(.snappy) { swipe = ReplySwipe() } }
+    /// Over the message where it shows: not under the composer or another card.
+    private func isOver(_ event: NSEvent) -> Bool {
+        guard let window, event.window === window, visibleRect.contains(convert(event.locationInWindow, from: nil)),
+              let conversation = enclosingScrollView, let root = window.contentView else { return false }
+        return root.hitTest(root.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow)?.isDescendant(of: conversation) == true
+    }
+
+    /// Whether the event is part of a swipe, and no one else's.
+    private func takes(_ event: NSEvent) -> Bool {
+        switch event.type {
+        case .scrollWheel: return scrolled(event)
+        case .leftMouseDown: return press(event)
+        default:
+            guard let pressed else { return false }
+            if event.type == .leftMouseUp {
+                self.pressed = nil
+                ended(true)
+            } else {
+                moved(dragged(from: pressed, to: event))
+            }
+            return true
+        }
+    }
+
+    private func scrolled(_ event: NSEvent) -> Bool {
+        if !event.momentumPhase.isEmpty { return swallowing }
+        if event.phase.contains(.began) {
+            (swallowing, swipe) = (false, ReplySwipe())
+            scrolling = !event.modifierFlags.contains(.command) && isOver(event)
+        }
+        guard scrolling, !event.phase.isEmpty else { return false }
+        if !event.phase.isDisjoint(with: [.ended, .cancelled]) {
+            scrolling = false
+            if swallowing { ended(event.phase.contains(.ended)) }
+            return swallowing
+        }
+        swipe.move(by: CGSize(width: event.scrollingDeltaX, height: event.scrollingDeltaY))
+        swallowing = swipe.claimed == true
+        if swallowing { moved(swipe) }
+        return swallowing
+    }
+
+    /// Holds the press for a moment to see where the mouse goes, then gives back what isn't a flick.
+    private func press(_ event: NSEvent) -> Bool {
+        guard event.clickCount == 1, event.modifierFlags.intersection([.shift, .command, .control, .option]).isEmpty,
+              isOver(event), let window else { return false }
+        let start = convert(event.locationInWindow, from: nil), until = Date(timeIntervalSinceNow: Self.flick)
+        var held: [NSEvent] = []
+        while let next = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp], until: until, inMode: .eventTracking, dequeue: true) {
+            held.append(next)
+            guard next.type == .leftMouseDragged else { break }
+            let drag = dragged(from: start, to: next)
+            guard drag.claimed != false else { break }
+            if drag.offset >= Self.reach {
+                pressed = start
+                moved(drag)
+                return true
+            }
+        }
+        held.reversed().forEach { NSApp.postEvent($0, atStart: true) }
+        return false
+    }
+
+    private func dragged(from start: CGPoint, to event: NSEvent) -> ReplySwipe {
+        let at = convert(event.locationInWindow, from: nil)
+        var swipe = ReplySwipe()
+        swipe.move(by: CGSize(width: at.x - start.x, height: at.y - start.y))
+        return swipe
     }
 }
