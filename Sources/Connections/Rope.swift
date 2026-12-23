@@ -39,6 +39,24 @@ public struct Route: Hashable, Sendable {
         }.min() ?? .infinity
     }
 
+    /// Whether any of the route is inside `box`.
+    public func crosses(_ box: CGRect) -> Bool {
+        zip(points, points.dropFirst()).contains { start, end in
+            // The part of the segment between the box's sides, cut one axis at a time.
+            var from: CGFloat = 0, to: CGFloat = 1
+            for (at, by, low, high) in [(start.x, end.x - start.x, box.minX, box.maxX), (start.y, end.y - start.y, box.minY, box.maxY)] {
+                if by == 0 {
+                    if at < low || at > high { return false }
+                } else {
+                    let cuts = [(low - at) / by, (high - at) / by].sorted()
+                    from = max(from, cuts[0])
+                    to = min(to, cuts[1])
+                }
+            }
+            return from <= to
+        }
+    }
+
     public var reversed: Route { Route(points: points.reversed()) }
 }
 

@@ -94,6 +94,49 @@ struct CableTieTests {
         #expect(lines.map { $0.ties } == [[second], [second], nil])
     }
 
+    @Test func pullingASelectedLinePullsTheSelection() throws {
+        let lines = lines, ids = lines.map(\.id)
+        let routes = Dictionary(uniqueKeysWithValues: zip(ids, [0, 200, 400]).map { id, y in
+            (id, Route(points: [CGPoint(x: 0, y: y), CGPoint(x: 1000, y: y)]))
+        })
+        func grab(_ y: CGFloat) -> Set<UUID>? {
+            TieDrag(at: CGPoint(x: 500, y: y), layout: layout(lines), among: lines, selected: [ids[0], ids[2], UUID()], routes: routes, reach: 6)?.lines
+        }
+        #expect(grab(0) == [ids[0], ids[2]])
+        #expect(grab(200) == [ids[1]])
+    }
+
+    @Test func aBoxSelectsTheLinesItTouches() {
+        let route = Route(points: [CGPoint(x: 0, y: 0), CGPoint(x: 100, y: 100), CGPoint(x: 200, y: 100)])
+        #expect(route.crosses(CGRect(x: 40, y: 40, width: 5, height: 5)))
+        #expect(route.crosses(CGRect(x: 120, y: 50, width: 10, height: 100)))
+        #expect(!route.crosses(CGRect(x: 60, y: 10, width: 30, height: 30)))
+        #expect(!route.crosses(CGRect(x: 210, y: 90, width: 20, height: 20)))
+    }
+
+    /// A line dragged across others takes them along, however fast; a tie takes only those it is let go on.
+    @Test func draggingAcrossLinesGathersThem() throws {
+        var lines = lines
+        let routes = Dictionary(uniqueKeysWithValues: zip(lines.map(\.id), [0, 200, 400]).map { id, y in
+            (id, Route(points: [CGPoint(x: 0, y: y), CGPoint(x: 1000, y: y)]))
+        })
+        var drag = try #require(TieDrag(at: CGPoint(x: 500, y: 0), layout: layout(lines), among: lines, routes: routes, reach: 6))
+        #expect(drag.lines == [lines[0].id])
+        drag.point = CGPoint(x: 500, y: 250)
+        #expect(drag.lines == [lines[0].id, lines[1].id])
+        drag.point = CGPoint(x: 500, y: 100)
+        #expect(drag.lines.count == 2)
+        let tie = drag.changes(in: lines, snap: 20)[0]
+        lines.setTie(tie.tie, lines: [lines[0].id], place: place)
+        var moving = try #require(TieDrag(at: tie.tie.point, layout: layout(lines), among: lines, routes: routes, reach: 6))
+        moving.point = CGPoint(x: 500, y: 200)
+        #expect(moving.lines == [lines[0].id, lines[1].id])
+        moving.point = CGPoint(x: 500, y: 400)
+        #expect(moving.lines == [lines[0].id, lines[2].id])
+        moving.point = CGPoint(x: 500, y: 300)
+        #expect(moving.lines == [lines[0].id])
+    }
+
     @Test func tiesGoWithTheCardsTheirLinesJoin() {
         var lines = lines
         let tie = CableTie(at: CGPoint(x: 300, y: 0))

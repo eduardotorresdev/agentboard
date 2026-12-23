@@ -277,8 +277,9 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
     private let marqueeLayer = CAShapeLayer()
     /// Cards picked with the box; Delete removes them after asking.
     private var selection: Set<UUID> = []
+    private var selectedLines: Set<UUID> = []
     /// Where the box started and where the pointer is, in world points, and the selection it adds to.
-    private var marquee: (start: CGPoint, current: CGPoint, base: Set<UUID>)?
+    private var marquee: (start: CGPoint, current: CGPoint, base: Set<UUID>, lines: Set<UUID>)?
     private var cards: [UUID: CardLayer] = [:]
     /// Runner cards' buttons, addresses and metrics, drawn over their `CardLayer`.
     private var runnerChrome: [UUID: RunnerChromeLayer] = [:]
@@ -345,8 +346,8 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
     private var ropeLink: CADisplayLink?
     private var ropeClock: CFTimeInterval?
     private var linkScale: CGFloat = 2
-    /// Lines drawn at rest, with the hover and scale they were drawn with: skipped until their rope moves.
-    private var stillLinks: [UUID: (hovered: Bool, scale: CGFloat)] = [:]
+    /// Lines drawn at rest, with the hover, selection and scale they were drawn with: skipped until their rope moves.
+    private var stillLinks: [UUID: (hovered: Bool, selected: Bool, scale: CGFloat)] = [:]
     /// Cards whose terminal must be redrawn on the next display refresh.
     private var dirty: Set<UUID> = []
     /// Sessions told they are on screen.
@@ -1100,7 +1101,7 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
     /// What a press at `point` would hold: a cable tie or the lines there, if no card is over them.
     private func grab(at point: CGPoint) -> TieDrag? {
         guard item(at: point) == nil else { return nil }
-        return TieDrag(at: point, layout: cableLayout, among: savedConnections, routes: routes, reach: max(6, 6 / zoom))
+        return TieDrag(at: point, layout: cableLayout, among: savedConnections, selected: selectedLines, routes: routes, reach: max(6, 6 / zoom))
     }
 
     /// Moves the cable tie `id`, if there is one, with the lines it holds.
@@ -1132,6 +1133,7 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
         routes = routes.filter { ids.contains($0.key) }
         stillLinks = stillLinks.filter { ids.contains($0.key) && links[$0.key] != nil }
         if let hoveredLink, !ids.contains(hoveredLink) { self.hoveredLink = nil }
+        selectedLines.formIntersection(ids)
         cableLayout = CableLayout(connections) { anchors(of: $0, in: frames) }
         syncTies()
         for connection in connections {
@@ -1204,13 +1206,13 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         for (id, rope) in ropes {
-            let hovered = id == hoveredLink
+            let hovered = id == hoveredLink, selected = selectedLines.contains(id)
             // A settled rope's route doesn't change: don't rebuild it every frame.
-            if rope.isSettled, routes[id] != nil, let still = stillLinks[id], still.hovered == hovered, still.scale == linkScale { continue }
+            if rope.isSettled, routes[id] != nil, let still = stillLinks[id], still.hovered == hovered, still.selected == selected, still.scale == linkScale { continue }
             let route = rope.route
             routes[id] = route
-            links[id]?.update(route: route, middle: rope.middle, hovered: hovered, scale: linkScale)
-            stillLinks[id] = rope.isSettled ? (hovered, linkScale) : nil
+            links[id]?.update(route: route, middle: rope.middle, hovered: hovered, selected: selected, scale: linkScale)
+            stillLinks[id] = rope.isSettled ? (hovered, selected, linkScale) : nil
         }
         linkPreview.contentsScale = linkScale
         if let previewRope, let linkDrag {
@@ -1676,7 +1678,9 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
     private func link(at point: CGPoint) -> UUID? {
         guard item(at: point) == nil else { return nil }
         let reach = max(6, 6 / zoom)
-        return worktreeConnections.first { routes[$0.id].map { $0.distance(to: point) <= reach } ?? false }?.id
+        // The nearest: tied lines run closer together than the reach.
+        return worktreeConnections.compactMap { line in routes[line.id].map { (id: line.id, distance: $0.distance(to: point)) } }
+            .filter { $0.distance <= reach }.min { $0.distance < $1.distance }?.id
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -1693,7 +1697,7 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
         if sketch.mouseDown(at: location, event: event, overCard: item(at: location) != nil) {
             // A press the sketch takes leaves the cards: none focused, none selected.
             focusedID = nil
-            if !event.modifierFlags.contains(.shift) { selection = [] }
+            if !event.modifierFlags.contains(.shift) { (selection, selectedLines) = ([], []) }
             endAddressEditing()
             endPostItEditing()
             endCardRename()
@@ -1708,7 +1712,7 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
         }
         if let id = item(at: location), !selection.contains(id) {
             // Clicking a card outside the selection ends it; a selected one keeps it, to move them together.
-            selection = []
+            (selection, selectedLines) = ([], [])
         }
         if let hoveredCard, let (id, index) = handle(at: location), id == hoveredCard {
             // Drawing a line from this card.
@@ -1723,10 +1727,17 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
             syncLayers()
             return
         }
+        if !event.modifierFlags.intersection([.shift, .command]).isEmpty, let id = link(at: location) {
+            // As with cards, Shift or Command adds a line to the selection or takes it out.
+            selectedLines = CanvasSelection.toggling(id, in: selectedLines)
+            focusedID = nil
+            return syncLayers()
+        }
         // Pulling lines gathers them in a cable tie, pulling a tie moves it. Shift and Option keep
         // what they do on the empty canvas.
         if event.modifierFlags.isDisjoint(with: [.shift, .option]), let drag = grab(at: location) {
             tieDrag = drag
+            if drag.lines.isDisjoint(with: selectedLines) { (selection, selectedLines) = ([], []) }
             focusedID = nil
             endAddressEditing()
             endPostItEditing()
@@ -1795,9 +1806,8 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
                 beginPanDrag(at: point)
             } else {
                 // Dragging the empty canvas draws a selection box; Shift adds to the selection.
-                let base = event.modifierFlags.contains(.shift) ? selection : []
-                selection = base
-                marquee = (location, location, base)
+                if !event.modifierFlags.contains(.shift) { (selection, selectedLines) = ([], []) }
+                marquee = (location, location, selection, selectedLines)
                 sketch.beginMarquee(adding: event.modifierFlags.contains(.shift))
             }
             syncLayers()
@@ -1863,6 +1873,7 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
             marquee = box
             let rect = Self.rect(box.start, box.current)
             selection = CanvasSelection.hits(itemFrames, in: rect, adding: box.base)
+            selectedLines = box.lines.union(routes.filter { $0.value.crosses(rect) }.keys)
             sketch.marquee(rect)
             return syncLayers()
         }
@@ -1966,6 +1977,7 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
                 NSCursor.pop()
                 for change in drag.changes(in: savedConnections, snap: tieSnap) { store.setTie(change.tie, lines: change.lines, place: middle) }
             } else if let id = link(at: drag.point), let connection = savedConnections.first(where: { $0.id == id }) {
+                (selection, selectedLines) = ([], [id])
                 _ = showRule(of: connection, at: convert(event.locationInWindow, from: nil))
             }
             return syncLayers()
@@ -2269,7 +2281,11 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
         // Escape closes an annotation's balloon, then puts the marker down.
         if event.keyCode == 53, markHosts.values.contains(where: { $0.state.escape() }) { return }
         // With no card focused, letters pick sketch tools; Delete and Escape go on to selected cards too.
-        if focusedID == nil, sketch.keyDown(event), selection.isEmpty || ![51, 117, 53].contains(event.keyCode) { return syncLayers() }
+        if focusedID == nil, sketch.keyDown(event), (selection.isEmpty && selectedLines.isEmpty) || ![51, 117, 53].contains(event.keyCode) { return syncLayers() }
+        if focusedID == nil, event.keyCode == 53, !selectedLines.isEmpty {
+            (selection, selectedLines) = ([], [])
+            return syncLayers()
+        }
         if !selection.isEmpty, focusedID == nil {
             switch event.keyCode {
             case 51, 117: return confirmDeleteSelection()  // Delete, Forward Delete
@@ -3074,10 +3090,15 @@ extension BoardView {
         }
         let lines = savedConnections
         if lines.held(by: held.tie.id).isEmpty {
-            add(L("Tie here"), L("Gathers the lines under the pointer with a cable tie. Dragging a line does the same."), [(held.tie, held.lines)])
-            guard let line = lines.first(where: { $0.id == link(at: location) }), let ties = line.ties else { return menu }
-            add(L("Release this line"), L("Takes this line out of every cable tie it passes. It stays connected."),
-                ties.map { ($0, lines.held(by: $0.id).subtracting([line.id])) })
+            add(L("Tie here"), L("Gathers the selected lines, or the ones under the pointer, with a cable tie. Dragging a line does the same."), [(held.tie, held.lines)])
+            guard let line = link(at: location) else { return menu }
+            let released = selectedLines.contains(line) ? selectedLines : [line]
+            let ties = Dictionary(lines.filter { released.contains($0.id) }.flatMap { $0.ties ?? [] }.map { ($0.id, $0) }) { first, _ in first }.values
+            guard !ties.isEmpty else { return menu }
+            let one = released.count == 1
+            add(one ? L("Release this line") : L("Release the selected lines"),
+                one ? L("Takes this line out of every cable tie it passes. It stays connected.") : L("Takes them out of every cable tie they pass. They stay connected."),
+                ties.map { ($0, lines.held(by: $0.id).subtracting(released)) })
         } else {
             add(L("Remove cable tie"), L("Releases the lines it holds. They stay connected."), [(held.tie, [])])
         }
@@ -3794,7 +3815,7 @@ private final class LinkLayer: CALayer {
     override init(layer: Any) { super.init(layer: layer) }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
-    func update(route: Route, middle: CGPoint, hovered: Bool, scale: CGFloat) {
+    func update(route: Route, middle: CGPoint, hovered: Bool, selected: Bool, scale: CGFloat) {
         for layer in [line, ends, knobGlyph] { layer.contentsScale = scale }
         if route != self.route {
             self.route = route
@@ -3806,8 +3827,8 @@ private final class LinkLayer: CALayer {
             self.ends.path = ends
             knob.position = middle
         }
-        line.strokeColor = BoardPalette.rgb(hovered ? Theme.Hex.inkMuted : Theme.Hex.faint)
-        line.lineWidth = hovered ? 2 : 1.5
+        line.strokeColor = BoardPalette.rgb(selected ? Theme.Hex.accentText : hovered ? Theme.Hex.inkMuted : Theme.Hex.faint)
+        line.lineWidth = hovered || selected ? 2 : 1.5
         if knob.isHidden == hovered {
             knob.isHidden = !hovered
             if hovered { knob.add(CardLayer.spring("transform.scale", from: 0.6, to: 1, stiffness: 420, damping: 24), forKey: "appear") }
