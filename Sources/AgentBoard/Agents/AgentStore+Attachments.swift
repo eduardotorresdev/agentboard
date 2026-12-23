@@ -27,57 +27,56 @@ extension AgentStore {
     /// The largest file carried to a host.
     static let attachmentLimit = 1024 * 1024 * 1024
 
-    /// Paths on this store's machine for `sources`: this Mac's files as they are, a picture
-    /// without a file saved first; on another host, copies there. A copy is named by its
-    /// content, so the same file pasted again is found there and not sent twice. While a file
-    /// goes, `agent`'s composer shows how far along it is; what can't be brought (a folder, too
-    /// large, host unreachable) is left out, and the composer says why.
+    /// Paths on this store's machine for `sources`, for `agent`'s terminal. While a file goes, its
+    /// composer shows how far along it is; what can't be brought is left out, and the composer says why.
     func attachmentPaths(_ sources: [ImageSource], for agent: UUID) async -> [String] {
         var paths: [String] = [], missed: [String] = []
-        defer { if !missed.isEmpty { composerNotices[agent] = L("Couldn't attach \(missed.joined(separator: ", ")).") } }
         for source in sources {
-            if host == nil, case .file(let url) = source {
-                paths.append(url.path)
-                continue
-            }
-            let shown: String = if case .file(let url) = source { url.lastPathComponent } else { L("the picture") }
-            guard let (data, digest) = await Task.detached(operation: { Self.data(of: source).map { ($0, Self.digest(of: $0)) } }).value,
-                  data.count <= Self.attachmentLimit else {
-                missed.append(shown)
-                continue
-            }
-            let file: String = if case .file(let url) = source { url.lastPathComponent } else { "pasted.png" }
-            let name = digest + "-" + file
-            if host != nil {
-                guard let folder = await askHostDataFolder() else {
-                    missed.append(shown)
-                    continue
-                }
-                let path = folder + "/attachments/" + name
-                if (try? await ask("fs.stat", IntentArgs(paths: [path])))?.entries?.first?.kind == "file" {
-                    paths.append(path)
-                    continue
-                }
-                let upload = Upload(name: shown, progress: 0)
-                uploads[agent, default: []].append(upload)
-                let sent = await write(data, to: path, piece: Self.attachmentPiece) { [weak self] share in
-                    guard let self, let index = uploads[agent]?.firstIndex(where: { $0.id == upload.id }) else { return }
+            let upload = Upload(name: Self.attachmentName(source), progress: 0)
+            let path = await attachmentPath(source) { [weak self] share in
+                guard let self else { return }
+                if let index = uploads[agent]?.firstIndex(where: { $0.id == upload.id }) {
                     uploads[agent]?[index].progress = share
+                } else {
+                    uploads[agent, default: []].append(upload)
                 }
-                uploads[agent]?.removeAll { $0.id == upload.id }
-                if uploads[agent]?.isEmpty == true { uploads[agent] = nil }
-                if sent { paths.append(path) } else { missed.append(shown) }
-            } else {
-                let url = dataFolder.appendingPathComponent("attachments/" + name)
-                let saved = await Task.detached {
-                    if FileManager.default.fileExists(atPath: url.path) { return true }
-                    try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    return (try? data.write(to: url, options: .atomic)) != nil
-                }.value
-                if saved { paths.append(url.path) } else { missed.append(shown) }
             }
+            uploads[agent]?.removeAll { $0.id == upload.id }
+            if uploads[agent]?.isEmpty == true { uploads[agent] = nil }
+            if let path { paths.append(path) } else { missed.append(upload.name) }
         }
+        if !missed.isEmpty { composerNotices[agent] = L("Couldn't attach \(missed.joined(separator: ", ")).") }
         return paths
+    }
+
+    static func attachmentName(_ source: ImageSource) -> String {
+        if case .file(let url) = source { url.lastPathComponent } else { L("the picture") }
+    }
+
+    /// `source`'s path on this store's machine: this Mac's file as it is, a picture without a file
+    /// saved first; on another host, a copy there. A copy is named by its content, so the same file
+    /// pasted again is found there and not sent twice. `progress` hears the share sent, from 0, only
+    /// when it has to go. Nil when it can't be brought (a folder, too large, host unreachable).
+    func attachmentPath(_ source: ImageSource, progress: (Double) -> Void) async -> String? {
+        if host == nil, case .file(let url) = source { return url.path }
+        guard let (data, digest) = await Task.detached(operation: { Self.data(of: source).map { ($0, Self.digest(of: $0)) } }).value,
+              data.count <= Self.attachmentLimit else { return nil }
+        let file: String = if case .file(let url) = source { url.lastPathComponent } else { "pasted.png" }
+        let name = digest + "-" + file
+        if host != nil {
+            guard let folder = await askHostDataFolder() else { return nil }
+            let path = folder + "/attachments/" + name
+            if (try? await ask("fs.stat", IntentArgs(paths: [path])))?.entries?.first?.kind == "file" { return path }
+            progress(0)
+            return await write(data, to: path, piece: Self.attachmentPiece, progress: progress) ? path : nil
+        }
+        let url = dataFolder.appendingPathComponent("attachments/" + name)
+        let saved = await Task.detached {
+            if FileManager.default.fileExists(atPath: url.path) { return true }
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            return (try? data.write(to: url, options: .atomic)) != nil
+        }.value
+        return saved ? url.path : nil
     }
 
     /// Writes `data` to `path` on the store's host in pieces no larger than `piece` bytes, so a

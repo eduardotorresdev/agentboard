@@ -57,8 +57,6 @@ import UIKit
     private(set) var heldMessages: [UUID: Int] = [:]
     /// Agents in the middle of a turn: what is sent to them waits for it unless sent now.
     private(set) var workingAgents: Set<UUID> = []
-    /// Files on their way to the host from a composer, by its card.
-    var uploads: [UUID: [Upload]] = [:]
     /// The board above is the core's live one; false while it is the one saved last time
     /// (`BoardCache`), shown until the welcome replaces it. Actions wait for the link meanwhile.
     private(set) var live = false

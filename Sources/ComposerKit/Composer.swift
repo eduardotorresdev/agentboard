@@ -20,10 +20,12 @@ public struct Composer<Attach: View, Header: View>: View {
         let style = ComposerStyle.shared
         let model = ComposerDrafts.model(target.id)
         let empty = model.isEmpty && model.files.isEmpty
-        let off = empty || target.blocker != nil
+        // A file still on its way holds the message.
+        let off = empty || target.blocker != nil || model.isSending
         let notice = model.notice ?? target.notice ?? (empty ? nil : target.blocker)
         VStack(alignment: .leading, spacing: 6) {
             header.padding(.horizontal, ComposerButton.inset)
+            if let suggestions = target.suggestions, suggestions.id != model.answered { chips(suggestions, model) }
             if !model.files.isEmpty { files(model) }
             if let notice {
                 Text(notice).font(style.caption).foregroundStyle(style.ink).lineLimit(2)
@@ -60,7 +62,7 @@ public struct Composer<Attach: View, Header: View>: View {
                 Button { model.view?.submit() } label: { ComposerButton(symbol: "arrow.up", on: !off) }
                     .buttonStyle(.plain)
                     .disabled(off)
-                    .help(target.blocker ?? (target.working ? L("The agent is working: it reads this once its turn ends.")
+                    .help(target.blocker ?? (model.isSending ? L("Sends once the files get there.") : target.working ? L("The agent is working: it reads this once its turn ends.")
                                                             : L("Sends the message to the agent (↩). Shift-Return breaks the line.")))
                     .accessibilityLabel(L("Send"))
             }
@@ -85,31 +87,44 @@ public struct Composer<Attach: View, Header: View>: View {
         .animation(.snappy, value: notice)
         .animation(.snappy, value: off)
         .animation(.snappy, value: target.uploads.count)
+        .animation(.snappy, value: target.suggestions?.id)
     }
 
-    /// The files going with the next message, each with a button to leave it out.
-    private func files(_ model: ComposerModel) -> some View {
+    /// The answers an agent offers to its message, one tap each; the draft stays as it is.
+    private func chips(_ suggestions: ComposerTarget.Suggestions, _ model: ComposerModel) -> some View {
         let style = ComposerStyle.shared
         return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
-                ForEach(model.files, id: \.self) { path in
-                    let name = (path as NSString).lastPathComponent
-                    HStack(spacing: 6) {
-                        Image(systemName: "doc")
-                        Text(name).lineLimit(1)
-                        Button {
-                            withAnimation(.snappy) { model.files.removeAll { $0 == path } }
-                            ComposerDrafts.changed()
-                        } label: {
-                            Image(systemName: "xmark").frame(width: 24, height: ComposerButton.size).contentShape(.rect)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(L("Remove \(name)"))
+                ForEach(suggestions.texts, id: \.self) { text in
+                    Button {
+                        // Gone at once: a second tap would answer twice.
+                        if let reason = suggestions.send(text) { model.notice = reason } else { withAnimation(.snappy) { model.answered = suggestions.id } }
+                    } label: {
+                        Text(text).font(style.label).foregroundStyle(style.ink).lineLimit(1)
+                            .padding(.horizontal, 12).frame(height: ComposerButton.size)
+                            .background(style.accentSoft, in: Capsule())
+                            .contentShape(.rect)
                     }
-                    .font(style.caption).foregroundStyle(style.ink)
-                    .padding(.leading, 10).padding(.trailing, 2).frame(height: ComposerButton.size)
-                    .background(style.control, in: Capsule())
-                    .help(path)
+                    .buttonStyle(.plain)
+                    .disabled(target.blocker != nil)
+                    .help(L("Sends this answer."))
+                }
+            }
+            .padding(.horizontal, ComposerButton.inset)
+        }
+        .padding(.top, ComposerButton.inset)
+        .transition(.opacity)
+    }
+
+    /// The files going with the next message.
+    private func files(_ model: ComposerModel) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(model.files) { file in
+                    AttachmentCard(file: file) {
+                        withAnimation(.snappy) { model.files.removeAll { $0.id == file.id } }
+                        ComposerDrafts.changed()
+                    }
                 }
             }
             .padding(.horizontal, ComposerButton.inset)
@@ -150,7 +165,7 @@ private struct ComposerGlass: ViewModifier {
     }
 }
 
-/// A file on its way to the host: "Sending name", a bar that eases toward its share, the percent.
+/// A file pasted into the terminal, on its way to the host: "Sending name", a bar that eases toward its share, the percent.
 private struct UploadRow: View {
     let upload: Upload
 

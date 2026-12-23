@@ -14,8 +14,11 @@ public struct ComposerTarget {
     /// What the app has to say about the last message, until the text changes.
     public var notice: String?
     public var clearNotice: () -> Void = {}
+    /// Files pasted into the agent's terminal, still going to its host.
     public var uploads: [Upload] = []
-    /// A chat's agents: offered first after `@`.
+    /// The answers an agent offers to its last message.
+    public var suggestions: Suggestions?
+    /// A chat's agents: all that `@` offers there; the rest of the board comes after `@@`.
     public var members: [UUID] = []
     /// The board's elements, for `@`.
     public var elements: () -> [BoardMention] = { [] }
@@ -37,9 +40,27 @@ public struct ComposerTarget {
         (self.id, self.placeholder, self.send) = (id, placeholder, send)
     }
 
-    var mentionables: [BoardMention] {
-        let all = elements()
-        return all.filter { members.contains($0.id) } + all.filter { !members.contains($0.id) }
+    /// What `@` offers.
+    var mentionables: [BoardMention] { members.isEmpty ? elements() : elements().filter { members.contains($0.id) } }
+
+    /// What `@@` offers: the agents elsewhere and, in a chat, first what is on its board outside it.
+    func beyond(_ query: String) -> [PickerItem] {
+        let remote = remote(query)
+        let wanted = query.trimmingCharacters(in: .whitespaces).lowercased()
+        let here = members.isEmpty ? [] : elements().filter { !members.contains($0.id) && (wanted.isEmpty || $0.name.lowercased().contains(wanted)) }
+        guard !here.isEmpty else { return remote }
+        let titled = remote.first?.isHeader != false
+        return [.header(L("This board"))] + here.map(PickerItem.mention) + (titled ? [] : [.header(L("Other projects"))]) + remote
+    }
+
+    public struct Suggestions {
+        /// The message they answer: they go once it is answered.
+        let id: UUID
+        let texts: [String]
+        /// Sends one; answers why it couldn't.
+        let send: (String) -> String?
+
+        public init(id: UUID, texts: [String], send: @escaping (String) -> String?) { (self.id, self.texts, self.send) = (id, texts, send) }
     }
 }
 
@@ -56,8 +77,12 @@ public struct Upload: Identifiable, Sendable {
 @MainActor
 @Observable
 public final class ComposerModel {
-    /// Files going with the next message, as their paths on the agent's machine.
-    public var files: [String] = []
+    /// Files going with the next message.
+    var files: [Attachment] = []
+    /// One of them isn't on the agent's machine yet.
+    var isSending: Bool { files.contains { $0.path == nil } }
+    /// The message whose suggested answers the user already took one of.
+    var answered: UUID?
     /// Why the last send didn't go, shown until the text changes.
     var notice: String?
     /// Nothing but spaces.
@@ -116,11 +141,31 @@ public enum ComposerDrafts {
         changed()
     }
 
-    /// Adds files to the next message, by their paths on the agent's machine.
-    public static func add(_ paths: [String], to id: UUID) {
+    /// Shows files in the next message at once, by name; each then needs `attached`. `sending`:
+    /// they go to another machine, so their bar shows from the start. Answers their ids, in order.
+    public static func attach(_ names: [String], sending: Bool, to id: UUID) -> [UUID] {
+        let files = names.map { Attachment(name: $0, progress: sending ? 0 : nil) }
+        withAnimation(.snappy) { model(id).files += files }
+        return files.map(\.id)
+    }
+
+    public static func progress(_ share: Double, of file: UUID, in id: UUID) { change(file, in: id) { $0.progress = share } }
+
+    /// The file is at `path` on the agent's machine; nil: it couldn't get there, and its card goes.
+    public static func attached(_ file: UUID, at path: String?, in id: UUID) {
         let model = model(id)
-        withAnimation(.snappy) { model.files += paths.filter { !model.files.contains($0) } }
+        guard let path, !model.files.contains(where: { $0.path == path }) else {
+            return withAnimation(.snappy) { model.files.removeAll { $0.id == file } }
+        }
+        change(file, in: id) { $0.path = path; if $0.progress != nil { $0.progress = 1 } }
         changed()
+        // Full for a moment, then out.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { withAnimation(.snappy) { change(file, in: id) { $0.progress = nil } } }
+    }
+
+    private static func change(_ file: UUID, in id: UUID, _ change: (inout Attachment) -> Void) {
+        guard let index = models[id]?.files.firstIndex(where: { $0.id == file }) else { return }
+        change(&models[id]!.files[index])
     }
 
     /// The card is gone: so is its draft.
@@ -152,7 +197,7 @@ public enum ComposerDrafts {
         // Attached files come back as paths in the text after a relaunch.
         var drafts = saved
         for (id, model) in models where !model.files.isEmpty {
-            drafts[id.uuidString] = [text(id), typed(model.files)].filter { !$0.isEmpty }.joined(separator: " ")
+            drafts[id.uuidString] = [text(id), typed(model.files.compactMap(\.path))].filter { !$0.isEmpty }.joined(separator: " ")
         }
         try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? JSONEncoder().encode(drafts).write(to: file, options: [.atomic])

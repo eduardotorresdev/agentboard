@@ -76,7 +76,7 @@ public final class ComposerTextView: BaseTextView, BaseTextViewDelegate {
 
     /// Puts a serialized draft in the field, the cursor at its end.
     func load(_ text: String) {
-        let known = text.contains("@[") ? target?.mentionables ?? [] : []
+        let known = text.contains("@[") ? target?.elements() ?? [] : []
         storage.setAttributedString(Self.attributed(BoardMention.parse(text).map { part in
             guard case .mention(let mention) = part, let current = known.first(where: { $0.id == mention.id }) else { return part }
             return .mention(BoardMention(name: mention.name, type: mention.type, id: mention.id, provider: current.provider))
@@ -158,8 +158,8 @@ public final class ComposerTextView: BaseTextView, BaseTextViewDelegate {
     func submit(now: Bool = false) {
         guard let target, let model else { return }
         let text = BoardMention.serialize(storage).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty || !model.files.isEmpty else { return }
-        if let reason = target.send(NSAttributedString(attributedString: storage), model.files, now) { return model.notice = reason }
+        guard !text.isEmpty || !model.files.isEmpty, !model.isSending else { return }
+        if let reason = target.send(NSAttributedString(attributedString: storage), model.files.compactMap(\.path), now) { return model.notice = reason }
         withAnimation(.snappy) { model.files = [] }
         ComposerDrafts.changed()
         load("")
@@ -221,21 +221,26 @@ public final class ComposerTextView: BaseTextView, BaseTextViewDelegate {
     }
 
     /// After `text` was typed: the second `@` of a word turns `@@` into the chip, and a space after
-    /// a whole name turns `@Name` into its pill.
+    /// a whole name turns `@Name` into its pill. In a chat, where `@` only names its agents, the
+    /// name's last letter does already.
     private func finish(_ text: String) {
-        guard chipRange == nil, text == "@" || text == " " else { return }
+        let inChat = target?.members.isEmpty == false
+        guard chipRange == nil, inChat || text == "@" || text == " " else { return }
         let cursor = caret.location
         let before = (storage.string as NSString).substring(to: cursor)
         if case .place(let start, "") = PickerQuery.parse(before) { return enterOtherProjects(at: start) }
-        guard text == " ", before.contains("@"), let mentions = target?.mentionables,
-              let found = Self.finished(String(before.dropLast()), in: mentions) else { return }
-        replace(NSRange(location: found.start, length: cursor - found.start), with: Self.spaced(Self.token(found.mention)))
+        guard before.contains("@"), let mentions = target?.mentionables else { return }
+        let spaced = text == " "
+        guard let found = Self.finished(spaced ? String(before.dropLast()) : before, in: mentions, before: spaced ? " " : "") else { return }
+        let token = Self.token(found.mention)
+        replace(NSRange(location: found.start, length: cursor - found.start), with: spaced ? Self.spaced(token) : token)
     }
 
-    /// The element `text` ends naming whole, as `@Name`, and where; nil while a longer name can still follow.
-    static func finished(_ text: String, in mentions: [BoardMention]) -> (start: Int, mention: BoardMention)? {
+    /// The element `text` ends naming whole, as `@Name`, and where; nil while a longer name can
+    /// still follow (one that goes on with `next`).
+    static func finished(_ text: String, in mentions: [BoardMention], before next: String = " ") -> (start: Int, mention: BoardMention)? {
         guard let found = ChatMention.finished(text, names: mentions.map(\.name)),
-              !mentions.contains(where: { $0.name.lowercased().hasPrefix(found.name.lowercased() + " ") }),
+              !mentions.contains(where: { $0.name.count > found.name.count && $0.name.lowercased().hasPrefix(found.name.lowercased() + next) }),
               let mention = mentions.first(where: { $0.name == found.name }) else { return nil }
         return (text.utf16.distance(from: text.startIndex, to: found.range.lowerBound), mention)
     }
@@ -256,7 +261,7 @@ public final class ComposerTextView: BaseTextView, BaseTextViewDelegate {
         if let chip = chipRange {
             guard cursor >= NSMaxRange(chip) else { return closePicker() }
             mentionStart = chip.location
-            return showPicker(target.remote(otherProjectsQuery ?? ""))
+            return showPicker(target.beyond(otherProjectsQuery ?? ""))
         }
         switch PickerQuery.parse(text.substring(to: cursor)) {
         case .command(let query):
@@ -287,7 +292,7 @@ public final class ComposerTextView: BaseTextView, BaseTextViewDelegate {
 
     /// Turns the `@@` at `start` into the chip, the cursor after it.
     private func enterOtherProjects(at start: Int) {
-        replace(NSRange(location: start, length: 2), with: Self.pill(L("Other projects"), icon: nil, key: Self.chip, value: true))
+        replace(NSRange(location: start, length: 2), with: Self.pill(target?.members.isEmpty == false ? L("Outside this chat") : L("Other projects"), icon: nil, key: Self.chip, value: true))
     }
 
     /// Takes the chip out; what was typed after it stays as text.
@@ -377,7 +382,8 @@ public final class ComposerTextView: BaseTextView, BaseTextViewDelegate {
         textContainerInset = CGSize(width: 0, height: Self.inset)
         minSize = .zero
         maxSize = CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        isVerticallyResizable = true
+        // `fit` alone sets its height: the view's own rounds to pixels at the board's zoom, and the two took turns on every key.
+        isVerticallyResizable = false
         isHorizontallyResizable = false
         autoresizingMask = .width
         setAccessibilityLabel(L("Prompt"))
@@ -418,8 +424,11 @@ public final class ComposerTextView: BaseTextView, BaseTextViewDelegate {
         panel?.show(beside: window.convertToScreen(scroll.convert(scroll.bounds, to: nil)), in: window)
     }
 
-    /// The caret with the field's margin around it, so the last line isn't flush with the edge.
+    /// The caret with the field's margin around it, so the last line isn't flush with the edge. A
+    /// text that fits stays put: scrolling to where it is moves it by a fraction of a pixel when the
+    /// board's zoom isn't whole, and the text shook on every key.
     public override func scrollRangeToVisible(_ range: NSRange) {
+        guard !fits else { return }
         guard range.length == 0, let layoutManager, layoutManager.numberOfGlyphs > 0 else { return super.scrollRangeToVisible(range) }
         let atEnd = range.location >= storage.length
         var line = layoutManager.extraLineFragmentRect

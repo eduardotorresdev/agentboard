@@ -1517,19 +1517,20 @@ fn chats_live_in_the_core() {
 
     board.disconnect();
     let messages = || core.ask(|orchestrator, _| orchestrator.chat_messages().to_vec());
-    let (sent, failed) = core.call("chat_send", json!({"text": "hello from Ada"}), a.id);
+    let (sent, failed) = core.call("chat_send", json!({"text": "hello from Ada", "suggestions": ["Hi", "Later"]}), a.id);
     assert!(!failed && sent == "Sent to chat “Chat”.", "{sent}");
     assert!(core.call("chat_send", json!({"text": "no chat"}), b.id).1);
     assert!(core.call("chat_send", json!({"text": "x".repeat(2001)}), a.id).1);
     assert_eq!(messages().iter().map(|message| (message.mine, message.text.as_str())).collect::<Vec<_>>(), [(true, "hi there"), (false, "hello from Ada")]);
+    assert_eq!(messages()[1].suggestions, ["Hi", "Later"]);
 
     // A board's old copy: what the core has is not taken twice, and older ones go first.
     let mut board = Board::open(&core);
     assert_eq!(board.state.chat_messages.as_ref().map(Vec::len), Some(2));
     let kept = messages()[0].clone();
-    let old = ChatMessage { id: Uuid::new(), chat: chat.id, agent: a.id, mine: true, text: "from the file".into(), time: kept.time - 60.0, files: vec![], to: vec![] };
+    let old = ChatMessage { id: Uuid::new(), chat: chat.id, agent: a.id, mine: true, text: "from the file".into(), time: kept.time - 60.0, files: vec![], to: vec![], suggestions: vec![] };
     let other = ChatRecord { id: Uuid::new(), name: "Old chat".into(), ..chat.clone() };
-    let elsewhere = ChatMessage { id: Uuid::new(), chat: other.id, agent: b.id, mine: false, text: "elsewhere".into(), time: 1.0, files: vec![], to: vec![] };
+    let elsewhere = ChatMessage { id: Uuid::new(), chat: other.id, agent: b.id, mine: false, text: "elsewhere".into(), time: 1.0, files: vec![], to: vec![], suggestions: vec![] };
     let import = BoardRequest::ImportChats { chats: vec![chat.clone(), other.clone()], messages: vec![kept.clone(), old.clone(), old.clone(), elsewhere.clone()] };
     board.send(import.clone());
     board.wait("the imported", |events| events.iter().any(|event| matches!(event, BoardEvent::ChatMessages(list) if list.value.len() == 2)));

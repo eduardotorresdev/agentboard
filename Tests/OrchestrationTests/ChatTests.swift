@@ -27,4 +27,18 @@ struct ChatTests {
         let toAdaOnly = ChatMessage(chat: chat, agent: ada, mine: true, text: "@Ada you", time: Date(timeIntervalSinceReferenceDate: 3), to: [ada])
         #expect(!ChatMessage.waiting([toAdaOnly], chat: chat, agent: bob))
     }
+
+    /// Suggested answers stay while only agents write, and go once the user does.
+    @Test func suggestionsLastUntilTheUserWrites() {
+        let chat = UUID(), ada = UUID()
+        func message(_ text: String, mine: Bool = false, suggestions: [String]? = nil) -> ChatMessage {
+            ChatMessage(chat: chat, agent: ada, mine: mine, text: text, suggestions: suggestions)
+        }
+        let asks = message("Merge it?", suggestions: ["Yes", "No"])
+        #expect(ChatMessage.suggesting([]) == nil)
+        #expect(ChatMessage.suggesting([asks]) == asks)
+        #expect(ChatMessage.suggesting([asks, message("tests passed")]) == asks)
+        #expect(ChatMessage.suggesting([asks, message("yes", mine: true)]) == nil)
+        #expect(ChatMessage.suggesting([asks, message("yes", mine: true), message("done")]) == nil)
+    }
 }
