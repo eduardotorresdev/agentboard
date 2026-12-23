@@ -191,21 +191,33 @@ public struct Cable: Sendable {
     }
 }
 
-/// Lines, or a tie with its lines, held by the pointer. Grabbing lines pulls them into a new tie;
-/// letting go near another tie joins it.
+/// Lines, or a tie with its lines, held by the pointer. Grabbing a line pulls it into a new tie with
+/// every line it is dragged across; a tie takes the lines it is let go on. Near another tie they join it.
 public struct TieDrag {
     public let tie: CableTie
-    public let lines: Set<UUID>
+    /// What the tie holds if let go now.
+    public private(set) var lines: Set<UUID>
     private let start: CGPoint
-    public var point: CGPoint
+    public var point: CGPoint { didSet { gather(from: oldValue) } }
+    /// The lines as they hung when grabbed: the drag itself pulls them out of place.
+    private let routes: [UUID: Route]
+    private let reach: CGFloat
+    /// The lines of a tie that was already there, nil for a new one.
+    private let held: Set<UUID>?
 
     /// What is at `point`: a tie, or every line there, a whole bundle where they run side by side.
-    public init?(at point: CGPoint, layout: CableLayout, among lines: [Connection], routes: [UUID: Route], reach: CGFloat) {
+    /// Holding one of the `selected` lines holds them all.
+    public init?(at point: CGPoint, layout: CableLayout, among lines: [Connection], selected: Set<UUID> = [], routes: [UUID: Route], reach: CGFloat) {
         start = point
         self.point = point
+        self.reach = reach
+        let ids = Set(lines.map(\.id))
+        self.routes = routes.filter { ids.contains($0.key) }
         if let band = layout.band(at: point, reach: reach) {
             tie = band.tie
-            self.lines = lines.held(by: band.tie.id)
+            let held = lines.held(by: band.tie.id)
+            self.lines = held
+            self.held = held
             return
         }
         let near = lines.compactMap { line in routes[line.id].map { (id: line.id, distance: $0.distance(to: point)) } }.sorted { $0.distance < $1.distance }
@@ -216,7 +228,30 @@ public struct TieDrag {
         }
         guard !grabbed.isEmpty else { return nil }
         tie = CableTie(at: point)
-        self.lines = grabbed
+        self.lines = grabbed.isDisjoint(with: selected) ? grabbed : grabbed.union(selected.intersection(ids))
+        held = nil
+    }
+
+    private mutating func gather(from last: CGPoint) {
+        // A tie is drawn wider than a press reaches: a line under it must be in it.
+        let reach = reach * 2
+        if let held {
+            let at = moved.point
+            lines = held.union(routes.filter { $0.value.distance(to: at) <= reach }.keys)
+            return
+        }
+        let length = hypot(point.x - last.x, point.y - last.y), steps = max(1, Int((length / max(reach, 1)).rounded(.up)))
+        for (id, route) in routes where !lines.contains(id) && route.distance(to: point) <= length + reach {
+            let crossed = (1...steps).contains { step in
+                let t = CGFloat(step) / CGFloat(steps)
+                return route.distance(to: CGPoint(x: last.x + (point.x - last.x) * t, y: last.y + (point.y - last.y) * t)) <= reach
+            }
+            if crossed { lines.insert(id) }
+        }
+    }
+
+    private var moved: CableTie {
+        CableTie(id: tie.id, at: CGPoint(x: tie.point.x + point.x - start.x, y: tie.point.y + point.y - start.y))
     }
 
     /// How far it was dragged.
@@ -225,7 +260,7 @@ public struct TieDrag {
     /// What letting go now does to `lines`, each tie with all it then holds. `snap` is how near
     /// another tie takes it in.
     public func changes(in lines: [Connection], snap: CGFloat) -> [(tie: CableTie, lines: Set<UUID>)] {
-        let moved = CableTie(id: tie.id, at: CGPoint(x: tie.point.x + point.x - start.x, y: tie.point.y + point.y - start.y))
+        let moved = moved
         func gap(_ other: CableTie) -> CGFloat { hypot(other.point.x - moved.point.x, other.point.y - moved.point.y) }
         let near = lines.flatMap { $0.ties ?? [] }.filter { $0.id != tie.id && gap($0) <= snap }.min { gap($0) < gap($1) }
         guard let near else { return [(moved, self.lines)] }
