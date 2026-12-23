@@ -1,5 +1,6 @@
 import AppKit
 import ChatMarkup
+import ComposerKit
 import Orchestration
 import PDFKit
 import SwiftUI
@@ -177,15 +178,20 @@ struct ChatView: View {
         .padding(.top, 4)
     }
 
+    private func target(_ agents: [AgentRecord], in store: AgentStore, worktree: String) -> ComposerTarget {
+        var target = store.composerTarget(id, in: worktree, placeholder: agents.count > 1 ? L("Message everyone, or @ to name one") : L("Message")) {
+            send($0, files: $1, now: $2, to: agents, in: worktree)
+        }
+        target.members = agents.map(\.id)
+        target.working = agents.contains { store.workingAgents.contains($0.id) }
+        return target
+    }
+
     @ViewBuilder private func composer(_ agents: [AgentRecord]) -> some View {
         if let store = chats.agentStore(of: id), let record = chats.record(id) {
             let group = agents.count > 1
-            Composer(target: ComposerTarget(
-                id: id, store: store, worktree: record.worktree,
-                placeholder: group ? L("Message everyone, or @ to name one") : L("Message"),
-                members: agents.map(\.id), working: agents.contains { store.workingAgents.contains($0.id) },
-                send: { send($0, files: $1, now: $2, to: agents, in: record.worktree) }
-            )) {
+            let target = target(agents, in: store, worktree: record.worktree)
+            Composer(target: target) { AttachButton(target: target) } header: {
                 let tokens = ChatLength.tokens(in: (chats.messages[id] ?? []).lazy.map(\.text))
                 if let quoted = replying {
                     replyBar(quoted, to: group ? agents.first(where: { $0.id == quoted.agent })?.name : nil)
@@ -483,17 +489,10 @@ struct MarkdownBlocks: View {
                                      tagFill: mine ? Theme.accentText.opacity(0.35) : Theme.accentSoft,
                                      size: quote ? Theme.Font.captionSize : Theme.Font.readingSize,
                                      codeSize: quote ? Theme.Font.captionSize : Theme.Font.bodySize, compact: quote)
-        let parts = BoardMention.parse(text)
-        let mentions = parts.compactMap { if case .mention(let mention) = $0 { mention } else { nil } }
-        let shown = parts.map { part in
-            switch part {
-            case .text(let text): text
-            case .mention(let mention): "@" + mention.name
-            }
-        }.joined()
+        let (shown, mentions) = BoardMention.shown(text)
         ChatMarkup.tagged(Self.linkingFiles(ChatMarkup.attributed(shown, style: style)), names: tags.map(\.name) + mentions.map(\.name), style: style) { name in
             let icon = tags.first { $0.name == name }.map { CardFrame.agentIcon(provider: $0.provider) }
-                ?? mentions.first { $0.name == name }.map { PickerItem.mention($0).icon }
+                ?? mentions.first { $0.name == name }.map { PickerItem.mention($0).cardIcon }
             return icon?.image(size: 13, scale: scale).map { Image(decorative: $0, scale: scale) }
         }
         .font(.system(size: style.size))

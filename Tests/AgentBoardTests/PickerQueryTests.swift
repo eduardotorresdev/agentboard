@@ -1,3 +1,4 @@
+@testable import ComposerKit
 import AppKit
 import Foundation
 import Testing
@@ -56,6 +57,20 @@ struct PickerQueryTests {
         #expect(view.string == "ask ")
     }
 
+    /// Dictation puts several words in at once: the name they end with still becomes a mention.
+    @MainActor @Test func textThatComesAtOnceStillCompletes() {
+        let mention = BoardMention(name: "Plan", type: "postit", id: UUID())
+        let view = ComposerTextView()
+        var target = ComposerTarget(id: UUID(), placeholder: "") { _, _, _ in nil }
+        target.elements = { [mention] }
+        view.target = target
+        defer { ComposerDrafts.forget(target.id) }
+        view.insertText("read @plan ", replacementRange: view.selectedRange())
+        #expect(BoardMention.serialize(view.textStorage!) == "read \(mention.serialized) ")
+        view.insertText("@@", replacementRange: view.selectedRange())
+        #expect(view.chipRange != nil)
+    }
+
     @MainActor @Test func aWholeNameBecomesAMentionUnlessALongerOneCanFollow() {
         let mentions = ["Claude", "Claude 2", "Plan"].map { BoardMention(name: $0, type: "agent", id: UUID()) }
         #expect(ComposerTextView.finished("see @plan", in: mentions)?.mention == mentions[2])
@@ -70,7 +85,7 @@ struct PickerQueryTests {
     @MainActor @Test func theFieldGrowsByLinesThenScrolls() {
         let view = ComposerTextView()
         let scroll = ComposerScrollView(view)
-        scroll.maxHeight = ComposerTextView.height(lines: 3)
+        view.maxHeight = ComposerTextView.height(lines: 3)
         scroll.frame = CGRect(x: 0, y: 0, width: 300, height: ComposerTextView.height(lines: 1))
         view.frame.size.width = 300
         for lines in 1...3 {
@@ -82,9 +97,9 @@ struct PickerQueryTests {
             view.insertText("\n", replacementRange: view.selectedRange())
             #expect(view.textHeight == ComposerTextView.height(lines: lines + 1))
         }
-        scroll.frame.size.height = scroll.maxHeight
+        scroll.frame.size.height = view.maxHeight
         view.insertText("\n", replacementRange: view.selectedRange())
-        #expect(!scroll.fits)
+        #expect(!view.fits)
         #expect(scroll.contentView.bounds.maxY == view.frame.height)
     }
 
@@ -128,7 +143,7 @@ struct PickerQueryTests {
             .header("Checkout flow · Linux box"), .member(remote, detail: ""),
             // Billing has no agents; an agent's own worktree gets its own group.
             .header("Quick fix"), .member(own, detail: ""),
-            .header(L("Other projects")), .remote(other), .remote(mine),
+            .header(ComposerKit.L("Other projects")), .remote(other), .remote(mine),
         ])
         // Filtered down to other projects, no project header is left.
         #expect(RemoteAgent.grouped([other, mine], places: places, project: "Shop") == [.remote(other), .remote(mine)])
@@ -169,7 +184,7 @@ struct PickerQueryTests {
         #expect(commands.first { $0.name == "model" }?.kind == .builtin)
         #expect(commands.first { $0.name == skill }?.kind == .skill)
         #expect(commands.first { $0.name == command }?.kind == .command)
-        #expect(PickerItem.command(commands.first { $0.name == skill }!).icon == .symbol("sparkles", color: Theme.Hex.inkMuted))
+        #expect(PickerItem.command(commands.first { $0.name == skill }!).cardIcon == .symbol("sparkles", color: Theme.Hex.inkMuted))
     }
 }
 
@@ -185,20 +200,20 @@ struct ComposerPasteTests {
     @Test func aPictureAloneIsAttached() {
         let board = pasteboard { $0.setData(Data([0x89, 0x50, 0x4E, 0x47]), forType: .png) }
         #expect(AgentStore.attachments(on: board) == [.data(Data([0x89, 0x50, 0x4E, 0x47]))])
-        #expect(ComposerTextView.takesAttachment(from: board))
+        #expect(AgentStore.takesAttachment(from: board))
     }
 
     @Test func copiedFilesAreAttachedEvenWithTheirNames() {
         let url = URL(fileURLWithPath: "/tmp/shot.png")
         let board = pasteboard { $0.writeObjects([url as NSURL]); $0.setString("shot.png", forType: .string) }
         #expect(AgentStore.attachments(on: board) == [.file(url)])
-        #expect(ComposerTextView.takesAttachment(from: board))
+        #expect(AgentStore.takesAttachment(from: board))
     }
 
     @Test func textStaysText() {
-        #expect(!ComposerTextView.takesAttachment(from: pasteboard { $0.setString("hello", forType: .string) }))
+        #expect(!AgentStore.takesAttachment(from: pasteboard { $0.setString("hello", forType: .string) }))
         // A picture copied with its text (a web page) pastes the text.
         let both = pasteboard { $0.setData(Data([1]), forType: .png); $0.setString("caption", forType: .string) }
-        #expect(!ComposerTextView.takesAttachment(from: both))
+        #expect(!AgentStore.takesAttachment(from: both))
     }
 }

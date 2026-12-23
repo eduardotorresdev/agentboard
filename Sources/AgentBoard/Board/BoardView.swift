@@ -1,3 +1,4 @@
+import ComposerKit
 import AgentRuntime
 import AppKit
 import Connections
@@ -2258,7 +2259,7 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
         Task {
             let paths = await store.attachmentPaths(sources, for: card)
             guard !paths.isEmpty else { return NSSound.beep() }
-            session.send(session.withTerminal { $0.encodePaste(AgentStore.typed(paths)) })
+            session.send(session.withTerminal { $0.encodePaste(ComposerDrafts.typed(paths)) })
         }
     }
 

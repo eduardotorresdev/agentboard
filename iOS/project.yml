@@ -39,6 +39,8 @@ targets:
         product: Connections
       - package: AgentBoard
         product: ChatMarkup
+      - package: AgentBoard
+        product: ComposerKit
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.agentboard.phone

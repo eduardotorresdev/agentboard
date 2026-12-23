@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+@testable import ComposerKit
 @testable import AgentBoardPhone
 
 final class ComposerTests: XCTestCase {
@@ -25,9 +26,10 @@ final class ComposerTests: XCTestCase {
     /// the held count shows until it drops to zero.
     @MainActor func testAReturnedPromptComesBackToItsComposer() throws {
         let link = HostLink(host: Host(id: UUID().uuidString, name: "h", platform: nil, public_key: "", online: true, paths: nil))
-        link.drafts[agent] = ComposerDraft(text: "also lint")
+        defer { ComposerDrafts.forget(agent) }
+        ComposerDrafts.save("also lint", for: agent)
         link.serviced(try fixture("event_promptReturned"))
-        XCTAssertEqual(link.drafts[agent]?.text, "run the tests also lint")
+        XCTAssertEqual(ComposerDrafts.text(agent), "run the tests also lint")
         XCTAssertEqual(link.composerNotices[agent], "Not sent: it exited.")
         link.serviced(try fixture("event_held"))
         XCTAssertEqual(link.heldMessages[agent], 2)
@@ -35,52 +37,21 @@ final class ComposerTests: XCTestCase {
         XCTAssertNil(link.heldMessages[agent])
     }
 
-    func testARestoredPromptKeepsItsMentions() {
-        let post = BoardMention(name: "Plan", type: "postit", id: UUID())
-        var draft = ComposerDraft()
-        draft.restore("read \(post.serialized) first")
-        XCTAssertEqual(draft.text, "read @Plan first")
-        XCTAssertEqual(draft.serialized, "read \(post.serialized) first")
-    }
-
-    /// Picking replaces the `@word` with the readable name; sending writes the Mac's token.
-    func testPickingInsertsTheMacsToken() throws {
-        let a = BoardMention(name: "Claude", type: "agent", id: UUID())
-        let b = BoardMention(name: "Claude 2", type: "agent", id: UUID())
-        let odd = BoardMention(name: "x[1]", type: "postit", id: UUID())
-        var draft = ComposerDraft(text: "ask @cl")
-        let caret = try XCTUnwrap(draft.pick(b, before: draft.text.endIndex))
-        XCTAssertEqual(draft.text, "ask @Claude 2 ")
-        XCTAssertEqual(caret, draft.text.endIndex)
-        draft.text += "and @"
-        _ = draft.pick(a, before: draft.text.endIndex)
-        draft.text += "about @x"
-        _ = draft.pick(odd, before: draft.text.endIndex)
-        XCTAssertEqual(draft.serialized, "ask @[Claude 2](agent:\(b.id.uuidString)) and @[Claude](agent:\(a.id.uuidString)) about @[x(1)](postit:\(odd.id.uuidString)) ")
-    }
-
-    func testTheListOpensOnlyOnAnAtThatStartsAWord() {
-        let draft = { (text: String) in ComposerDraft(text: text).query(before: text.endIndex)?.word }
-        XCTAssertEqual(draft("@"), "")
-        XCTAssertEqual(draft("hi @Pla"), "pla")
-        XCTAssertNil(draft("me@mail"))
-        XCTAssertNil(draft("@@other"))
-        XCTAssertNil(draft("@plan done"))
-        let elements = [BoardMention(name: "Plan", type: "postit", id: UUID()), BoardMention(name: "Tests", type: "runner", id: UUID())]
-        XCTAssertEqual(ComposerDraft.matches("an", in: elements).map(\.name), ["Plan"])
-        XCTAssertEqual(ComposerDraft.matches("", in: elements).count, 2)
-    }
-
     /// The list offers the agent's board but the agent: cards, post-its, pictures, elements.
     @MainActor func testMentionablesAreTheAgentsBoard() {
         let link = HostLink(host: Host(id: UUID().uuidString, name: "h", platform: nil, public_key: "", online: true, paths: nil))
-        let runner = UUID(), note = UUID()
+        let runner = UUID(), note = UUID(), other = UUID()
         for event in [#"{"cardAdded":{"_0":{"id":"\#(agent.uuidString)","worktree":"/w","providerID":"claude","name":"A","frame":[[0,0],[1,1]]}}}"#,
                       #"{"cardAdded":{"_0":{"id":"\#(runner.uuidString)","worktree":"/w","providerID":"runner","name":"dev","frame":[[0,0],[1,1]],"runner":{"command":"npm run dev"}}}}"#,
-                      #"{"cardAdded":{"_0":{"id":"\#(UUID().uuidString)","worktree":"/other","providerID":"claude","name":"B","frame":[[0,0],[1,1]]}}}"#,
+                      #"{"cardAdded":{"_0":{"id":"\#(other.uuidString)","worktree":"/other","providerID":"claude","name":"B","frame":[[0,0],[1,1]]}}}"#,
                       #"{"postItAdded":{"_0":{"id":"\#(note.uuidString)","worktree":"/w","name":"Plan","frame":[[0,0],[1,1]],"text":""}}}"#] {
             link.serviced(Data(event.utf8))
         }
-        XCTAssertEqual(link.mentionables(for: agent).map { "\($0.type) \($0.name)" }, ["runner dev", "postit Plan"])
+        XCTAssertEqual(link.mentionables(in: "/w", except: agent).map { "\($0.type) \($0.name)" }, ["runner dev", "postit Plan"])
+        // `@@` offers the agent of the other worktree, and a draft that mentions it goes there.
+        XCTAssertEqual(link.agentsElsewhere(than: "/w").map(\.shown), ["other › B"])
+        let draft = { (id: UUID) in ComposerTextView.token(BoardMention(name: "x", type: "agent", id: id)) }
+        XCTAssertEqual(link.elsewhere(in: draft(other), than: "/w").map(\.id), [other])
+        XCTAssertEqual(link.elsewhere(in: draft(agent), than: "/w").map(\.id), [])
     }
 }

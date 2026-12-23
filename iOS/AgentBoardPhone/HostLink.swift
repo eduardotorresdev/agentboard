@@ -1,4 +1,5 @@
 import AgentRuntime
+import ComposerKit
 import CryptoKit
 import Foundation
 import TerminalCore
@@ -50,14 +51,14 @@ import UIKit
     private(set) var runners = RunnerReport()
     /// Each card's last session status as the core reported it, as the Mac's `AgentStore.statuses`.
     private(set) var statuses: [UUID: SessionStatus] = [:]
-    /// Unsent composer text by agent, kept while its page comes and goes.
-    var drafts: [UUID: ComposerDraft] = [:]
-    /// Why the agent's last prompt came back, shown until its draft changes.
+    /// Why the agent's last prompt came back, or a file couldn't be attached, by card: shown until its draft changes.
     var composerNotices: [UUID: String] = [:]
     /// Messages waiting for the user to finish the line typed in the agent's terminal.
     private(set) var heldMessages: [UUID: Int] = [:]
     /// Agents in the middle of a turn: what is sent to them waits for it unless sent now.
     private(set) var workingAgents: Set<UUID> = []
+    /// Files on their way to the host from a composer, by its card.
+    var uploads: [UUID: [Upload]] = [:]
     /// The board above is the core's live one; false while it is the one saved last time
     /// (`BoardCache`), shown until the welcome replaces it. Actions wait for the link meanwhile.
     private(set) var live = false
@@ -625,19 +626,9 @@ import UIKit
                            start: card?.runner == nil))
     }
 
-    /// Sends the agent's draft as its prompt, as the Mac's composer serializes it; a prompt the
-    /// agent can't take comes back with `promptReturned`.
-    func prompt(_ id: UUID, now: Bool = false) {
-        guard let draft = drafts[id], !draft.isEmpty else { return }
-        send(BoardSay.prompt(id, draft.serialized.trimmingCharacters(in: .whitespacesAndNewlines), now: now))
-        drafts[id] = nil
-        composerNotices[id] = nil
-    }
-
-    /// Every element on the agent's board but the agent itself, as the Mac's `mentionables`.
-    func mentionables(for id: UUID) -> [BoardMention] {
-        guard let worktree = cards.first(where: { $0.id == id })?.worktree else { return [] }
-        let cards = cards(in: worktree).map { BoardMention(name: $0.name, type: $0.runner == nil ? "agent" : "runner", id: $0.id) }
+    /// Every element on a worktree's board but `id`, the one that writes, as the Mac's `mentionables`.
+    func mentionables(in worktree: String, except id: UUID) -> [BoardMention] {
+        let cards = cards(in: worktree).map { BoardMention(name: $0.name, type: $0.runner == nil ? "agent" : "runner", id: $0.id, provider: $0.runner == nil ? $0.providerID : nil) }
         let notes = postIts.filter { $0.worktree == worktree }.map { BoardMention(name: $0.name, type: "postit", id: $0.id) }
         let pictures = media.filter { $0.worktree == worktree }.map { BoardMention(name: $0.name, type: $0.isVideo ? "video" : "image", id: $0.id) }
         let others = elements.filter { $0.worktree == worktree }.map { BoardMention(name: $0.name, type: $0.kind, id: $0.id) }
@@ -694,7 +685,8 @@ import UIKit
             sessions[id]?.onChange = nil
             sessions[id] = nil
             statuses[id] = nil
-            (drafts[id], composerNotices[id], heldMessages[id]) = (nil, nil, nil)
+            ComposerDrafts.forget(id)
+            (composerNotices[id], heldMessages[id]) = (nil, nil)
         case .connections(let lines): self.lines = lines
         case .attention(let list):
             attention = list
@@ -725,6 +717,8 @@ import UIKit
         case .chatRemoved(let id):
             chats.removeAll { $0.id == id }
             chatMessages.removeAll { $0.chat == id }
+            ComposerDrafts.forget(id)
+            composerNotices[id] = nil
         case .chatMessages(let list):
             let known = Set(chatMessages.map(\.id))
             chatMessages = (chatMessages + list.filter { !known.contains($0.id) }).sorted { $0.time < $1.time }
@@ -744,7 +738,7 @@ import UIKit
         case .working(let id, let working):
             if working { workingAgents.insert(id) } else { workingAgents.remove(id) }
         case .promptReturned(let id, let text, let reason):
-            drafts[id, default: ComposerDraft()].restore(text)
+            ComposerDrafts.restore(text, for: id)
             composerNotices[id] = "Not sent: \(reason)."
         }
     }

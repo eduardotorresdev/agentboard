@@ -1,3 +1,4 @@
+@testable import ComposerKit
 @testable import AgentBoard
 import AppKit
 import Testing

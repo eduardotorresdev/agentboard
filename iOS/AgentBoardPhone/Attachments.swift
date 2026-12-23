@@ -16,8 +16,15 @@ struct PendingAttachment: Identifiable, Equatable {
         if pasteboard.hasImages {
             return (pasteboard.images ?? []).compactMap { $0.pngData() }.map { PendingAttachment(name: "pasted.png", data: $0) }
         }
-        return (pasteboard.urls ?? []).filter(\.isFileURL).compactMap { url in
-            (try? Data(contentsOf: url)).map { PendingAttachment(name: url.lastPathComponent, data: $0) }
+        return read((pasteboard.urls ?? []).filter(\.isFileURL))
+    }
+
+    /// Files the user picked or dropped.
+    static func read(_ urls: [URL]) -> [PendingAttachment] {
+        urls.compactMap { url in
+            let opened = url.startAccessingSecurityScopedResource()
+            defer { if opened { url.stopAccessingSecurityScopedResource() } }
+            return (try? Data(contentsOf: url)).map { PendingAttachment(name: url.lastPathComponent, data: $0) }
         }
     }
 }

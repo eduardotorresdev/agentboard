@@ -50,7 +50,8 @@ public enum ChatMarkup {
                 result = Text("\(result)\(AttributedString(attributed[lower..<upper]))")
                 continue
             }
-            if let icon = icon(name) { result = Text("\(result)\(icon) ") }
+            // A space that doesn't break keeps the mark on its name's line.
+            if let icon = icon(name) { result = Text("\(result)\(icon)\u{00A0}") }
             var label = AttributedString(name)
             label.font = .system(size: style.size, weight: .semibold)
             label.backgroundColor = style.tagFill

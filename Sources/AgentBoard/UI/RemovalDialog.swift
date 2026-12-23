@@ -1,3 +1,4 @@
+import ComposerKit
 import SwiftUI
 
 /// What an agent asked to remove from the board, waiting for the user's answer.

@@ -1,3 +1,4 @@
+@testable import ComposerKit
 import AppKit
 import Connections
 import Foundation

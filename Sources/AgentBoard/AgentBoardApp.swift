@@ -1,3 +1,4 @@
+import ComposerKit
 import AgentRuntime
 import AppKit
 import SwiftUI
@@ -13,6 +14,7 @@ struct AgentBoardApp: App {
     @State private var chats: ChatStore
 
     init() {
+        ComposerStyle.shared = .board
         let store = ProjectStore()
         _store = State(initialValue: store)
         let browsers = BrowserStore(database: store.database)
