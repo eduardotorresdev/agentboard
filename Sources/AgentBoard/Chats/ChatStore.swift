@@ -1,3 +1,4 @@
+import ComposerKit
 import AgentRuntime
 import Connections
 import Foundation
@@ -131,6 +132,19 @@ final class ChatStore {
         for agent in agents { agentStore(of: chat)?.send(.clearChat(chat: chat, agent: agent)) }
     }
 
+    /// Has every agent of `chat` summarize its own conversation, and clears the chat. Why not, when
+    /// one can't take it now: then nothing changes.
+    func compact(_ chat: UUID) -> String? {
+        guard let store = agentStore(of: chat) else { return L("The chat isn't on the board.") }
+        let agents = connectedAgents(of: chat)
+        for agent in agents {
+            if let blocker = store.promptBlocker(agent.id) { return "\(agent.name): \(blocker)" }
+        }
+        for agent in agents { _ = store.prompt(agent.id, text: "/compact") }
+        clear(chat)
+        return nil
+    }
+
     private struct Board { weak var store: AgentStore? }
 
     private func agents(_ host: UUID? = nil) -> AgentStore? { boards[host]?.store }
@@ -232,6 +246,7 @@ final class ChatStore {
     func remove(_ id: UUID) {
         let agents = self.agents(host(of: id))
         agents?.dropConnections(touching: id)
+        ComposerDrafts.forget(id)
         if agents?.chats?.contains(where: { $0.id == id }) == true {
             agents?.chats?.removeAll { $0.id == id }
             agents?.chatMessages.removeAll { $0.chat == id }

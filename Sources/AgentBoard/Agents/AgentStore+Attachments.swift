@@ -1,4 +1,5 @@
 import AppKit
+import ComposerKit
 import CryptoKit
 import Foundation
 import Orchestration
@@ -14,6 +15,13 @@ extension AgentStore {
             if let data = pasteboard.data(forType: type) { return [.data(data)] }
         }
         return []
+    }
+
+    /// Copied files, or a picture with no text: what goes in as files instead of pasted text.
+    static func takesAttachment(from pasteboard: NSPasteboard) -> Bool {
+        let sources = attachments(on: pasteboard)
+        let hasFiles = sources.contains { if case .file = $0 { true } else { false } }
+        return !sources.isEmpty && (hasFiles || pasteboard.string(forType: .string) == nil)
     }
 
     /// The largest file carried to a host.
@@ -50,7 +58,7 @@ extension AgentStore {
                     paths.append(path)
                     continue
                 }
-                let upload = Upload(name: shown)
+                let upload = Upload(name: shown, progress: 0)
                 uploads[agent, default: []].append(upload)
                 let sent = await write(data, to: path, piece: Self.attachmentPiece) { [weak self] share in
                     guard let self, let index = uploads[agent]?.firstIndex(where: { $0.id == upload.id }) else { return }
@@ -124,19 +132,4 @@ extension AgentStore {
             return NSBitmapImageRep(data: data)?.representation(using: .png, properties: [:]) ?? data
         }
     }
-
-    /// Paths as a shell takes them, the way a terminal types a dropped file: special
-    /// characters escaped, separated by spaces.
-    nonisolated static func typed(_ paths: [String]) -> String {
-        paths.map { path in
-            path.unicodeScalars.map { " \\'\"()[]{}&;|<>$`!*?#~".unicodeScalars.contains($0) ? "\\" + String($0) : String($0) }.joined()
-        }.joined(separator: " ") + (paths.isEmpty ? "" : " ")
-    }
-}
-
-/// A file on its way to a host, and the share of it sent.
-struct Upload: Identifiable, Sendable {
-    let id = UUID()
-    let name: String
-    var progress: Double = 0
 }

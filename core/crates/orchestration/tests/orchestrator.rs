@@ -1046,7 +1046,7 @@ fn the_tools_are_listed_with_their_instructions() {
     let expected = "list_peers list_foreign_agents send_message runner_start runner_list runner_logs runner_stop runner_restart runner_input runner_close postit_create postit_read postit_write postit_edit \
                     image_create image_read image_replace image_resize image_remove image_add video_create video_read video_replace video_resize video_remove browser_open browser_list browser_navigate browser_snapshot \
                     browser_screenshot browser_click browser_type browser_press browser_scroll browser_evaluate browser_console browser_wait simulator_open simulator_list \
-                    simulator_snapshot simulator_screenshot simulator_tap simulator_swipe simulator_type simulator_press simulator_wait simulator_forward simulator_app simulator_logs simulator_close mac_build mac_sign mac_build_status mac_build_cancel project_list project_create chat_send chat_rename \
+                    simulator_snapshot simulator_screenshot simulator_tap simulator_swipe simulator_type simulator_press simulator_wait simulator_forward simulator_app simulator_logs simulator_close mac_build mac_sign mac_build_status mac_build_cancel project_list project_create chat_send chat_read chat_rename \
                     worktree_set_title host_list worktree_create worktree_remove app_store_upload app_store_submit agent_start agent_close agent_clear agent_compact terminal_open postit_remove browser_close element_remove element_connect element_disconnect \
                     element_layout board_screenshot element_move group_create group_edit group_remove \
                     decision_guide decision_open decision_echo decision_withdraw host_update";
@@ -1471,6 +1471,22 @@ fn chats_with_more_agents_are_groups() {
     board.send(BoardRequest::SendChat { chat: chat.id, agent: a.id, text: "see the marks".into(), files: vec![], group: true, reply_to: Some(from_b), now: false });
     wait_until("the reply", || last().is_some_and(|message| message.text == "see the marks"));
     assert_eq!(last().unwrap().to, vec![b.id]);
+
+    // An agent's reply too, quoting it; one to the user's message reaches the user alone.
+    let from_user = last().unwrap().id;
+    let (sent, failed) = core.call("chat_send", json!({"text": "on it", "reply_to": from_b}), a.id);
+    assert!(!failed, "{sent}");
+    assert_eq!(last().map(|message| (message.agent, message.text, message.to)), Some((a.id, format!("> @{} your turn\n\non it", a.name), vec![b.id])));
+    let (sent, failed) = core.call("chat_send", json!({"text": "seen", "reply_to": from_user}), b.id);
+    assert!(!failed, "{sent}");
+    assert_eq!(last().map(|message| (message.text, message.to)), Some(("> see the marks\n\nseen".to_string(), vec![])));
+
+    // Reading it gives what didn't reach the reader too, the newest `count`.
+    let (all, failed) = core.call("chat_read", json!({}), a.id);
+    assert!(!failed && all.contains(&format!("the user to {}:\n@", b.name)) && all.contains(&format!("[{from_b}] {} to you:", b.name)), "{all}");
+    let (newest, _) = core.call("chat_read", json!({"count": 1}), a.id);
+    assert!(newest.contains(&format!("{} to the user:\n> see the marks", b.name)) && !newest.contains("on it"), "{newest}");
+    assert!(core.call("chat_send", json!({"text": "to nothing", "reply_to": Uuid::new()}), a.id).1);
 }
 
 /// The core keeps chat cards and their messages: the user's reach the agent as a prompt,

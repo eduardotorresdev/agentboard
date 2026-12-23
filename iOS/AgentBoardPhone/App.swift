@@ -1,3 +1,4 @@
+import ComposerKit
 import AgentRuntime
 import SwiftUI
 
@@ -6,6 +7,8 @@ struct PhoneApp: App {
     @State private var account = Account()
     /// The launch screen's plain window color still covers the app; it hands over once drawn.
     @State private var launched = false
+
+    init() { ComposerStyle.shared = .phone }
 
     var body: some Scene {
         WindowGroup {
@@ -358,7 +361,7 @@ struct BrowseView: View {
             .refreshable { await reload() }
             // Inactive (a notification pulled down, the app switcher) changes nothing.
             .onChange(of: scenePhase) { _, phase in
-                if phase == .background { hosts.background() } else if phase == .active { hosts.foreground() }
+                if phase == .background { ComposerDrafts.flush(); hosts.background() } else if phase == .active { hosts.foreground() }
             }
             .task { await reload() }
             .task(id: phases) { await browse() }

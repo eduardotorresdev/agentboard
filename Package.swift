@@ -12,6 +12,7 @@ let package = Package(
         .library(name: "AgentRuntime", targets: ["AgentRuntime"]),
         .library(name: "Connections", targets: ["Connections"]),
         .library(name: "ChatMarkup", targets: ["ChatMarkup"]),
+        .library(name: "ComposerKit", targets: ["ComposerKit"]),
         .library(name: "Orchestration", targets: ["Orchestration"]),
     ],
     dependencies: [
@@ -33,6 +34,9 @@ let package = Package(
         // What a chat message's text shows as, on the Mac and the phone alike: markdown and HTML
         // as one attributed text, the agents it names, and the quote a reply carries.
         .target(name: "ChatMarkup"),
+        // The field the user writes to agents and chats in, the same view on the Mac and the phone; each
+        // app gives it its colors, sizes and what sending or attaching does (`ComposerStyle`, `ComposerTarget`).
+        .target(name: "ComposerKit", dependencies: ["AgentRuntime", "ChatMarkup", "Connections"]),
         // What boards share with the core (core/, in Rust): the cards and their records, the
         // board's requests and events, and the app's own git and process helpers.
         .target(name: "Orchestration", dependencies: ["AgentRuntime", "Connections"], resources: [.process("Resources")]),
@@ -41,7 +45,7 @@ let package = Package(
         .executableTarget(name: "simulator-host", dependencies: ["AgentRuntime"], linkerSettings: [.linkedFramework("Cocoa"), .linkedFramework("QuartzCore")]),
         .executableTarget(
             name: "AgentBoard",
-            dependencies: ["TerminalCore", "TerminalRenderer", "AgentRuntime", "Connections", "ChatMarkup", "Orchestration"],
+            dependencies: ["TerminalCore", "TerminalRenderer", "AgentRuntime", "Connections", "ChatMarkup", "ComposerKit", "Orchestration"],
             resources: [.process("Resources")]
         ),
         // Gives a test run without AGENTBOARD_HOME (xcodebuild) a temporary data folder, before any test.
@@ -52,6 +56,6 @@ let package = Package(
         .testTarget(name: "ChatMarkupTests", dependencies: ["ChatMarkup"]),
         .testTarget(name: "OrchestrationTests", dependencies: ["Orchestration", "AgentRuntime", "Connections", "TestEnvironment"]),
         .testTarget(name: "TerminalRendererTests", dependencies: ["TerminalRenderer", "TerminalCore"]),
-        .testTarget(name: "AgentBoardTests", dependencies: ["AgentBoard", "AgentRuntime", "Orchestration", "simulator-host", "TestEnvironment"]),
+        .testTarget(name: "AgentBoardTests", dependencies: ["AgentBoard", "AgentRuntime", "ComposerKit", "Orchestration", "simulator-host", "TestEnvironment"]),
     ]
 )

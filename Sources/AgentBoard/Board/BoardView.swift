@@ -1,3 +1,4 @@
+import ComposerKit
 import AgentRuntime
 import AppKit
 import Connections
@@ -540,9 +541,6 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
         guard let window else { return releaseTerminals() }
         NotificationCenter.default.addObserver(self, selector: #selector(occlusionChanged),
                                                name: NSWindow.didChangeOcclusionStateNotification, object: window)
-        // A composer that grows or shrinks a line takes room from its terminal.
-        NotificationCenter.default.addObserver(self, selector: #selector(composerLinesChanged),
-                                               name: ComposerDrafts.linesChanged, object: nil)
         // Reduce Transparency and Increase Contrast change how card headers draw.
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(displayOptionsChanged),
                                                           name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
@@ -556,8 +554,6 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
     }
 
     @objc private func displayOptionsChanged() { syncLayers() }
-
-    @objc private func composerLinesChanged() { syncLayers() }
 
     @objc private func occlusionChanged() {
         if isOnScreen { syncLayers() } else { releaseTerminals() }
@@ -935,13 +931,13 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
         let view = composers[record.id] ?? {
             // Scaled inside SwiftUI: through the view's bounds, SwiftUI would answer the buttons'
             // clicks where they sit at zoom 1.
-            let view = ZoomedView(content: AgentComposer(store: store, id: record.id))
+            let view = ComposerOverlay(store: store, id: record.id)
             composers[record.id] = view
             addSubview(view)
             return view
         }()
         view.isHidden = false
-        let rect = CardMetrics.composer(of: record)
+        let rect = CardMetrics.composer(of: record.frame)
         view.place(screen(rect), size: rect.size, zoom: zoom)
     }
 
@@ -2263,7 +2259,7 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
         Task {
             let paths = await store.attachmentPaths(sources, for: card)
             guard !paths.isEmpty else { return NSSound.beep() }
-            session.send(session.withTerminal { $0.encodePaste(AgentStore.typed(paths)) })
+            session.send(session.withTerminal { $0.encodePaste(ComposerDrafts.typed(paths)) })
         }
     }
 

@@ -1,3 +1,4 @@
+@testable import ComposerKit
 @testable import AgentBoard
 import XCTest
 
@@ -8,10 +9,10 @@ final class ChatMarkdownTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: folder) }
         let file = folder.appendingPathComponent("a b.pdf")
         try Data("x".utf8).write(to: file)
-        let text = "see \(AgentStore.typed([file.path]))and /nope/missing.png, done"
+        let text = "see \(ComposerDrafts.typed([file.path]))and /nope/missing.png, done"
         XCTAssertEqual(MarkdownBlocks.localFiles(in: text).map(\.path), [file.path])
         let plain = folder.appendingPathComponent("c.txt")
         try Data("x".utf8).write(to: plain)
-        XCTAssertEqual(MarkdownBlocks.localFiles(in: "at \(AgentStore.typed([plain.path]).dropLast()).").map(\.path), [plain.path])
+        XCTAssertEqual(MarkdownBlocks.localFiles(in: "at \(ComposerDrafts.typed([plain.path]).dropLast()).").map(\.path), [plain.path])
     }
 }

@@ -320,7 +320,6 @@
 "Couldn't add the image" = "Não foi possível adicionar a imagem";
 "Couldn't add %lld images" = "Não foi possível adicionar %lld imagens";
 
-"Sends the text to the agent as your prompt." = "Envia o texto ao agente como seu prompt.";
 "Prompt" = "Prompt";
 
 /* Sidebar card states */
@@ -995,8 +994,12 @@
 "%@ typing…" = "%@ digitando…";
 "Clears this conversation from the card. The agents keep their own." = "Limpa esta conversa do cartão. Os agentes mantêm a deles.";
 "Every message leaves this card. This can't be undone." = "Todas as mensagens saem deste cartão. Isso não pode ser desfeito.";
+"Long chat: about %lldk tokens" = "Chat longo: cerca de %lld mil tokens";
+"Compact" = "Compactar";
+"The agents summarize their conversations, and this chat is cleared." = "Os agentes resumem as conversas deles, e este chat é limpo.";
+"Compact this chat?" = "Compactar este chat?";
+"The agents summarize their conversations, and every message leaves this card. This can't be undone." = "Os agentes resumem as conversas deles, e todas as mensagens saem deste cartão. Isso não pode ser desfeito.";
 "Message everyone, or @ to name one" = "Mensagem para todos, ou @ para marcar um";
-"Sends the message to this agent only." = "Envia a mensagem só para este agente.";
 
 /* Gallery */
 "%lld pictures" = "%lld fotos";
@@ -1020,7 +1023,6 @@
 "Accept code from other machines" = "Aceitar código de outras máquinas";
 "Code from your other computers is built and run on this Mac, with your user's access." = "O código dos seus outros computadores é compilado e executado neste Mac, com o acesso do seu usuário.";
 "Send now" = "Enviar agora";
-"The agent is working. Interrupts it so it reads this now." = "O agente está trabalhando. Interrompe para que ele leia isto agora.";
 "The agent is working: it reads this once its turn ends." = "O agente está trabalhando: ele lê isto quando o turno acabar.";
 "An agent is working. Interrupts it so it reads this now." = "Um agente está trabalhando. Interrompe para que ele leia isto agora.";
 "Chat title" = "Título do bate-papo";

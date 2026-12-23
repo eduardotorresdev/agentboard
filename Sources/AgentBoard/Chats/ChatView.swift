@@ -1,8 +1,15 @@
 import AppKit
 import ChatMarkup
+import ComposerKit
 import Orchestration
 import PDFKit
 import SwiftUI
+
+/// An agent a chat message can name: its name and its program's mark.
+struct ChatTag: Hashable {
+    let name: String
+    let provider: String
+}
 
 /// A chat card's content, laid out like a messaging app: who you talk to on top, the
 /// conversation as bubbles, and a field with an attach button below. Agents answer with
@@ -14,28 +21,32 @@ struct ChatView: View {
     let id: UUID
     /// Opens a gallery in the lightbox over the window, by its image id.
     var openGallery: (UUID) -> Void = { _ in }
-    @State private var draft = ""
-    @State private var notice: String?
     /// The user asked to clear the conversation, and the confirmation is open.
     @State private var clearing = false
+    /// The user asked to compact the agents, and the confirmation is open; why it couldn't be done.
+    @State private var compacting = false
+    @State private var compactNotice: String?
+    /// The conversation is at its end, give or take what the composer grows at once.
+    @State private var atEnd = true
+    /// What the composer covers of the conversation.
+    @State private var composerHeight: CGFloat = 0
     /// The agent's message the next one answers: it goes ahead of the text as a quote.
     @State private var replying: ChatMessage?
-    /// Files attached to the next message, as their paths on the agent's machine.
-    @State private var attached: [String] = []
+    /// The messages laid out: a long chat's newest, and older ones as the user scrolls up.
+    @State private var window = ChatWindow()
     /// Bumped to put the caret in the field.
     @State private var focus = 0
-    /// What follows the `@` being typed in the field.
-    @State private var query: String?
-    /// A suggestion clicked: the field makes it a tag.
-    @State private var pick: String?
 
     var body: some View {
         let agents = chats.connectedAgents(of: id)
         VStack(spacing: 0) {
-            if let first = agents.first {
+            if !agents.isEmpty {
                 header(agents)
-                conversation(agents)
-                composer(to: first.id, agents: agents)
+                // The conversation runs on behind the composer's glass. Not a safe area: the scroll
+                // view takes a new one late, and following the composer's growth stopped a line short.
+                conversation(agents).overlay(alignment: .bottom) {
+                    composer(agents).onGeometryChange(for: CGFloat.self) { $0.size.height } action: { composerHeight = $0 }
+                }
             } else {
                 Text(L("Connect agents to this card to talk to them here."))
                     .font(Theme.Font.caption).foregroundStyle(Theme.inkMuted)
@@ -45,6 +56,7 @@ struct ChatView: View {
             }
         }
         .animation(.snappy, value: replying)
+        .onChange(of: focus) { ComposerDrafts.focus(id) }
     }
 
     /// The core says the agent is writing an answer (an older core: it hasn't answered yet), and
@@ -92,6 +104,7 @@ struct ChatView: View {
 
     private func conversation(_ agents: [AgentRecord]) -> some View {
         let messages = chats.messages[id] ?? []
+        let ids = messages.map(\.id)
         let typing = agents.contains { isTyping($0.id) }
         let group = agents.count > 1
         // The core holds the newest ones while the user has text typed in an agent's terminal.
@@ -101,11 +114,19 @@ struct ChatView: View {
         })
         let held = messages.filter { heldIDs.contains($0.id) }.map(\.id)
         return GeometryReader { outer in ScrollViewReader { reader in
+            let visible = outer.size.height - composerHeight
             ScrollView {
                 // Not lazy: a LazyVStack measures rows as they scroll in and moves the content
-                // when they differ from its guess, so a scroll down jumped up now and then.
+                // when they differ from its guess, so a scroll down jumped up now and then. `window`
+                // bounds what is laid out instead.
                 VStack(spacing: 0) {
-                    ForEach(Array(messages.enumerated()), id: \.element.id) { index, message in
+                    Color.clear.frame(height: 1)
+                        .onGeometryChange(for: Bool.self) { $0.frame(in: .named(Bubble.viewport)).maxY >= 0 } action: { top in
+                            guard top, let kept = window.reachedStart(of: ids) else { return }
+                            // Once the older ones are laid out above it.
+                            Task { reader.scrollTo(kept, anchor: .top) }
+                        }
+                    ForEach(Array(messages.enumerated()).suffix(from: window.start(in: ids)), id: \.element.id) { index, message in
                         let previous = index > 0 ? messages[index - 1] : nil
                         let next = index + 1 < messages.count ? messages[index + 1] : nil
                         if previous.map({ Calendar.current.isDate($0.time, inSameDayAs: message.time) }) != true {
@@ -115,21 +136,30 @@ struct ChatView: View {
                         let sender = group && !message.mine && (previous?.mine != false || previous?.agent != message.agent)
                             ? agents.first { $0.id == message.agent }?.name ?? L("Agent") : nil
                         Bubble(chats: chats, message: message, sender: sender, tail: next?.mine != message.mine || next?.agent != message.agent,
-                               viewport: outer.size.height,
+                               viewport: visible,
                                held: held.contains(message.id), reply: message.mine ? nil : { replying = message; focus += 1 },
                                openGallery: openGallery, tags: group ? agents.map { ChatTag(name: $0.name, provider: $0.providerID) } : [])
+                            .swipeToReply(message.mine ? nil : { replying = message; focus += 1 })
                             .padding(.top, previous?.mine == message.mine && previous?.agent == message.agent ? 2 : 8)
                         if message.id == held.last { forceSend(to: holding) }
                     }
                     if typing { TypingBubble().padding(.top, 8) }
                     Color.clear.frame(height: 1).id("end")
+                        .onGeometryChange(for: Bool.self) { $0.frame(in: .named(Bubble.viewport)).maxY <= visible + 1 } action: { end in
+                            if end, window.reachedEnd(of: ids) { Task { reader.scrollTo("end", anchor: .bottom) } }
+                        }
+                        .onGeometryChange(for: Bool.self) { $0.frame(in: .named(Bubble.viewport)).maxY <= visible + 120 } action: { atEnd = $0 }
                 }
                 .padding(.horizontal, 12).padding(.vertical, 8)
             }
+            .contentMargins(.bottom, composerHeight)
             .coordinateSpace(name: Bubble.viewport)
             // Opens on the newest message and follows each new one, the user's own too.
             .defaultScrollAnchor(.bottom)
             .onChange(of: messages.last?.id) { withAnimation(.smooth) { reader.scrollTo("end", anchor: .bottom) } }
+            // The composer grew or shrank: the newest message stays above it.
+            // Once the messages are laid out: earlier, a chat that is opening stops short of its end.
+            .onChange(of: visible) { if atEnd { Task { reader.scrollTo("end", anchor: .bottom) } } }
             .onChange(of: typing) { if typing { withAnimation(.smooth) { reader.scrollTo("end", anchor: .bottom) } } }
         } }
         .frame(maxHeight: .infinity)
@@ -148,70 +178,55 @@ struct ChatView: View {
         .padding(.top, 4)
     }
 
-    /// `agent` carries the attachments' progress and notices: the group's first.
-    private func composer(to agent: UUID, agents: [AgentRecord]) -> some View {
-        let group = agents.count > 1
-        let names = group ? query.map { ChatMention.matches($0, in: agents.map(\.name)) } ?? [] : []
-        return VStack(alignment: .leading, spacing: 4) {
-            if !names.isEmpty { mentions(names) }
-            if let quoted = replying { replyBar(quoted, to: group ? agents.first(where: { $0.id == quoted.agent })?.name : nil) }
-            if !attached.isEmpty { chips }
-            if let notice = notice ?? chats.agentStore(of: id)?.composerNotices[agent] {
-                Text(notice).font(Theme.Font.caption).foregroundStyle(Theme.danger).lineLimit(2)
-            }
-            HStack(alignment: .bottom, spacing: 6) {
-                Button { attach(to: agent) } label: { Round(symbol: "paperclip", on: false) }
-                    .buttonStyle(.plain)
-                    .help(L("Attaches pictures, videos or other files to the message."))
-                    .accessibilityLabel(L("Attach"))
-                ChatField(text: $draft, query: $query, placeholder: group ? L("Message everyone, or @ to name one") : L("Message"),
-                          tags: group ? agents.map { ChatTag(name: $0.name, provider: $0.providerID) } : [],
-                          submit: { send() }, paste: { add($0, for: agent) }, focus: focus, pick: $pick)
-                    .padding(.horizontal, 12).padding(.vertical, 8)
-                    .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
-                    .onChange(of: draft) { notice = nil }
-                let empty = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attached.isEmpty
-                // While an agent it reaches works, Send now joins Send: it interrupts; Send waits for its turn.
-                if !empty && agents.contains(where: { chats.agentStore(of: id)?.workingAgents.contains($0.id) == true }) {
-                    Button { send(now: true) } label: {
-                        Text(L("Send now")).font(Theme.Font.label).foregroundStyle(Theme.ink).lineLimit(1)
-                            .padding(.horizontal, 14).frame(height: 34)
-                            .background(Theme.accentSoft, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .help(L("An agent is working. Interrupts it so it reads this now."))
-                    .transition(.opacity)
-                }
-                Button { send() } label: { Round(symbol: "arrow.up", on: !empty) }
-                    .buttonStyle(.plain).disabled(empty)
-                    .help(L("Sends the message to the agent (↩). Shift-Return breaks the line."))
-                    .accessibilityLabel(L("Send"))
-            }
+    private func target(_ agents: [AgentRecord], in store: AgentStore, worktree: String) -> ComposerTarget {
+        var target = store.composerTarget(id, in: worktree, placeholder: agents.count > 1 ? L("Message everyone, or @ to name one") : L("Message")) {
+            send($0, files: $1, now: $2, to: agents, in: worktree)
         }
-        .padding(10)
-        .dropDestination(for: URL.self) { urls, _ in
-            add(urls.map(ImageSource.file), for: agent)
-            return true
+        target.members = agents.map(\.id)
+        target.working = agents.contains { store.workingAgents.contains($0.id) }
+        return target
+    }
+
+    @ViewBuilder private func composer(_ agents: [AgentRecord]) -> some View {
+        if let store = chats.agentStore(of: id), let record = chats.record(id) {
+            let group = agents.count > 1
+            let target = target(agents, in: store, worktree: record.worktree)
+            Composer(target: target) { AttachButton(target: target) } header: {
+                let tokens = ChatLength.tokens(in: (chats.messages[id] ?? []).lazy.map(\.text))
+                if let quoted = replying {
+                    replyBar(quoted, to: group ? agents.first(where: { $0.id == quoted.agent })?.name : nil)
+                } else if tokens >= ChatLength.long {
+                    longBar(tokens)
+                }
+            }
+            .padding(10)
         }
     }
 
-    /// The group's agents that fit the `@` being typed: one picked completes its name.
-    private func mentions(_ names: [String]) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(names, id: \.self) { name in
-                    Button {
-                        pick = name
-                        focus += 1
-                    } label: {
-                        Text("@" + name).font(Theme.Font.label).foregroundStyle(Theme.ink).lineLimit(1)
-                            .padding(.horizontal, 10).frame(height: 26)
-                            .background(Theme.surfaceDeep, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .help(L("Sends the message to this agent only."))
-                }
+    /// A long chat, above the field: how much it holds, and a button to compact it.
+    private func longBar(_ tokens: Int) -> some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(L("Long chat: about \(tokens / 1000)k tokens")).font(Theme.Font.caption).foregroundStyle(Theme.ink).lineLimit(1)
+                if let compactNotice { Text(compactNotice).font(Theme.Font.caption).foregroundStyle(Theme.danger).lineLimit(2) }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Button { compacting = true } label: {
+                Text(L("Compact")).font(Theme.Font.label).foregroundStyle(Theme.onAccent)
+                    .padding(.horizontal, 12).frame(height: 24)
+                    .background(Theme.accent, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .help(L("The agents summarize their conversations, and this chat is cleared."))
+        }
+        .padding(.leading, 12).padding(.trailing, 6).padding(.vertical, 6)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+        .padding(.top, 5)
+        .alert(L("Compact this chat?"), isPresented: $compacting) {
+            Button(L("Compact"), role: .destructive) { compactNotice = chats.compact(id) }
+            Button(L("Cancel"), role: .cancel) {}
+        } message: {
+            Text(L("The agents summarize their conversations, and every message leaves this card. This can't be undone."))
         }
     }
 
@@ -230,88 +245,36 @@ struct ChatView: View {
             Button { replying = nil } label: {
                 Image(systemName: "xmark").font(Theme.Font.label).foregroundStyle(Theme.ink)
                     .frame(width: 24, height: 24)
-                    .background(Theme.surface, in: Circle())
+                    .background(Theme.surfaceDeep, in: Circle())
             }
             .buttonStyle(.plain)
             .help(L("Sends the next message without the quote, to everyone in the chat."))
             .accessibilityLabel(L("Cancel reply"))
         }
         .padding(.leading, 10).padding(.trailing, 6).padding(.vertical, 6)
-        .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+        .padding(.top, 5)
     }
 
-    /// The files going with the next message, each with a button to leave it out.
-    private var chips: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(attached, id: \.self) { path in
-                    let name = (path as NSString).lastPathComponent
-                    HStack(spacing: 6) {
-                        Image(systemName: "doc").font(Theme.Font.caption)
-                        Text(name).font(Theme.Font.caption).lineLimit(1)
-                        Button { withAnimation(.snappy) { attached.removeAll { $0 == path } } } label: {
-                            Image(systemName: "xmark").font(Theme.Font.caption)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(L("Remove \(name)"))
-                    }
-                    .foregroundStyle(Theme.ink)
-                    .padding(.horizontal, 10).frame(height: 26)
-                    .background(Theme.surfaceDeep, in: Capsule())
-                    .help(path)
+    /// Why it couldn't go, or nil. Agents of other worktrees it mentions (`@@`) are connected to those
+    /// it is for, who can then reach them.
+    private func send(_ draft: NSAttributedString, files: [String], now: Bool, to agents: [AgentRecord], in worktree: String) -> String? {
+        let members = agents.map(\.id)
+        let typed = BoardMention.serialize(draft, naming: members).trimmingCharacters(in: .whitespacesAndNewlines)
+        let quoted = replying.map { ChatQuote.split($0.text).body }
+        if let reason = chats.send(quoted.map { ChatQuote.compose(typed, quoting: $0) } ?? typed, files: files, from: id, replyingTo: replying, now: now) {
+            return reason
+        }
+        if let store = chats.agentStore(of: id) {
+            let named = BoardMention.mentions(in: draft).map(\.id).filter(members.contains)
+            for target in store.remoteTargets(of: draft, in: worktree) {
+                for agent in replying.map({ [$0.agent] }) ?? (named.isEmpty ? members : named) {
+                    store.agentLinks?.link(agent, in: store, with: target.id, in: target.store)
                 }
             }
         }
-    }
-
-    private func send(now: Bool = false) {
-        let typed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !typed.isEmpty || !attached.isEmpty else { return }
-        let quoted = replying.map { ChatQuote.split($0.text).body }
-        if let reason = chats.send(quoted.map { ChatQuote.compose(typed, quoting: $0) } ?? typed, files: attached, from: id, replyingTo: replying, now: now) {
-            return notice = reason
-        }
-        draft = ""
-        attached = []
         replying = nil
-        focus += 1
-    }
-
-    private func attach(to agent: UUID) {
-        let panel = NSOpenPanel()
-        panel.allowsMultipleSelection = true
-        panel.canChooseDirectories = false
-        guard panel.runModal() == .OK else { return }
-        add(panel.urls.map(ImageSource.file), for: agent)
-    }
-
-    /// What Command-V attaches: copied files, else a picture when there is no text to paste.
-    static func pasted(from pasteboard: NSPasteboard) -> [ImageSource]? {
-        let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
-        if !urls.isEmpty { return urls.map(ImageSource.file) }
-        if pasteboard.string(forType: .string) != nil { return nil }
-        return ImageSource.read(from: pasteboard).map { [$0] }
-    }
-
-    /// Files go in as their paths on the agent's machine, copied to its host first, shown as chips until sent.
-    private func add(_ sources: [ImageSource], for agent: UUID) {
-        guard let store = chats.agentStore(of: id), !sources.isEmpty else { return }
-        Task {
-            let paths = await store.attachmentPaths(sources, for: agent)
-            withAnimation(.snappy) { attached += paths.filter { !attached.contains($0) } }
-        }
-    }
-}
-
-/// A round button face: filled with the accent when it can act.
-private struct Round: View {
-    let symbol: String
-    let on: Bool
-
-    var body: some View {
-        Image(systemName: symbol).font(Theme.Font.label).foregroundStyle(on ? Theme.onAccent : Theme.ink)
-            .frame(width: 34, height: 34)
-            .background(on ? Theme.accent : Theme.surfaceDeep, in: Circle())
+        return nil
     }
 }
 
@@ -515,7 +478,7 @@ private struct Bubble: View {
 struct MarkdownBlocks: View {
     let text: String
     let mine: Bool
-    /// The group's agents: `@Name` shows as a tag, their mark and name.
+    /// The group's agents: `@Name` shows as a tag, their mark and name, as the elements it mentions do.
     var tags: [ChatTag] = []
     /// The message a reply answers: small, muted and tight.
     var quote = false
@@ -526,9 +489,11 @@ struct MarkdownBlocks: View {
                                      tagFill: mine ? Theme.accentText.opacity(0.35) : Theme.accentSoft,
                                      size: quote ? Theme.Font.captionSize : Theme.Font.readingSize,
                                      codeSize: quote ? Theme.Font.captionSize : Theme.Font.bodySize, compact: quote)
-        ChatMarkup.tagged(Self.linkingFiles(ChatMarkup.attributed(text, style: style)), names: tags.map(\.name), style: style) { name in
-            tags.first { $0.name == name }.flatMap { CardFrame.agentIcon(provider: $0.provider).image(size: 13, scale: scale) }
-                .map { Image(decorative: $0, scale: scale) }
+        let (shown, mentions) = BoardMention.shown(text)
+        ChatMarkup.tagged(Self.linkingFiles(ChatMarkup.attributed(shown, style: style)), names: tags.map(\.name) + mentions.map(\.name), style: style) { name in
+            let icon = tags.first { $0.name == name }.map { CardFrame.agentIcon(provider: $0.provider) }
+                ?? mentions.first { $0.name == name }.map { PickerItem.mention($0).cardIcon }
+            return icon?.image(size: 13, scale: scale).map { Image(decorative: $0, scale: scale) }
         }
         .font(.system(size: style.size))
         .foregroundStyle(mine ? Theme.onAccent : quote ? Theme.inkMuted : Theme.ink)
