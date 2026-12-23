@@ -29,6 +29,7 @@ final class EditingTests: XCTestCase {
             ("request_removePostIt", BoardSay.removePostIt(try id(4))),
             ("request_removeImage", BoardSay.removeImage(try id(6))),
             ("request_disconnect", BoardSay.disconnect(try id(8))),
+            ("request_setTie", BoardSay.setTie(CableTie(id: try id(7), at: CGPoint(x: 640, y: -20)), lines: [try id(8), try id(9)])),
         ]
         for (name, data) in sent { XCTAssertEqual(try object(data), try object(fixture(name)), name) }
     }

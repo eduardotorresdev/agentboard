@@ -71,6 +71,8 @@ struct ImageMarksPage: View {
         .animation(.snappy, value: state.footerOpen)
         .animation(.snappy, value: state.marking)
         .task(id: pictures.count) { pictures.forEach { link.fetch($0.file) } }
+        // Delivered: done here. A failure stays, to be read and tried again.
+        .onChange(of: cover.sent) { _, sent in if sent != nil { dismiss() } }
     }
 
     /// Goes to picture `number`: the marker, on or off, goes along; the zoom starts over.

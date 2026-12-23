@@ -328,6 +328,9 @@ struct GalleryView: View {
                 }
                 .padding(.horizontal, 20)
                 .padding(.vertical, 8)
+                // Beside the pictures it is still the backdrop, which a scroll view would keep clicks from.
+                .containerRelativeFrame(.horizontal, alignment: .leading) { length, _ in length }
+                .background { Color.clear.contentShape(.rect).onTapGesture { model.close() } }
             }
             .onChange(of: index) { _, index in withAnimation(.snappy) { scroller.scrollTo(index, anchor: .center) } }
         }
@@ -407,6 +410,8 @@ struct GalleryView: View {
         .padding(.horizontal, 20)
         .padding(.bottom, 16)
         .animation(.snappy, value: current.marking)
+        // Delivered: done here. A failure stays, to be read and tried again.
+        .onChange(of: cover.sent) { _, sent in if sent != nil { model.close() } }
     }
 }
 

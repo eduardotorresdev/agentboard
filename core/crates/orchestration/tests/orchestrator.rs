@@ -1047,7 +1047,7 @@ fn the_tools_are_listed_with_their_instructions() {
                     image_create image_read image_replace image_resize image_remove image_add video_create video_read video_replace video_resize video_remove browser_open browser_list browser_navigate browser_snapshot \
                     browser_screenshot browser_click browser_type browser_press browser_scroll browser_evaluate browser_console browser_wait simulator_open simulator_list \
                     simulator_snapshot simulator_screenshot simulator_tap simulator_swipe simulator_type simulator_press simulator_wait simulator_forward simulator_app simulator_logs simulator_close mac_build mac_sign mac_build_status mac_build_cancel project_list project_create chat_send chat_read chat_rename \
-                    worktree_set_title host_list worktree_create worktree_remove app_store_upload app_store_submit agent_start agent_close agent_clear agent_compact terminal_open postit_remove browser_close element_remove element_connect element_disconnect \
+                    worktree_set_title host_list worktree_create worktree_remove app_store_upload app_store_submit agent_start agent_close agent_clear agent_compact terminal_open postit_remove browser_close element_remove element_connect element_disconnect tie_lines untie_lines \
                     element_layout board_screenshot element_move group_create group_edit group_remove \
                     decision_guide decision_open decision_echo decision_withdraw host_update";
     assert_eq!(names, expected.split_whitespace().collect::<Vec<_>>());
@@ -1383,6 +1383,56 @@ fn agents_add_and_close_cards() {
     assert!(listed.contains("“Notes” (postit, id: ") && listed.contains("made by: you") && listed.contains("made by: the user"), "{listed}");
     core.call("postit_remove", json!({"postit": "Notes"}), a.id);
     core.call("runner_close", json!({}), a.id);
+}
+
+/// Cable ties: an agent gathers its own lines, never moves another's, and a tie goes with its last line.
+#[test]
+fn an_agent_ties_its_own_lines() {
+    let core = Core::new();
+    let mut board = Board::open(&core);
+    let (a, b) = pair(&core, &board);
+    core.call("postit_create", json!({"text": "Notes"}), a.id);
+    core.call("postit_create", json!({"text": "Plan"}), a.id);
+    core.call("element_connect", json!({"a": "Bob", "b": "Notes"}), a.id);
+    let ties = |x: &str, y: &str| -> Vec<(i64, i64)> {
+        core.ask({
+            let names = [x.to_string(), y.to_string()];
+            move |orchestrator, _| {
+                let id = |name: &str| orchestrator.cards().iter().find(|card| card.name == name).map(|card| card.id).or_else(|| orchestrator.post_its().iter().find(|note| note.name == name).map(|note| note.id)).unwrap();
+                let (x, y) = (id(&names[0]), id(&names[1]));
+                orchestrator.connections().iter().find(|line| line.joins(x, y)).unwrap().ties.iter().map(|tie| (tie.x, tie.y)).collect()
+            }
+        })
+    };
+
+    let (made, failed) = core.call("tie_lines", json!({"to": ["Notes", "Plan"], "x": 700.4, "y": 90}), a.id);
+    assert!(!failed && made.starts_with("The tie at x 700, y 90 holds 2 lines (id: "), "{made}");
+    let id = made.split("id: ").nth(1).unwrap().trim_end_matches(").").to_string();
+    assert_eq!((ties("Ada", "Notes"), ties("Ada", "Plan"), ties("Ada", "Bob")), (vec![(700, 90)], vec![(700, 90)], vec![]));
+    let (listed, _) = core.call("element_layout", json!({}), a.id);
+    assert!(listed.contains(&format!("- id: {id}, x 700, y 90; holds ")) && listed.contains("“Ada” - “Plan”"), "{listed}");
+
+    // Bob's line may join, but then neither agent moves the tie; nor can one tie what isn't its own.
+    assert!(!core.call("tie_lines", json!({"tie": id, "x": 720}), a.id).1);
+    assert!(!core.call("tie_lines", json!({"tie": id, "to": ["Notes"]}), b.id).1);
+    assert_eq!(ties("Bob", "Notes"), [(720, 90)]);
+    assert!(core.call("tie_lines", json!({"tie": id, "x": 0, "y": 0}), a.id).0.contains("lines that aren't yours"));
+    assert!(core.call("tie_lines", json!({"to": ["Plan"], "x": 0, "y": 0}), b.id).0.contains("isn't connected to you"));
+    assert!(core.call("tie_lines", json!({"to": ["Notes"]}), a.id).1 && core.call("tie_lines", json!({"x": 1, "y": 1}), a.id).1);
+
+    // Each releases only its own; the last one out takes the tie with it.
+    assert!(!core.call("untie_lines", json!({"tie": id, "to": ["Plan"]}), a.id).1);
+    assert_eq!((ties("Ada", "Notes").len(), ties("Ada", "Plan").len()), (1, 0));
+    core.call("untie_lines", json!({"tie": id}), a.id);
+    assert_eq!((ties("Ada", "Notes").len(), ties("Bob", "Notes").len()), (0, 1));
+    assert!(core.call("untie_lines", json!({"tie": id}), b.id).0.contains("is gone"));
+    assert!(core.call("untie_lines", json!({"tie": id}), b.id).0.contains("No such cable tie"));
+
+    // From the board: the user ties any line, and every board hears it.
+    let line = core.ask(move |orchestrator, _| orchestrator.connections().iter().find(|line| line.joins(a.id, b.id)).unwrap().id);
+    let tie = connections::CableTie { id: Uuid::new(), x: 5, y: 6 };
+    board.send(BoardRequest::SetTie { tie, lines: vec![line] });
+    board.wait("the tied line", |events| events.iter().any(|event| matches!(event, BoardEvent::Connections(list) if list.value.iter().any(|line| line.ties == [tie]))));
 }
 
 // MARK: Chats

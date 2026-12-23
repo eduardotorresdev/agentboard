@@ -116,16 +116,7 @@ struct EventLogEntry: Codable, Hashable {
     var error: String?
 }
 
-struct Line: Codable, Identifiable, Equatable {
-    let id: UUID
-    let a: UUID
-    let b: UUID
-    /// The card sides the line was drawn between, when it was drawn by hand.
-    var aSide: Side?
-    var bSide: Side?
-
-    func joins(_ x: UUID, _ y: UUID) -> Bool { (a == x && b == y) || (a == y && b == x) }
-}
+typealias Line = Connection
 
 struct PostIt: Codable, Identifiable, Equatable {
     let id: UUID
@@ -537,6 +528,9 @@ enum BoardSay {
     static func connect(_ line: Line) -> Data { json(["connect": ["_0": object(line)]]) }
 
     static func disconnect(_ id: UUID) -> Data { json(["disconnect": ["_0": id.uuidString]]) }
+
+    /// The cable tie holds exactly `lines`; with none it is gone.
+    static func setTie(_ tie: CableTie, lines: [UUID]) -> Data { json(["setTie": ["tie": object(tie), "lines": lines.map(\.uuidString)]]) }
 
     private static func object(_ value: some Encodable) -> [String: Any] {
         (try? JSONEncoder().encode(value)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]

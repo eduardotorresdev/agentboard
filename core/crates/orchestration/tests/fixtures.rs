@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use connections::{Connection, Rect, Side, Size, Uuid};
+use connections::{CableTie, Connection, Rect, Side, Size, Uuid};
 use orchestration::*;
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
@@ -182,8 +182,12 @@ fn chat_message() -> ChatMessage {
     ChatMessage { id: id(5), chat: id(4), agent: id(1), mine: false, text: "Done: “all” tests pass ✅".into(), time: DATE, files: vec![], to: vec![], suggestions: vec!["Ship it".into(), "Wait".into()] }
 }
 
+fn tie() -> CableTie {
+    CableTie { id: id(7), x: 640, y: -20 }
+}
+
 fn lines() -> Vec<Connection> {
-    vec![Connection { id: id(8), a: id(1), b: id(2), a_side: Some(Side::Right), b_side: Some(Side::Left) }, Connection { id: id(9), a: id(1), b: id(4), a_side: None, b_side: None }]
+    vec![Connection { id: id(8), a: id(1), b: id(2), a_side: Some(Side::Right), b_side: Some(Side::Left), ties: vec![] }, Connection { id: id(9), a: id(1), b: id(4), a_side: None, b_side: None, ties: vec![tie()] }]
 }
 
 #[test]
@@ -197,11 +201,12 @@ fn requests_encode_as_swift_does() {
         "intent_worktree.pendingWork", "intent_git.status", "intent_git.pull", "intent_git.commitAndPush", "intent_fs.list", "intent_fs.stat", "intent_fs.read",
         "intent_fs.write", "intent_media.get", "watchRunners", "wantMedia",
         "intent_fs.write_piece", "intent_fs.index", "addEventSource", "updateEventSource", "removeEventSource", "regenerateEventSecret", "setEventRule",
-        "addChat", "updateChat", "removeChat", "sendChat", "clearChat", "importChats",
+        "addChat", "updateChat", "removeChat", "sendChat", "clearChat", "importChats", "setTie",
     ];
     let requests: Vec<BoardRequest> = names.iter().map(|name| round_trip(&format!("request_{name}"))).collect();
     let at = |name: &str| names.iter().position(|each| *each == name).unwrap();
     assert_eq!(requests[at("setSketch")], BoardRequest::SetSketch(only(sketch())));
+    assert_eq!(requests[at("setTie")], BoardRequest::SetTie { tie: tie(), lines: vec![id(8), id(9)] });
     assert_eq!(requests[at("addChat")], BoardRequest::AddChat(only(chat())));
     assert_eq!(requests[at("removeChat")], BoardRequest::RemoveChat(only(id(4))));
     assert_eq!(requests[at("sendChat")], BoardRequest::SendChat { chat: id(4), agent: id(1), text: "run the tests".into(), files: vec!["/tmp/log.txt".into()], group: true, reply_to: Some(id(5)), now: false });

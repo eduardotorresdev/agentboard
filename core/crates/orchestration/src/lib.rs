@@ -58,6 +58,7 @@ mod mac_build_source;
 pub mod network_intents;
 mod sandbox;
 mod sketch;
+mod tie_tools;
 mod transcript_context;
 #[cfg(target_os = "macos")]
 mod video_avfoundation;

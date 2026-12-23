@@ -93,7 +93,7 @@ impl<'a> ToolProvider<Turn<'a>> for RemovalTools {
 }
 
 /// The element of the caller's board that `address` names, or why there isn't exactly one.
-fn on_board(turn: &Turn, address: Option<&Value>, caller: Uuid) -> Result<Element, String> {
+pub(crate) fn on_board(turn: &Turn, address: Option<&Value>, caller: Uuid) -> Result<Element, String> {
     let all = turn.bus.elements_on_board_of(caller, &turn.board);
     let address = address.and_then(Value::as_str).unwrap_or("").trim_matches(is_inline_space);
     let found = find_element(address, &all).ok_or_else(|| format!("Nothing named “{address}” is on your board; list_peers shows what is."))?;

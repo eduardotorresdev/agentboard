@@ -22,7 +22,7 @@ enum BoardPicture {
     static let margin: CGFloat = 40
 
     /// The board in `area` (board points) at `scale` pixels per point.
-    static func image(of elements: [Element], links: [(UUID, UUID)], sketches: [SketchItem], text: [UUID: String] = [:],
+    static func image(of elements: [Element], links: [(a: UUID, b: UUID, ties: [CGPoint])], sketches: [SketchItem], text: [UUID: String] = [:],
                       pictures: (UUID) -> CGImage? = { _ in nil }, area: CGRect, scale: CGFloat) -> CGImage? {
         let width = Int((area.width * scale).rounded()), height = Int((area.height * scale).rounded())
         guard width > 0, height > 0,
@@ -42,12 +42,14 @@ enum BoardPicture {
 
         ctx.setStrokeColor(BoardPalette.rgb(Theme.Hex.faint))
         ctx.setLineWidth(2)
-        for (a, b) in links {
+        for (a, b, ties) in links {
             guard let a = frames[a], let b = frames[b] else { continue }
             ctx.move(to: CGPoint(x: a.midX, y: a.midY))
-            ctx.addLine(to: CGPoint(x: b.midX, y: b.midY))
+            for point in ties + [CGPoint(x: b.midX, y: b.midY)] { ctx.addLine(to: point) }
         }
         ctx.strokePath()
+        ctx.setFillColor(BoardPalette.rgb(Theme.Hex.inkMuted))
+        for point in links.flatMap(\.ties) { ctx.fillEllipse(in: CGRect(x: point.x - 6, y: point.y - 6, width: 12, height: 12)) }
 
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
@@ -109,7 +111,7 @@ enum BoardPicture {
 
 extension AgentStore {
     /// Runs `board_screenshot` for the core, which sends the caller's board: `elements` (id, name,
-    /// kind, x, y, width, height), `links` (pairs of ids), `worktree` and `organization` (whose
+    /// kind, x, y, width, height), `links` (pairs of ids), `linkTies` (per link, the cable ties it passes), `worktree` and `organization` (whose
     /// sketches), and the caller's `rect` and `maxWidth`, or `focus`: the ids of the elements to frame.
     func boardPicture(_ arguments: [String: Any]) -> ToolResult {
         func number(_ value: Any?) -> CGFloat? { (value as? NSNumber).map { CGFloat($0.doubleValue) }.flatMap { $0.isFinite ? $0 : nil } }
@@ -118,9 +120,14 @@ extension AgentStore {
                   let x = number(item["x"]), let y = number(item["y"]), let width = number(item["width"]), let height = number(item["height"]) else { return nil }
             return BoardPicture.Element(id: id, name: item["name"] as? String ?? "", kind: item["kind"] as? String ?? "", frame: CGRect(x: x, y: y, width: width, height: height))
         }
-        let links = (arguments["links"] as? [[String]] ?? []).compactMap { pair -> (UUID, UUID)? in
+        let ties = arguments["linkTies"] as? [[[Any]]] ?? []
+        let links = (arguments["links"] as? [[String]] ?? []).enumerated().compactMap { index, pair -> (a: UUID, b: UUID, ties: [CGPoint])? in
             guard pair.count == 2, let a = UUID(uuidString: pair[0]), let b = UUID(uuidString: pair[1]) else { return nil }
-            return (a, b)
+            let stops = ties.indices.contains(index) ? ties[index] : []
+            return (a, b, stops.compactMap { stop in
+                guard stop.count == 2, let x = number(stop[0]), let y = number(stop[1]) else { return nil }
+                return CGPoint(x: x, y: y)
+            })
         }
         let worktree = arguments["worktree"] as? String
         let organization = (arguments["organization"] as? String).flatMap(UUID.init(uuidString:)) ?? organizationID

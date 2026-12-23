@@ -81,6 +81,15 @@ extension HostLink {
 
     func removeLine(_ id: UUID) { send(BoardSay.disconnect(id)) }
 
+    /// Puts `tie` where it says, holding exactly `held` (none: it goes). Shown at once; the core
+    /// answers with the order each line passes its ties in. `place` is where an element is.
+    func setTie(_ tie: CableTie, lines held: Set<UUID>, place: (UUID) -> CGPoint?) {
+        send(BoardSay.setTie(tie, lines: Array(held)))
+        var lines = lines
+        lines.setTie(tie, lines: held, place: place)
+        if let echoed = try? JSONEncoder().encode(["connections": ["_0": lines]]) { serviced(echoed) }
+    }
+
     private func changeCard(_ id: UUID, _ change: (inout [String: Any]) -> Void) {
         guard var raw = rawCard(id) else { return }
         change(&raw)
