@@ -135,6 +135,30 @@ fn refuses_unavailable_and_empty_messages() {
     assert!(board.received(b).is_empty());
 }
 
+/// A line passes its ties in the order that makes it shortest, whichever end it was drawn from.
+#[test]
+fn a_line_passes_its_ties_on_the_way() {
+    let (left, right) = (Uuid::new(), Uuid::new());
+    let place = |id| if id == left { Some(Point::ZERO) } else { (id == right).then(|| Point::new(1000.0, 0.0)) };
+    let (there, back) = (Connection::new(left, right), Connection::new(right, left));
+    // Two lines between the same elements never share a graph; one graph each.
+    for (line, xs) in [(there, [200, 500, 800]), (back, [800, 500, 200])] {
+        let mut graph = ConnectionGraph::new(vec![line.clone()]);
+        let tie = |x| CableTie { id: Uuid::new(), x, y: 40 };
+        let (first, last) = (tie(200), tie(800));
+        for each in [last, first, tie(500)] {
+            graph.set_tie(each, &[line.id], place);
+        }
+        let order = |graph: &ConnectionGraph| graph.connections()[0].ties.iter().map(|tie| tie.x).collect::<Vec<_>>();
+        assert_eq!(order(&graph), xs);
+        // Moved past the others it changes places; with no line it is gone.
+        graph.set_tie(CableTie { x: 900, ..first }, &[line.id], place);
+        assert_eq!(order(&graph).iter().position(|x| *x == 900), Some(if xs[0] == 200 { 2 } else { 0 }));
+        graph.set_tie(last, &[], place);
+        assert_eq!(graph.connections()[0].ties.len(), 2);
+    }
+}
+
 #[test]
 fn removing_an_element_drops_its_lines() {
     let changes = Arc::new(Mutex::new(Vec::new()));

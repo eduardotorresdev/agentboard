@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::Uuid;
+use crate::{Point, Uuid};
 
 /// A side of a card, where a line may attach. On the wire, its number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -30,6 +30,21 @@ impl TryFrom<u8> for Side {
     }
 }
 
+/// A cable tie: a point of the board that gathers lines, which all pass through it. Each line
+/// carries the ties it passes, so a tie lasts as long as a line it holds. Whole board points.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CableTie {
+    pub id: Uuid,
+    pub x: i64,
+    pub y: i64,
+}
+
+impl CableTie {
+    pub fn point(&self) -> Point {
+        Point::new(self.x as f64, self.y as f64)
+    }
+}
+
 /// A line between two board elements. Undirected: messages travel both ways.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -42,11 +57,14 @@ pub struct Connection {
     pub a_side: Option<Side>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub b_side: Option<Side>,
+    /// The cable ties it passes through, on the way from `a` to `b`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ties: Vec<CableTie>,
 }
 
 impl Connection {
     pub fn new(a: Uuid, b: Uuid) -> Self {
-        Self { id: Uuid::new(), a, b, a_side: None, b_side: None }
+        Self { id: Uuid::new(), a, b, a_side: None, b_side: None, ties: Vec::new() }
     }
 
     pub fn touches(&self, element: Uuid) -> bool {
@@ -66,6 +84,19 @@ impl Connection {
 
     pub fn joins(&self, x: Uuid, y: Uuid) -> bool {
         (self.a == x && self.b == y) || (self.a == y && self.b == x)
+    }
+
+    /// Passes the line through `tie`, between the two stops where that is the shortest detour.
+    /// `place` is where an element is, when it is known.
+    fn pass(&mut self, tie: CableTie, place: impl Fn(Uuid) -> Option<Point>) {
+        let mut stops = vec![place(self.a)];
+        stops.extend(self.ties.iter().map(|tie| Some(tie.point())));
+        stops.push(place(self.b));
+        let leg = |from: Option<Point>, to: Option<Point>| from.zip(to).map_or(0.0, |(from, to)| (to.x - from.x).hypot(to.y - from.y));
+        let at = Some(tie.point());
+        let detour = |index: &usize| leg(stops[*index], at) + leg(at, stops[index + 1]) - leg(stops[*index], stops[index + 1]);
+        let index = (0..=self.ties.len()).min_by(|x, y| detour(x).total_cmp(&detour(y))).unwrap_or(0);
+        self.ties.insert(index, tie);
     }
 }
 
@@ -109,6 +140,18 @@ impl ConnectionGraph {
         }
         self.connections.push(connection);
         true
+    }
+
+    /// Puts `tie` where it says, holding exactly `lines`: it is made, moved, given lines and
+    /// relieved of them this way, and holding none it is gone. The apps show a drag with the same
+    /// rule (Swift's `setTie`).
+    pub fn set_tie(&mut self, tie: CableTie, lines: &[Uuid], place: impl Fn(Uuid) -> Option<Point>) {
+        for connection in &mut self.connections {
+            connection.ties.retain(|other| other.id != tie.id);
+            if lines.contains(&connection.id) {
+                connection.pass(tie, &place);
+            }
+        }
     }
 
     pub fn disconnect(&mut self, id: Uuid) {

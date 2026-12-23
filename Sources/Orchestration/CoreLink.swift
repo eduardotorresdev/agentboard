@@ -258,6 +258,8 @@ extension BoardState {
                 state.connections.append(connection)
             case .disconnect(let id):
                 state.connections.removeAll { $0.id == id }
+            case .setTie(let tie, let lines):
+                state.connections.setTie(tie, lines: Set(lines)) { _ in nil }
             default:
                 break
             }

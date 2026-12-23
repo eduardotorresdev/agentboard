@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use connections::{BoardName, Connection, Message, ToolContent, ToolResult, Uuid};
+use connections::{BoardName, CableTie, Connection, Message, ToolContent, ToolResult, Uuid};
 use runtime::Data;
 
 use crate::attention::AttentionRequest;
@@ -37,6 +37,9 @@ pub enum BoardRequest {
     RemoveCard(Unlabelled<Uuid>),
     Connect(Unlabelled<Connection>),
     Disconnect(Unlabelled<Uuid>),
+    /// Puts a cable tie on the board, or changes it: it holds exactly `lines`, and with none it is
+    /// gone. Every board hears `connections`.
+    SetTie { tie: CableTie, lines: Vec<Uuid> },
     /// Every other element the board has (browsers): lines to any it no longer lists go.
     Elements(Unlabelled<Vec<ElementInfo>>),
     /// Attaches the board to the card's session (status, snapshot, output). A session the core

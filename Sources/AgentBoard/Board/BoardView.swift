@@ -325,13 +325,20 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
     private var links: [UUID: LinkLayer] = [:]
     /// The lines hang as ropes between the handles they were drawn to; `routes` is where each
     /// one is now, for finding the line under the pointer and sending messages along it.
-    private var ropes: [UUID: Rope] = [:]
+    private var ropes: [UUID: Cable] = [:]
     /// Ropes of the lines on other worktrees, as they hung when the board left them.
     /// shortcut: a removed line's rope stays here until the board closes; prune if boards live for days with heavy churn.
-    private var parkedRopes: [UUID: Rope] = [:]
+    private var parkedRopes: [UUID: Cable] = [:]
     private var routes: [UUID: Route] = [:]
     /// The handles picked for lines made without them (by an agent), so their ends stay put.
     private var chosenSides: [UUID: (Side, Side)] = [:]
+    /// Where the lines of this board run, and the cable ties they pass.
+    private var cableLayout = CableLayout([]) { _ in nil }
+    private var tieLayers: [UUID: TieLayer] = [:]
+    /// The lines, or the cable tie, the pointer holds. A press that hasn't moved yet is still a click.
+    private var tieDrag: TieDrag?
+    private var tieDragging = false
+    private var hoveredTie: UUID?
     /// The rope following the pointer while a line is drawn.
     private var previewRope: Rope?
     /// Steps the ropes while any of them swings; paused once they all hang still.
@@ -457,6 +464,8 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
         var edges: ImageResize.Edges = [.right, .bottom]
         /// Where every selected card started, when the moved card is one of them.
         var group: [UUID: CGRect]?
+        /// The cable ties going along with `group`, where they started.
+        var ties: [CableTie] = []
     }
 
     init(store: AgentStore, browsers: BrowserStore, simulators: SimulatorStore, fileTrees: FileTreeStore, chats: ChatStore) {
@@ -1065,9 +1074,39 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
 
     /// The lines of this worktree, between any of its cards.
     private var worktreeConnections: [Connection] {
+        var lines = savedConnections
+        // As they would be let go of now.
+        if tieDragging, let tieDrag {
+            for change in tieDrag.changes(in: lines, snap: tieSnap) { lines.setTie(change.tie, lines: change.lines, place: middle) }
+        }
+        return lines
+    }
+
+    /// The same, as the store has them while the pointer pulls some.
+    private var savedConnections: [Connection] {
         store.connections(in: worktree, elements: Set(browsers.browsers(in: worktree, on: store.host?.id).map(\.id))
             .union(localSimulators.map(\.id)).union(panels.map(\.id)).union(relays.map(\.id))
             .union(eventPorts.keys).union(store.eventSources(in: worktree).map(\.id)))
+    }
+
+    /// Where a line to `id` heads for, to order the ties on its way.
+    private func middle(of id: UUID) -> CGPoint? {
+        (eventPorts[id] ?? frame(of: id)).map { CGPoint(x: $0.midX, y: $0.midY) }
+    }
+
+    /// How near another tie a dragged one joins it.
+    private var tieSnap: CGFloat { CardMetrics.snapDistance / zoom }
+
+    /// What a press at `point` would hold: a cable tie or the lines there, if no card is over them.
+    private func grab(at point: CGPoint) -> TieDrag? {
+        guard item(at: point) == nil else { return nil }
+        return TieDrag(at: point, layout: cableLayout, among: savedConnections, routes: routes, reach: max(6, 6 / zoom))
+    }
+
+    /// Moves the cable tie `id`, if there is one, with the lines it holds.
+    private func moveTie(_ id: UUID, to point: CGPoint, persist: Bool) {
+        let held = store.connections.held(by: id)
+        if !held.isEmpty { store.setTie(CableTie(id: id, at: point), lines: held, persist: persist, place: middle) }
     }
 
     /// The relays of this worktree: linked agents elsewhere.
@@ -1093,11 +1132,13 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
         routes = routes.filter { ids.contains($0.key) }
         stillLinks = stillLinks.filter { ids.contains($0.key) && links[$0.key] != nil }
         if let hoveredLink, !ids.contains(hoveredLink) { self.hoveredLink = nil }
+        cableLayout = CableLayout(connections) { anchors(of: $0, in: frames) }
+        syncTies()
         for connection in connections {
-            guard let (a, b) = anchors(of: connection, in: frames) else { continue }
+            guard let anchors = cableLayout.anchors[connection.id] else { continue }
             // Lines already there when the board opens hang at rest; drawn ones keep their swing.
-            var rope = ropes[connection.id] ?? parkedRopes.removeValue(forKey: connection.id) ?? .resting(from: a, to: b)
-            rope.tie(a, b)
+            var rope = ropes[connection.id] ?? parkedRopes.removeValue(forKey: connection.id) ?? .resting(through: anchors)
+            rope.tie(anchors)
             ropes[connection.id] = rope
             if links[connection.id] == nil {
                 let link = LinkLayer()
@@ -1122,6 +1163,25 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
         if ropes.values.contains(where: { !$0.isSettled }) || previewRope.map({ !$0.isSettled }) == true { startRopes() }
     }
 
+    /// Puts each cable tie's band across its lines.
+    private func syncTies() {
+        let ids = Set(cableLayout.bands.map(\.tie.id))
+        for (id, layer) in tieLayers where !ids.contains(id) {
+            layer.removeFromSuperlayer()
+            tieLayers[id] = nil
+        }
+        if let hoveredTie, !ids.contains(hoveredTie) { self.hoveredTie = nil }
+        for band in cableLayout.bands {
+            let layer = tieLayers[band.tie.id] ?? {
+                let layer = TieLayer()
+                tieLayers[band.tie.id] = layer
+                linksLayer.addSublayer(layer)
+                return layer
+            }()
+            layer.update(band, lit: band.tie.id == hoveredTie || (tieDragging && band.tie.id == tieDrag?.tie.id))
+        }
+    }
+
     /// Where a line meets a card on `side`: that side's handle, leaving straight out of it.
     private static func anchor(_ frame: CGRect, _ side: Side) -> RopeAnchor {
         RopeAnchor(point: CardMetrics.handles(of: frame)[side.rawValue], side: side)
@@ -1131,20 +1191,10 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
     /// them, the closest pair, picked once.
     private func anchors(of connection: Connection, in frames: [UUID: CGRect]) -> (RopeAnchor, RopeAnchor)? {
         guard let a = frames[connection.a], let b = frames[connection.b] else { return nil }
-        if let aSide = connection.aSide, let bSide = connection.bSide { return (Self.anchor(a, aSide), Self.anchor(b, bSide)) }
-        let sides = chosenSides[connection.id] ?? {
-            var best: (Side, Side, CGFloat)?
-            for aSide in connection.aSide.map({ [$0] }) ?? Side.allCases {
-                for bSide in connection.bSide.map({ [$0] }) ?? Side.allCases {
-                    let p = CardMetrics.handles(of: a)[aSide.rawValue], q = CardMetrics.handles(of: b)[bSide.rawValue]
-                    let distance = hypot(q.x - p.x, q.y - p.y)
-                    if distance < best?.2 ?? .infinity { best = (aSide, bSide, distance) }
-                }
-            }
-            let sides = best.map { ($0.0, $0.1) } ?? (.right, .left)
-            chosenSides[connection.id] = sides
-            return sides
-        }()
+        // Picked once so its ends stay put, but along ties it follows them wherever they are dragged.
+        let known = connection.ties == nil ? chosenSides[connection.id] : nil
+        let sides = known ?? connection.sides(CardMetrics.handles(of: a), CardMetrics.handles(of: b))
+        if connection.ties == nil { chosenSides[connection.id] = sides }
         return (Self.anchor(a, sides.0), Self.anchor(b, sides.1))
     }
 
@@ -1159,7 +1209,7 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
             if rope.isSettled, routes[id] != nil, let still = stillLinks[id], still.hovered == hovered, still.scale == linkScale { continue }
             let route = rope.route
             routes[id] = route
-            links[id]?.update(route: route, hovered: hovered, scale: linkScale)
+            links[id]?.update(route: route, middle: rope.middle, hovered: hovered, scale: linkScale)
             stillLinks[id] = rope.isSettled ? (hovered, linkScale) : nil
         }
         linkPreview.contentsScale = linkScale
@@ -1364,6 +1414,13 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
             guard let current = frame(of: id) else { continue }
             animation.move(id, from: current.origin, to: target.origin)
         }
+        let moves = targets.reduce(into: [UUID: CGVector]()) { moves, target in
+            guard let current = frame(of: target.key) else { return }
+            moves[target.key] = CGVector(dx: target.value.midX - current.midX, dy: target.value.midY - current.midY)
+        }
+        for (tie, by) in savedConnections.ties(carriedBy: moves) {
+            animation.move(tie.id, from: tie.point, to: CGPoint(x: tie.point.x + by.dx, y: tie.point.y + by.dy))
+        }
         layoutAnimation = animation
         if layoutLink == nil {
             let link = displayLink(target: self, selector: #selector(stepLayoutAnimation(_:)))
@@ -1387,7 +1444,10 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
         if animation.isSettled { return endLayoutAnimation(atTargets: true) }
         interacted()
         for (id, motion) in animation.motions {
-            guard let current = frame(of: id) else { continue }
+            guard let current = frame(of: id) else {
+                moveTie(id, to: motion.position, persist: false)
+                continue
+            }
             let origin = CGPoint(x: motion.position.x.rounded(), y: motion.position.y.rounded())
             setFrame(CGRect(origin: origin, size: current.size), for: id, persist: false)
         }
@@ -1400,7 +1460,10 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
         layoutAnimation = nil
         layoutLink?.isPaused = true
         for (id, motion) in animation.motions {
-            guard let current = frame(of: id) else { continue }
+            guard let current = frame(of: id) else {
+                moveTie(id, to: atTargets ? motion.target : motion.position, persist: true)
+                continue
+            }
             let origin = atTargets ? motion.target : current.origin
             setFrame(CGRect(origin: origin, size: current.size), for: id, persist: true)
         }
@@ -1660,9 +1723,15 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
             syncLayers()
             return
         }
-        if let id = link(at: location), let connection = worktreeConnections.first(where: { $0.id == id }),
-           showRule(of: connection, at: point) {
-            return
+        // Pulling lines gathers them in a cable tie, pulling a tie moves it. Shift and Option keep
+        // what they do on the empty canvas.
+        if event.modifierFlags.isDisjoint(with: [.shift, .option]), let drag = grab(at: location) {
+            tieDrag = drag
+            focusedID = nil
+            endAddressEditing()
+            endPostItEditing()
+            endCardRename()
+            return syncLayers()
         }
         if let source = eventSource(at: location) {
             endAddressEditing()
@@ -1797,6 +1866,15 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
             sketch.marquee(rect)
             return syncLayers()
         }
+        if tieDrag != nil {
+            tieDrag?.point = world(point)
+            if !tieDragging, let distance = tieDrag?.distance, distance * zoom >= 3 {
+                tieDragging = true
+                hoveredLink = nil
+                NSCursor.closedHand.push()
+            }
+            return syncLayers()
+        }
         if var drag = linkDrag {
             let location = world(point)
             if let snap = snapHandle(near: location, excluding: drag.from) {
@@ -1820,12 +1898,15 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
             return syncLayers()
         }
         if interaction?.kind == .move, interaction?.group == nil, let id = interaction?.id, selection.count > 1, selection.contains(id) {
-            interaction?.group = Dictionary(itemFrames.filter { selection.contains($0.id) }.map { ($0.id, $0.frame) }, uniquingKeysWith: { a, _ in a })
+            let group = Dictionary(itemFrames.filter { selection.contains($0.id) }.map { ($0.id, $0.frame) }, uniquingKeysWith: { a, _ in a })
+            interaction?.group = group
+            interaction?.ties = savedConnections.ties(carriedBy: group.mapValues { _ in .zero }).map(\.tie)
         }
         guard let interaction else { return }
         let dx = (point.x - interaction.start.x) / zoom, dy = (point.y - interaction.start.y) / zoom
         if let group = interaction.group {
             for (id, frame) in CanvasSelection.moved(group, by: CGSize(width: dx, height: dy)) { setFrame(frame, for: id, persist: false) }
+            for tie in interaction.ties { moveTie(tie.id, to: CGPoint(x: tie.point.x + dx, y: tie.point.y + dy), persist: false) }
             return syncLayers()
         }
         var frame = interaction.frame
@@ -1877,6 +1958,18 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
             marquee = nil
             return syncLayers()
         }
+        if let drag = tieDrag {
+            let moved = tieDragging
+            tieDrag = nil
+            tieDragging = false
+            if moved {
+                NSCursor.pop()
+                for change in drag.changes(in: savedConnections, snap: tieSnap) { store.setTie(change.tie, lines: change.lines, place: middle) }
+            } else if let id = link(at: drag.point), let connection = savedConnections.first(where: { $0.id == id }) {
+                _ = showRule(of: connection, at: convert(event.locationInWindow, from: nil))
+            }
+            return syncLayers()
+        }
         if let drag = linkDrag {
             let drawn = previewRope
             linkDrag = nil
@@ -1887,7 +1980,7 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
             let ends = [drag.from, drag.target].compactMap { $0 }
             let joinable = !ends.contains { store.eventChannel($0) != nil || store.eventSource($0) != nil } || ends.contains { record($0) != nil }
             if joinable, let target = drag.target, let connection = store.connect(drag.from, target, sides: (drag.side, drag.targetSide)) {
-                ropes[connection.id] = drawn
+                ropes[connection.id] = drawn.map(Cable.init)
             }
             return syncLayers()
         }
@@ -1899,6 +1992,10 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
         if clicked { frame = interaction.frame }
         for (id, original) in interaction.group ?? [:] where id != interaction.id {
             if let moved = clicked ? original : self.frame(of: id) { setFrame(moved, for: id, persist: true) }
+        }
+        for tie in interaction.ties {
+            let now = clicked ? tie : store.connections.lazy.flatMap { $0.ties ?? [] }.first { $0.id == tie.id }
+            if let now { moveTie(tie.id, to: now.point, persist: true) }
         }
         setFrame(frame, for: interaction.id, persist: true)
         self.interaction = nil
@@ -2007,8 +2104,10 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
             syncLayers()
         }
         // Over a line's knob the line stays hovered, even where the knob overhangs a card.
-        let link = hoveredLink.flatMap { links[$0]?.knobContains(point, zoom: zoom) == true ? $0 : nil } ?? (handle == nil ? self.link(at: point) : nil)
-        guard hovered != hoveredClose || showing != hoveredCard || handle?.index != hoveredHandle || link != hoveredLink else { return }
+        let tie = handle == nil && item(at: point) == nil ? cableLayout.band(at: point, reach: max(6, 6 / zoom))?.tie.id : nil
+        let link = hoveredLink.flatMap { links[$0]?.knobContains(point, zoom: zoom) == true ? $0 : nil } ?? (handle == nil && tie == nil ? self.link(at: point) : nil)
+        guard hovered != hoveredClose || showing != hoveredCard || handle?.index != hoveredHandle || link != hoveredLink || tie != hoveredTie else { return }
+        hoveredTie = tie
         hoveredClose = hovered
         hoveredCard = showing
         hoveredHandle = handle?.index
@@ -2018,7 +2117,8 @@ final class BoardView: NSView, NSTextInputClient, NSTextFieldDelegate {
 
     override func mouseExited(with event: NSEvent) {
         guard hoveredClose != nil || hoveredCard != nil || hoveredLink != nil || hoveredControl != nil || hoveredRunnerControl != nil
-                || hoveredPostIt != nil else { return }
+                || hoveredPostIt != nil || hoveredTie != nil else { return }
+        hoveredTie = nil
         hoveredPostIt = nil
         hoveredControl = nil
         hoveredRunnerControl = nil
@@ -2945,6 +3045,7 @@ extension BoardView {
     override func menu(for event: NSEvent) -> NSMenu? {
         let location = world(convert(event.locationInWindow, from: nil))
         if item(at: location) == image(at: location)?.id, let image = image(at: location) { return groupMenu(for: image) }
+        if let menu = tieMenu(at: location) { return menu }
         guard let record = card(at: location), record.runner == nil else { return super.menu(for: event) }
         let menu = NSMenu()
         let rename = NSMenuItem(title: L("Rename"), action: #selector(renameFromMenu(_:)), keyEquivalent: "")
@@ -2958,6 +3059,34 @@ extension BoardView {
         orchestrator.toolTip = L("Agents connected to it report their finished turns to it instead of to Needs you.")
         menu.addItem(orchestrator)
         return menu
+    }
+
+    /// What a right click on lines or a cable tie offers: tying them there, or letting them go.
+    private func tieMenu(at location: CGPoint) -> NSMenu? {
+        guard let held = grab(at: location) else { return nil }
+        let menu = NSMenu()
+        func add(_ title: String, _ tip: String, _ changes: [(tie: CableTie, lines: Set<UUID>)]) {
+            let item = NSMenuItem(title: title, action: #selector(tieFromMenu(_:)), keyEquivalent: "")
+            item.representedObject = changes
+            item.target = self
+            item.toolTip = tip
+            menu.addItem(item)
+        }
+        let lines = savedConnections
+        if lines.held(by: held.tie.id).isEmpty {
+            add(L("Tie here"), L("Gathers the lines under the pointer with a cable tie. Dragging a line does the same."), [(held.tie, held.lines)])
+            guard let line = lines.first(where: { $0.id == link(at: location) }), let ties = line.ties else { return menu }
+            add(L("Release this line"), L("Takes this line out of every cable tie it passes. It stays connected."),
+                ties.map { ($0, lines.held(by: $0.id).subtracting([line.id])) })
+        } else {
+            add(L("Remove cable tie"), L("Releases the lines it holds. They stay connected."), [(held.tie, [])])
+        }
+        return menu
+    }
+
+    @objc private func tieFromMenu(_ item: NSMenuItem) {
+        for change in item.representedObject as? [(tie: CableTie, lines: Set<UUID>)] ?? [] { store.setTie(change.tie, lines: change.lines, place: middle) }
+        syncLayers()
     }
 
     /// What a right click on an image or video offers: grouping it (with the rest of the selection,
@@ -3594,6 +3723,42 @@ private final class CardLayer: CALayer {
     }
 }
 
+/// A cable tie, in world coordinates: a short band across the lines it holds, its head at one end.
+private final class TieLayer: CALayer {
+    private let head = CALayer()
+    private static let width: CGFloat = 6
+    private static let headSize: CGFloat = 10
+
+    override init() {
+        super.init()
+        // Above the lines, which are added as they are drawn.
+        zPosition = 1
+        cornerRadius = 2
+        cornerCurve = .continuous
+        head.cornerRadius = 3
+        head.cornerCurve = .continuous
+        addSublayer(head)
+        add(CardLayer.spring("transform.scale", from: 0.4, to: 1, stiffness: 420, damping: 24), forKey: "appear")
+    }
+
+    override init(layer: Any) { super.init(layer: layer) }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    func update(_ band: CableLayout.Band, lit: Bool) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        let length = band.span + 12
+        bounds = CGRect(x: 0, y: 0, width: Self.width, height: length)
+        position = band.tie.point
+        setAffineTransform(CGAffineTransform(rotationAngle: atan2(band.direction.dy, band.direction.dx)))
+        head.frame = CGRect(x: (Self.width - Self.headSize) / 2, y: -Self.headSize / 2, width: Self.headSize, height: Self.headSize)
+        let color = BoardPalette.rgb(lit ? Theme.Hex.accentText : Theme.Hex.inkMuted)
+        backgroundColor = color
+        head.backgroundColor = color
+    }
+}
+
 /// One line between two cards, in world coordinates: the rope as a smooth curve, a dot where it
 /// meets each card, and, while hovered, a knob in the middle that removes it.
 private final class LinkLayer: CALayer {
@@ -3629,7 +3794,7 @@ private final class LinkLayer: CALayer {
     override init(layer: Any) { super.init(layer: layer) }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
-    func update(route: Route, hovered: Bool, scale: CGFloat) {
+    func update(route: Route, middle: CGPoint, hovered: Bool, scale: CGFloat) {
         for layer in [line, ends, knobGlyph] { layer.contentsScale = scale }
         if route != self.route {
             self.route = route
@@ -3639,7 +3804,7 @@ private final class LinkLayer: CALayer {
                 ends.addEllipse(in: CGRect(x: point.x - 3.5, y: point.y - 3.5, width: 7, height: 7))
             }
             self.ends.path = ends
-            knob.position = route.point(at: 0.5)
+            knob.position = middle
         }
         line.strokeColor = BoardPalette.rgb(hovered ? Theme.Hex.inkMuted : Theme.Hex.faint)
         line.lineWidth = hovered ? 2 : 1.5

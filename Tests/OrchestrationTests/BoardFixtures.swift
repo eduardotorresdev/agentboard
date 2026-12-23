@@ -102,8 +102,9 @@ struct BoardFixtures {
         return source
     }
     private static var lines: [Connection] {
-        [Connection(id: ids[7], a: ids[0], b: ids[1], aSide: .right, bSide: .left), Connection(id: ids[8], a: ids[0], b: ids[3])]
+        [Connection(id: ids[7], a: ids[0], b: ids[1], aSide: .right, bSide: .left), Connection(id: ids[8], a: ids[0], b: ids[3], ties: [tie])]
     }
+    private static var tie: CableTie { CableTie(id: ids[6], at: CGPoint(x: 640, y: -20)) }
     private static var attention: [AttentionRequest] {
         let questions = [
             AgentQuestion(question: "Which layout?", header: "Layout",
@@ -163,6 +164,7 @@ struct BoardFixtures {
             ("updateCard", .updateCard(Self.runner)),
             ("removeCard", .removeCard(ids[0])),
             ("connect", .connect(Self.lines[0])),
+            ("setTie", .setTie(tie: Self.tie, lines: [ids[7], ids[8]])),
             ("disconnect", .disconnect(ids[7])),
             ("elements", .elements([element, bare])),
             ("open", .open(id: ids[0], cols: 120, rows: 40, start: true)),

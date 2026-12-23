@@ -125,6 +125,9 @@ final class CardDatabase {
         if try !columns(of: "connections").contains("a_side") {
             try execute("ALTER TABLE connections ADD COLUMN a_side INTEGER; ALTER TABLE connections ADD COLUMN b_side INTEGER")
         }
+        if try !columns(of: "connections").contains("ties") {
+            try execute("ALTER TABLE connections ADD COLUMN ties TEXT")
+        }
     }
 
     deinit { sqlite3_close(db) }
@@ -521,7 +524,7 @@ final class CardDatabase {
 
     /// Lines between cards, in the order they were drawn.
     func connections() throws -> [Connection] {
-        let stmt = try prepare("SELECT id, a, b, a_side, b_side FROM connections ORDER BY rowid")
+        let stmt = try prepare("SELECT id, a, b, a_side, b_side, ties FROM connections ORDER BY rowid")
         defer { sqlite3_finalize(stmt) }
         func side(_ column: Int32) -> Side? {
             sqlite3_column_type(stmt, column) == SQLITE_NULL ? nil : Side(rawValue: Int(sqlite3_column_int(stmt, column)))
@@ -530,7 +533,8 @@ final class CardDatabase {
         while sqlite3_step(stmt) == SQLITE_ROW {
             let ids = (0..<3).map { UUID(uuidString: String(cString: sqlite3_column_text(stmt, $0))) }
             guard let id = ids[0], let a = ids[1], let b = ids[2] else { continue }
-            result.append(Connection(id: id, a: a, b: b, aSide: side(3), bSide: side(4)))
+            let ties = sqlite3_column_text(stmt, 5).flatMap { try? JSONDecoder().decode([CableTie].self, from: Data(String(cString: $0).utf8)) }
+            result.append(Connection(id: id, a: a, b: b, aSide: side(3), bSide: side(4), ties: ties))
         }
         return result
     }
@@ -540,7 +544,7 @@ final class CardDatabase {
         try execute("BEGIN IMMEDIATE")
         do {
             try execute("DELETE FROM connections")
-            let stmt = try prepare("INSERT INTO connections (id, a, b, a_side, b_side) VALUES (?, ?, ?, ?, ?)")
+            let stmt = try prepare("INSERT INTO connections (id, a, b, a_side, b_side, ties) VALUES (?, ?, ?, ?, ?, ?)")
             defer { sqlite3_finalize(stmt) }
             for connection in connections {
                 sqlite3_reset(stmt)
@@ -550,6 +554,7 @@ final class CardDatabase {
                 for (column, side) in [(Int32(4), connection.aSide), (5, connection.bSide)] {
                     if let side { sqlite3_bind_int(stmt, column, Int32(side.rawValue)) } else { sqlite3_bind_null(stmt, column) }
                 }
+                if let ties = connection.ties { bind(stmt, 6, String(decoding: try JSONEncoder().encode(ties), as: UTF8.self)) } else { sqlite3_bind_null(stmt, 6) }
                 guard sqlite3_step(stmt) == SQLITE_DONE else { throw error() }
             }
             try execute("COMMIT")

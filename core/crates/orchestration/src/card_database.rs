@@ -152,6 +152,8 @@ impl CardDatabase {
         database.add_columns("agents", "orchestrates", "ALTER TABLE agents ADD COLUMN orchestrates INTEGER")?;
         database.add_columns("agents", "conversation", "ALTER TABLE agents ADD COLUMN conversation TEXT")?;
         database.add_columns("connections", "a_side", "ALTER TABLE connections ADD COLUMN a_side INTEGER; ALTER TABLE connections ADD COLUMN b_side INTEGER")?;
+        // The cable ties a line passes through, as JSON.
+        database.add_columns("connections", "ties", "ALTER TABLE connections ADD COLUMN ties TEXT")?;
         Ok(database)
     }
 
@@ -487,7 +489,10 @@ impl CardDatabase {
     /// Lines between cards, in the order they were drawn.
     pub fn connections(&self) -> Result<Vec<Connection>> {
         let side = |row: &Row, column| real(row, column).and_then(|side| Side::try_from(side as u8).ok().filter(|_| (0.0..4.0).contains(&side)));
-        self.rows("SELECT id, a, b, a_side, b_side FROM connections ORDER BY rowid", |row| Some(Connection { id: uuid(row, 0)?, a: uuid(row, 1)?, b: uuid(row, 2)?, a_side: side(row, 3), b_side: side(row, 4) }))
+        let ties = |row: &Row| text(row, 5).and_then(|ties| serde_json::from_str(&ties).ok()).unwrap_or_default();
+        self.rows("SELECT id, a, b, a_side, b_side, ties FROM connections ORDER BY rowid", |row| {
+            Some(Connection { id: uuid(row, 0)?, a: uuid(row, 1)?, b: uuid(row, 2)?, a_side: side(row, 3), b_side: side(row, 4), ties: ties(row) })
+        })
     }
 
     /// Replaces the stored lines with `connections`, keeping their order.
@@ -495,9 +500,10 @@ impl CardDatabase {
         let transaction = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         transaction.execute("DELETE FROM connections", [])?;
         {
-            let mut insert = transaction.prepare("INSERT INTO connections (id, a, b, a_side, b_side) VALUES (?, ?, ?, ?, ?)")?;
+            let mut insert = transaction.prepare("INSERT INTO connections (id, a, b, a_side, b_side, ties) VALUES (?, ?, ?, ?, ?, ?)")?;
             for connection in connections {
-                insert.execute(params![connection.id.to_string(), connection.a.to_string(), connection.b.to_string(), connection.a_side.map(|side| side as u8), connection.b_side.map(|side| side as u8)])?;
+                let ties = (!connection.ties.is_empty()).then(|| serde_json::to_string(&connection.ties).unwrap_or_default());
+                insert.execute(params![connection.id.to_string(), connection.a.to_string(), connection.b.to_string(), connection.a_side.map(|side| side as u8), connection.b_side.map(|side| side as u8), ties])?;
             }
         }
         // Dropped without this (an insert failed), it rolls back.

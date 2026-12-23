@@ -3,7 +3,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{find_element, is_inline_space, Connection, ConnectionGraph, Side, Uuid};
+use crate::{find_element, is_inline_space, CableTie, Connection, ConnectionGraph, Point, Side, Uuid};
 
 /// What sort of element sits at the end of a line. Open-ended: each element family adds its own.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -155,7 +155,7 @@ impl MessageBus {
         &self.graph
     }
 
-    /// Every change adds or drops lines, so a changed count is a changed graph.
+    /// Changes that add or drop lines: a changed count is a changed graph.
     fn change<R>(&mut self, change: impl FnOnce(&mut ConnectionGraph) -> R) -> R {
         let before = self.graph.connections().len();
         let result = change(&mut self.graph);
@@ -174,6 +174,17 @@ impl MessageBus {
     /// Adds a line drawn elsewhere, keeping its id.
     pub fn add(&mut self, connection: Connection) -> bool {
         self.change(|graph| graph.add(connection))
+    }
+
+    /// See `ConnectionGraph::set_tie`.
+    pub fn set_tie(&mut self, tie: CableTie, lines: &[Uuid], place: impl Fn(Uuid) -> Option<Point>) {
+        let before = self.graph.clone();
+        self.graph.set_tie(tie, lines, place);
+        if self.graph != before {
+            if let Some(changed) = &mut self.on_graph_change {
+                changed(&self.graph);
+            }
+        }
     }
 
     pub fn disconnect(&mut self, id: Uuid) {

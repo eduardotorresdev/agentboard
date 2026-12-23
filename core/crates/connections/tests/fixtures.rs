@@ -29,7 +29,7 @@ fn id(digit: u8) -> Uuid {
 fn wire_types_encode_as_swift_does() {
     assert_eq!(round_trip::<Vec<Side>>("sides"), Side::ALL);
     let drawn: Connection = round_trip("connection");
-    assert_eq!(drawn, Connection { id: id(1), a: id(2), b: id(3), a_side: Some(Side::Right), b_side: Some(Side::Top) });
+    assert_eq!(drawn, Connection { id: id(1), a: id(2), b: id(3), a_side: Some(Side::Right), b_side: Some(Side::Top), ties: vec![] });
     let routed: Connection = round_trip("connection_without_sides");
     assert_eq!((routed.a_side, routed.b_side), (None, None));
     assert_eq!(round_trip::<Vec<Connection>>("connections").len(), 3);

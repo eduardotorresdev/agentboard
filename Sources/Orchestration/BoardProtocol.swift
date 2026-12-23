@@ -15,6 +15,9 @@ public enum BoardRequest: Codable, Sendable {
     case removeCard(UUID)
     case connect(Connection)
     case disconnect(UUID)
+    /// Puts a cable tie on the board, or changes it: it holds exactly `lines`, and with none it is
+    /// gone. Every board hears `connections`.
+    case setTie(tie: CableTie, lines: [UUID])
     /// Every other element the board has (browsers): lines to any it no longer lists go.
     case elements([ElementInfo])
     /// Attaches the board to the card's session (status, snapshot, output). A session the core

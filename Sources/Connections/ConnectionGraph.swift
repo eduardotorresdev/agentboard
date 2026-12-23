@@ -13,13 +13,16 @@ public struct Connection: Identifiable, Hashable, Sendable, Codable {
     /// The sides the user drew the line from and to; nil lets the router pick.
     public let aSide: Side?
     public let bSide: Side?
+    /// The cable ties it passes through, on the way from `a` to `b`; nil when there are none.
+    public internal(set) var ties: [CableTie]?
 
-    public init(id: UUID = UUID(), a: UUID, b: UUID, aSide: Side? = nil, bSide: Side? = nil) {
+    public init(id: UUID = UUID(), a: UUID, b: UUID, aSide: Side? = nil, bSide: Side? = nil, ties: [CableTie]? = nil) {
         self.id = id
         self.a = a
         self.b = b
         self.aSide = aSide
         self.bSide = bSide
+        self.ties = ties
     }
 
     public func touches(_ element: UUID) -> Bool { a == element || b == element }

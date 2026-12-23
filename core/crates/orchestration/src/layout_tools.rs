@@ -1,10 +1,11 @@
 use serde_json::{json, Map, Value};
 
-use connections::{find_element, find_element_by, Element, Point, Rect, Reply, Size, ToolDefinition, ToolProvider, ToolResult, Uuid};
+use connections::{find_element, find_element_by, Element, Elements, Point, Rect, Reply, Size, ToolDefinition, ToolProvider, ToolResult, Uuid};
 
 use crate::image_card::ImageRecord;
 use crate::image_group::{Direction, ImageGroup};
 use crate::orchestrator::{is_inline_space, Turn};
+use crate::tie_tools::cable_ties;
 
 /// `element_layout`, `board_screenshot`, `element_move` and the `group_` tools: an agent sees where
 /// everything on its board sits and how big it is, sees the board as a picture, moves and resizes it, and keeps images and videos in
@@ -72,6 +73,15 @@ fn listing(turn: &Turn, caller: Uuid) -> String {
         lines.push("Nothing on your board has a place yet.".to_string());
     }
     lines.insert(0, "Elements (board points; x grows right, y grows down):".to_string());
+    let ties = cable_ties(turn, caller);
+    if !ties.is_empty() {
+        lines.push("Cable ties (points that gather lines; only a tie whose lines all end at you is yours to move):".to_string());
+    }
+    for (tie, held) in ties {
+        let name = |id| turn.board.element(id).map(|element| element.name).unwrap_or_default();
+        let held = held.iter().map(|line| format!("“{}” - “{}”", name(line.a), name(line.b))).collect::<Vec<_>>().join(", ");
+        lines.push(format!("- id: {}, x {}, y {}; holds {held}", tie.id, tie.x, tie.y));
+    }
     let groups = turn.image_groups_on_board_of(caller);
     if !groups.is_empty() {
         lines.push("Groups:".to_string());
@@ -106,10 +116,14 @@ fn screenshot(turn: &mut Turn, arguments: &Map<String, Value>, caller: Uuid, rep
             Some(json!({"id": element.id.to_string(), "name": element.name, "kind": element.kind.0, "x": frame.min_x(), "y": frame.min_y(), "width": frame.width(), "height": frame.height()}))
         })
         .collect();
-    let links: Vec<Value> = turn.bus.graph().connections().iter().filter(|line| ids.contains(&line.a) && ids.contains(&line.b)).map(|line| json!([line.a.to_string(), line.b.to_string()])).collect();
+    let lines: Vec<_> = turn.bus.graph().connections().iter().filter(|line| ids.contains(&line.a) && ids.contains(&line.b)).collect();
+    let links: Vec<Value> = lines.iter().map(|line| json!([line.a.to_string(), line.b.to_string()])).collect();
+    // Apart from `links`, whose pairs older boards read as they are.
+    let link_ties: Vec<Value> = lines.iter().map(|line| line.ties.iter().map(|tie| json!([tie.x, tie.y])).collect()).collect();
     let mut relayed = Map::new();
     relayed.insert("elements".into(), Value::Array(elements));
     relayed.insert("links".into(), Value::Array(links));
+    relayed.insert("linkTies".into(), Value::Array(link_ties));
     if let Some(card) = turn.record(caller) {
         relayed.insert("worktree".into(), json!(card.worktree));
         relayed.insert("organization".into(), json!(card.organization_id().to_string()));
@@ -188,7 +202,7 @@ impl<'a> ToolProvider<Turn<'a>> for LayoutTools {
     fn instructions(&self, _turn: &mut Turn<'a>, _caller: Uuid) -> Option<String> {
         Some(
             "element_layout lists every element of your board with its place and size (board points; x grows right, y grows \
-             down) and the organizational groups; board_screenshot shows it as a picture. element_move moves an element, resizes it, or both. Groups keep images and \
+             down), the cable ties and the organizational groups; board_screenshot shows it as a picture. element_move moves an element, resizes it, or both. Groups keep images and \
              videos, nothing else, in one column (vertical) or one row (horizontal), snapped to the group's grid on a light \
              panel of a palette color: group_create makes one, group_edit changes its direction, color or members, \
              group_remove dissolves it and leaves its pictures in place. Moving or resizing a grouped picture moves or \
@@ -206,7 +220,7 @@ impl<'a> ToolProvider<Turn<'a>> for LayoutTools {
         vec![
             ToolDefinition::new(
                 "element_layout",
-                "Lists every element of your board with its top left corner (x, y), width and height in board points (x grows right, y grows down), and the organizational groups with their members.",
+                "Lists every element of your board with its top left corner (x, y), width and height in board points (x grows right, y grows down), the cable ties with the lines they hold, and the organizational groups with their members.",
             ),
             tool(
                 "board_screenshot",

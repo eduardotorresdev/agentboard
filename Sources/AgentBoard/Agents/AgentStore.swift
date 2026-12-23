@@ -825,6 +825,13 @@ final class AgentStore {
         onConnectionsChange?(old)
     }
 
+    /// Puts `tie` where it says, holding exactly `lines` (none: it goes). `place` is where an element
+    /// is; the core settles the order a line passes its ties in. Not `persist`ed while it moves.
+    func setTie(_ tie: CableTie, lines: Set<UUID>, persist: Bool = true, place: (UUID) -> CGPoint?) {
+        connections.setTie(tie, lines: lines, place: place)
+        if persist { send(.setTie(tie: tie, lines: Array(lines))) }
+    }
+
     /// Lines touching an element the board removed (a browser) go with it.
     func dropConnections(touching id: UUID) {
         connections.removeAll { $0.touches(id) }

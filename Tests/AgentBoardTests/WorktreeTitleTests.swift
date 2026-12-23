@@ -315,16 +315,8 @@ private func waitUntil(_ condition: () -> Bool) async throws {
     _ = isolatedGitConfig
     try Git.createRepository(at: repository)
     let main = try #require(Git.headCommit(in: repository.path))
-    let elsewhere = Process()
-    elsewhere.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-    elsewhere.arguments = ["-C", repository.path, "checkout", "-q", "-b", "side"]
-    try elsewhere.run()
-    elsewhere.waitUntilExit()
-    let commit = Process()
-    commit.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-    commit.arguments = ["-C", repository.path, "commit", "-q", "--allow-empty", "-m", "side"]
-    try commit.run()
-    commit.waitUntilExit()
+    _ = try Git.run(["-C", repository.path, "checkout", "-q", "-b", "side"])
+    _ = try Git.run(["-C", repository.path, "commit", "-q", "--allow-empty", "-m", "side"])
     #expect(Git.headCommit(in: repository.path) != main)
     #expect(Git.worktreeStart(for: "fresh", in: repository.path) == .newBranch(from: "main"))
     let made = try Git.createWorktree(branch: "fresh", in: repository.path)

@@ -1042,3 +1042,9 @@
 "Open the workspace first." = "Abra o workspace primeiro.";
 "The workspace didn't open on the destination. Its board is kept there as a template." = "O workspace não abriu no destino. O board dele ficou guardado lá como template.";
 "Couldn't carry the conversation of %@. Those agents start fresh." = "Não foi possível levar a conversa de %@. Esses agentes começam do zero.";
+"Tie here" = "Amarrar aqui";
+"Gathers the lines under the pointer with a cable tie. Dragging a line does the same." = "Junta as linhas sob o cursor com um enforca-gato. Arrastar uma linha faz o mesmo.";
+"Release this line" = "Soltar esta linha";
+"Takes this line out of every cable tie it passes. It stays connected." = "Tira esta linha de todos os enforca-gatos por onde passa. Ela continua conectada.";
+"Remove cable tie" = "Remover enforca-gato";
+"Releases the lines it holds. They stay connected." = "Solta as linhas que ele segura. Elas continuam conectadas.";

@@ -63,6 +63,9 @@ struct CanvasView: View {
     /// The element a new line starts from, while the user picks the other end.
     @State private var connecting: UUID?
     @State private var unlinking: Line?
+    /// The lines, or the cable tie, a held finger carries.
+    @State private var tieDrag: TieDrag?
+    @State private var untying: CableTie?
 
     /// Tap bands and message pulses over the lines; apart from `body` so it type-checks in time.
     @ViewBuilder private func lineTargets(_ hung: [(line: Line, points: [CGPoint])], scale: CGFloat) -> some View {
@@ -80,6 +83,48 @@ struct CanvasView: View {
                     PulseTrail(points: hit.line.a == pulse.from ? hit.points : hit.points.reversed())
                 }
             }
+    }
+
+    /// The lines between this board's elements, as they would be if the finger let go now.
+    private func boardLines(_ frames: (UUID) -> CGRect?, scale: CGFloat) -> [Line] {
+        var lines = link.lines.filter { frames($0.a) != nil && frames($0.b) != nil }
+        if let tieDrag, tieDrag.distance * scale >= 8 {
+            for change in tieDrag.changes(in: lines, snap: 20 / scale) { lines.setTie(change.tie, lines: change.lines) { frames($0).map(Self.middle) } }
+        }
+        return lines
+    }
+
+    /// The cable ties, and the lines as drawn on the laid out board.
+    private func hang(_ frames: (UUID) -> CGRect?, board: CGRect, scale: CGFloat) -> ([CableLayout.Band], Ropes.Hung) {
+        let (layout, lines) = Ropes.hang(boardLines(frames, scale: scale), frames: frames, moving: tieDrag != nil)
+        var hung: Ropes.Hung = []
+        for (line, points) in lines { hung.append((line, points.map { (point: CGPoint) in CGPoint(x: point.x - board.minX, y: point.y - board.minY) })) }
+        return (layout.bands, hung)
+    }
+
+    private static func middle(_ frame: CGRect) -> CGPoint { CGPoint(x: frame.midX, y: frame.midY) }
+
+    /// The cable ties across the lines they hold: held, one moves; tapped, it asks to go.
+    @ViewBuilder private func tieMarks(_ bands: [CableLayout.Band], board: CGRect, scale: CGFloat) -> some View {
+        ForEach(bands, id: \.tie.id) { band in
+            let lit: Bool = tieDrag?.tie.id == band.tie.id
+            let side: CGFloat = max(28 / scale, band.span + 12)
+            Color.clear
+                .frame(width: side, height: side)
+                .overlay {
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .frame(width: 6, height: band.span + 12)
+                        .overlay(alignment: .top) { RoundedRectangle(cornerRadius: 3, style: .continuous).frame(width: 10, height: 10).offset(y: -5) }
+                        .foregroundStyle(lit ? Theme.accentText : Theme.inkMuted)
+                        .rotationEffect(.radians(atan2(band.direction.dy, band.direction.dx)))
+                }
+                .contentShape(Rectangle())
+                .onTapGesture { if connecting == nil { untying = band.tie } }
+                .offset(x: band.tie.point.x - board.minX - side / 2, y: band.tie.point.y - board.minY - side / 2)
+                .accessibilityElement()
+                .accessibilityLabel("Cable tie, \(band.count) line\(band.count == 1 ? "" : "s")")
+                .accessibilityAction(named: "Remove") { untying = band.tie }
+        }
     }
 
     private static func band(_ points: [CGPoint], width: CGFloat) -> Path {
@@ -109,10 +154,7 @@ struct CanvasView: View {
                     .allowsHitTesting(false)
             }
             groupPanels(media: media, current: current, place: place)
-            let hung = link.lines.compactMap { line -> (line: Line, points: [CGPoint])? in
-                guard let a = frameOf(line.a), let b = frameOf(line.b) else { return nil }
-                return (line, Ropes.points(line, place(a), place(b)))
-            }
+            let (bands, hung) = hang(frameOf, board: board, scale: scale)
             let ropes = hung.map(\.points)
             // As the Mac's lines: faint, dashed, a dot where each meets its card. Board
             // points: they thicken with zoom.
@@ -127,6 +169,7 @@ struct CanvasView: View {
             }
             .fill(Theme.faint)
             lineTargets(hung, scale: scale)
+            tieMarks(bands, board: board, scale: scale)
             ForEach(notes) { note in
                 held(PostItView(note: note), note.id, at: place(current(note.id, note.frame)))
                     .onTapGesture { tap(note.id, otherwise: { edit(note) }) }
@@ -198,7 +241,17 @@ struct CanvasView: View {
         for c in cards { layers.append((id: c.id, frame: c.frame, movable: true)) }
         guard connecting == nil else { return false }
         let hit = layers.last { (layer: (id: UUID, frame: CGRect, movable: Bool)) -> Bool in layer.frame.contains(at) }
-        guard let top = hit else { return false }
+        guard let top = hit else {
+            // No element there: the lines, or the cable tie, under the finger.
+            let placed: [UUID: CGRect] = Dictionary(layers.map { ($0.id, $0.frame) }, uniquingKeysWith: { _, last in last })
+            let frames: (UUID) -> CGRect? = { id in placed[id] }
+            let lines = boardLines(frames, scale: scale)
+            let (layout, hung) = Ropes.hang(lines, frames: frames)
+            var routes: [UUID: Connections.Route] = [:]
+            for (line, points) in hung { routes[line.id] = Connections.Route(points: points) }
+            tieDrag = TieDrag(at: at, layout: layout, among: lines, routes: routes, reach: 14 / scale)
+            return tieDrag != nil
+        }
         let grab = CGPoint(x: at.x - top.frame.minX, y: at.y - top.frame.minY)
         lifted = (top.id, grab, top.frame)
         if top.movable { dragging = (top.id, top.frame) }
@@ -238,6 +291,7 @@ struct CanvasView: View {
             let h: CGFloat = focus.midY * next - size.height / 2 - newOrigin.y
             offset = CGSize(width: w, height: h)
         }
+        if let held, tieDrag != nil { tieDrag?.point = CGPoint(x: (held.x + newOrigin.x) / next, y: (held.y + newOrigin.y) / next) }
         if let held, let lifted, var moved = dragging?.frame {
             let mx: CGFloat = (held.x + newOrigin.x) / next - lifted.grab.x
             let my: CGFloat = (held.y + newOrigin.y) / next - lifted.grab.y
@@ -267,6 +321,7 @@ struct CanvasView: View {
             lift: { point in liftAt(point, origin: origin, scale: scale, cards: cards, notes: notes, media: media, streamed: streamed) },
             move: { previous, current, held in navigate(previous, current, held, fit: fit, focus: focus, size: size) },
             end: {
+                letGoOfTie(cards: cards, notes: notes, media: media, streamed: streamed, scale: zoom == 0 ? fit : zoom)
                 if let dragging, let lifted {
                     // Let go where it was lifted: its actions, as the Mac's right click.
                     let dx: CGFloat = dragging.frame.minX - lifted.from.minX
@@ -282,6 +337,20 @@ struct CanvasView: View {
                 // Glyphs are drawn again for the new size once the fingers lift, never during it.
                 if zoom != 0 { rasterZoom = zoom }
             }))
+    }
+
+    /// Saves what the held finger did to lines or a cable tie; a tie let go in place asks to go.
+    private func letGoOfTie(cards: [Card], notes: [PostIt], media: [Media], streamed: [Element], scale: CGFloat) {
+        guard let drag = tieDrag else { return }
+        tieDrag = nil
+        let frames: [UUID: CGRect] = Dictionary(cards.map { ($0.id, $0.frame) } + notes.map { ($0.id, $0.frame) } + media.map { ($0.id, $0.frame) }
+            + streamed.map { ($0.id, $0.frame) }, uniquingKeysWith: { a, _ in a })
+        let lines = link.lines.filter { frames[$0.a] != nil && frames[$0.b] != nil }
+        if drag.distance * scale >= 8 {
+            for change in drag.changes(in: lines, snap: 20 / scale) { link.setTie(change.tie, lines: change.lines) { frames[$0].map(Self.middle) } }
+        } else if !lines.held(by: drag.tie.id).isEmpty {
+            untying = drag.tie
+        }
     }
 
     /// One finger's touch while drawing, from screen points to board points.
@@ -469,7 +538,7 @@ struct CanvasView: View {
             .contentShape(Rectangle())
             .modifier(Touching(canvas: self, board: board, fitted: fitted, origin: origin, scale: scale, fit: fit, focus: focus, size: geometry.size, context: context,
                                cards: cards, notes: notes, media: media, streamed: streamed))
-            .sensoryFeedback(.impact(weight: .medium), trigger: lifted?.id) { _, now in now != nil }
+            .sensoryFeedback(.impact(weight: .medium), trigger: lifted?.id ?? tieDrag?.tie.id) { _, now in now != nil }
             .onAppear { if rasterZoom == nil { rasterZoom = scale } }
             .overlay {
                 if cards.isEmpty, others.isEmpty {
@@ -605,10 +674,21 @@ struct CanvasView: View {
         }
         .alert("Disconnect \(unlinking.map { link.elementName($0.a) } ?? "") and \(unlinking.map { link.elementName($0.b) } ?? "")?",
                isPresented: Binding(get: { unlinking != nil }, set: { if !$0 { unlinking = nil } })) {
+            if let line = unlinking, let ties = line.ties {
+                Button("Release from cable ties") {
+                    for tie in ties { link.setTie(tie, lines: link.lines.held(by: tie.id).subtracting([line.id])) { _ in nil } }
+                }
+            }
             Button("Disconnect", role: .destructive) { if let unlinking { link.removeLine(unlinking.id) } }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("They stop reaching each other along this line.")
+        }
+        .alert("Remove the cable tie?", isPresented: Binding(get: { untying != nil }, set: { if !$0 { untying = nil } })) {
+            Button("Remove", role: .destructive) { if let untying { link.setTie(untying, lines: []) { _ in nil } } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The lines it holds stay connected.")
         }
         .alert("New post-it", isPresented: $addingPostIt) {
             TextField("Text", text: $draft)
@@ -896,17 +976,26 @@ struct AgentIcon: View {
 struct PostItView: View {
     let note: PostIt
 
-    /// As the Mac's post-it card: a solid title bar, the text in the board's hand at board size,
-    /// cut off at its edges.
+    /// As the Mac's post-it card: a solid title bar, the text in the board's hand at board size;
+    /// what doesn't fit the card scrolls.
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             CardHeader(name: note.name) { Image(systemName: "note.text").font(Theme.Font.label).foregroundStyle(Theme.inkMuted) }
-            PostItText(markdown: note.text)
-                .padding(EdgeInsets(top: 4, leading: 16, bottom: 16, trailing: 16))
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .background(Theme.surface)
+            // Only a text that needs it gets a scroll view, which draws softer when zoomed in.
+            ViewThatFits(in: .vertical) {
+                content
+                ScrollView { content }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(Theme.surface)
         }
         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+    }
+
+    private var content: some View {
+        PostItText(markdown: note.text)
+            .padding(EdgeInsets(top: 4, leading: 16, bottom: 16, trailing: 16))
+            .frame(maxWidth: .infinity, alignment: .topLeading)
     }
 }
 
@@ -1223,22 +1312,32 @@ struct QuestionSheet: View {
     }
 }
 
-/// Lines hang as the Mac's ropes between card handles, settled once per pair of frames.
+/// Lines hang as the Mac's ropes between card handles and through cable ties, settled once per
+/// place of their stops.
 @MainActor enum Ropes {
-    private static var cache: [UUID: (CGRect, CGRect, [CGPoint])] = [:]
+    typealias Hung = [(line: Line, points: [CGPoint])]
+    private static var cache: [UUID: (anchors: [RopeAnchor], points: [CGPoint])] = [:]
 
-    static func points(_ line: Line, _ a: CGRect, _ b: CGRect) -> [CGPoint] {
-        if let hit = cache[line.id], hit.0 == a, hit.1 == b { return hit.2 }
-        let sides: (Side, Side) = if let x = line.aSide, let y = line.bSide { (x, y) } else {
-            // The closest pair of handles, as the Mac picks for a line drawn without them.
-            Side.allCases.flatMap { x in Side.allCases.map { (x, $0) } }
-                .min { distance(handle(a, $0.0), handle(b, $0.1)) < distance(handle(a, $1.0), handle(b, $1.1)) }!
+    /// Where `lines` run between `frames`, and the ties they pass, in board points. While `moving`
+    /// a line whose stops change isn't settled: that is too slow for every step of a drag.
+    static func hang(_ lines: [Line], frames: (UUID) -> CGRect?, moving: Bool = false) -> (layout: CableLayout, hung: Hung) {
+        let layout = CableLayout(lines) { line in
+            guard let a = frames(line.a).map(handles), let b = frames(line.b).map(handles) else { return nil }
+            let sides = line.sides(a, b)
+            return (RopeAnchor(point: a[sides.0.rawValue], side: sides.0), RopeAnchor(point: b[sides.1.rawValue], side: sides.1))
         }
-        let points = Rope.resting(from: RopeAnchor(point: handle(a, sides.0), side: sides.0),
-                                  to: RopeAnchor(point: handle(b, sides.1), side: sides.1)).points
-        cache[line.id] = (a, b, points)
+        return (layout, lines.compactMap { line in layout.anchors[line.id].map { (line, points(line.id, $0, moving: moving)) } })
+    }
+
+    private static func points(_ id: UUID, _ anchors: [RopeAnchor], moving: Bool) -> [CGPoint] {
+        if let hit = cache[id], hit.anchors == anchors { return hit.points }
+        if moving { return Cable(through: anchors).points }
+        let points = Cable.resting(through: anchors).points
+        cache[id] = (anchors, points)
         return points
     }
+
+    private static func handles(_ frame: CGRect) -> [CGPoint] { Side.allCases.map { handle(frame, $0) } }
 
     /// Mirrors the Mac's `CardMetrics.handles`: the middle of each side.
     static func handle(_ frame: CGRect, _ side: Side) -> CGPoint {
@@ -1249,8 +1348,6 @@ struct QuestionSheet: View {
         case .left: CGPoint(x: frame.minX, y: frame.midY)
         }
     }
-
-    private static func distance(_ p: CGPoint, _ q: CGPoint) -> CGFloat { hypot(q.x - p.x, q.y - p.y) }
 }
 
 #if DEBUG
@@ -1370,12 +1467,18 @@ struct BoardTouches: UIGestureRecognizerRepresentable {
                 guard let start, let touch = touches.first,
                       active.count > 1 || hypot(touch.location(in: view).x - start.x, touch.location(in: view).y - start.y) > 8 else { return }
                 timer?.invalidate()
+                // One finger on a text longer than its card scrolls it; two still move the board.
+                if active.count == 1, Self.scrolls(touch.view) { return }
                 state = .began
             } else {
                 state = .changed
             }
             let navigating = active.filter { $0 !== held }
             move(navigating.map { $0.previousLocation(in: view) }, navigating.map { $0.location(in: view) }, held?.location(in: view))
+        }
+
+        private static func scrolls(_ view: UIView?) -> Bool {
+            sequence(first: view, next: { $0?.superview }).contains { ($0 as? UIScrollView).map { $0.contentSize.height > $0.bounds.height + 1 } ?? false }
         }
 
         override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) { lose(touches) }

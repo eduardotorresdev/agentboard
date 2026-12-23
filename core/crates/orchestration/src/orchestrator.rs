@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value};
 
 use connections::{
-    Board as BusBoard, BoardName, Connection, ConnectionGraph, Element, ElementKind, Elements, Endpoint, Message, MessageBus, MessageError, MessagingTools, Reply, Request, RequestKind, ToolCatalog,
+    Board as BusBoard, BoardName, CableTie, Connection, ConnectionGraph, Element, ElementKind, Elements, Endpoint, Message, MessageBus, MessageError, MessagingTools, Point, Reply, Request, RequestKind, ToolCatalog,
     ToolResult, ToolServer, Uuid,
 };
 use runtime::{AgentCatalog, AgentHook, AgentProvider, AgentSession, CoreBoard, CoreHandle, CoreServer, CoreService, Data, LaunchSpec, SessionStatus, State, ToolServerLink};
@@ -1329,6 +1329,7 @@ impl Turn<'_> {
         catalog.add(crate::release::AppStoreTools);
         catalog.add(CardTools);
         catalog.add(crate::removal_tools::RemovalTools);
+        catalog.add(crate::tie_tools::TieTools);
         catalog.add(LayoutTools);
         catalog.add(DecisionTools);
         catalog.add(crate::update::UpdateTools);
@@ -1379,6 +1380,13 @@ impl Turn<'_> {
     /// Takes one line off the board.
     pub(crate) fn disconnect_line(&mut self, id: Uuid) {
         self.bus.disconnect(id);
+        self.flush_bus();
+    }
+
+    /// Puts `tie` on the board holding exactly `lines` (see `ConnectionGraph::set_tie`).
+    pub(crate) fn set_tie(&mut self, tie: CableTie, lines: &[Uuid]) {
+        let store = &*self.board.store;
+        self.bus.set_tie(tie, lines, |id| store.frame_of(id).map(|frame| Point::new(frame.mid_x(), frame.mid_y())));
         self.flush_bus();
     }
 
@@ -1459,6 +1467,7 @@ impl Turn<'_> {
                 self.bus.disconnect(id);
                 self.flush_bus();
             }
+            BoardRequest::SetTie { tie, lines } => self.set_tie(tie, &lines),
             BoardRequest::Elements(Unlabelled { value: list }) => {
                 if !self.tool_boards.contains(board) {
                     self.tool_boards.push(board.clone());

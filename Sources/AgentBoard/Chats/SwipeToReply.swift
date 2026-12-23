@@ -76,6 +76,10 @@ final class SwipeEventsView: NSView {
     private var swallowing = false
     /// Where the mouse pressed, while it drags the message.
     private var pressed: CGPoint?
+    /// A press, and what followed it, kept until it is known whether it drags the message.
+    private var held: [NSEvent] = []
+    /// When the press given back last was made: it comes around again, and isn't held twice.
+    private var returned: TimeInterval?
 
     /// How far the mouse goes within `flick` of the press to drag the message rather than select its
     /// text: who selects aims at a letter first.
@@ -86,6 +90,7 @@ final class SwipeEventsView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        giveBack()
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = window == nil ? nil : NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] event in
             guard let self else { return event }
@@ -95,7 +100,8 @@ final class SwipeEventsView: NSView {
 
     /// Over the message where it shows: not under the composer or another card.
     private func isOver(_ event: NSEvent) -> Bool {
-        guard let window, event.window === window, visibleRect.contains(convert(event.locationInWindow, from: nil)),
+        // `visibleRect` alone reaches past a view that doesn't clip: every message would take the swipe.
+        guard let window, event.window === window, visibleRect.intersection(bounds).contains(convert(event.locationInWindow, from: nil)),
               let conversation = enclosingScrollView, let root = window.contentView else { return false }
         return root.hitTest(root.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow)?.isDescendant(of: conversation) == true
     }
@@ -106,6 +112,7 @@ final class SwipeEventsView: NSView {
         case .scrollWheel: return scrolled(event)
         case .leftMouseDown: return press(event)
         default:
+            if !held.isEmpty { return follow(event) }
             guard let pressed else { return false }
             if event.type == .leftMouseUp {
                 self.pressed = nil
@@ -136,24 +143,37 @@ final class SwipeEventsView: NSView {
     }
 
     /// Holds the press for a moment to see where the mouse goes, then gives back what isn't a flick.
+    /// Never by waiting here for the next events: a press that comes out of that no longer clicks buttons.
     private func press(_ event: NSEvent) -> Bool {
-        guard event.clickCount == 1, event.modifierFlags.intersection([.shift, .command, .control, .option]).isEmpty,
-              isOver(event), let window else { return false }
-        let start = convert(event.locationInWindow, from: nil), until = Date(timeIntervalSinceNow: Self.flick)
-        var held: [NSEvent] = []
-        while let next = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp], until: until, inMode: .eventTracking, dequeue: true) {
-            held.append(next)
-            guard next.type == .leftMouseDragged else { break }
-            let drag = dragged(from: start, to: next)
-            guard drag.claimed != false else { break }
-            if drag.offset >= Self.reach {
-                pressed = start
-                moved(drag)
-                return true
-            }
+        guard event.timestamp != returned, event.clickCount == 1, event.modifierFlags.isDisjoint(with: [.shift, .command, .control, .option]),
+              isOver(event) else { return false }
+        held = [event]
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.flick) { [weak self] in
+            if self?.held.first === event { self?.giveBack() }
         }
+        return true
+    }
+
+    /// What the mouse did after the held press: drags the message, or isn't for it.
+    private func follow(_ event: NSEvent) -> Bool {
+        held.append(event)
+        guard event.type == .leftMouseDragged else { giveBack(); return true }
+        let start = convert(held[0].locationInWindow, from: nil), drag = dragged(from: start, to: event)
+        if drag.claimed == false {
+            giveBack()
+        } else if drag.offset >= Self.reach {
+            held = []
+            pressed = start
+            moved(drag)
+        }
+        return true
+    }
+
+    private func giveBack() {
+        guard let press = held.first else { return }
+        returned = press.timestamp
         held.reversed().forEach { NSApp.postEvent($0, atStart: true) }
-        return false
+        held = []
     }
 
     private func dragged(from start: CGPoint, to event: NSEvent) -> ReplySwipe {
