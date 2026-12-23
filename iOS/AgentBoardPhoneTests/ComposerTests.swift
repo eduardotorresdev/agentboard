@@ -16,6 +16,9 @@ final class ComposerTests: XCTestCase {
         else { return XCTFail("promptReturned") }
         XCTAssertEqual(try JSONSerialization.jsonObject(with: BoardSay.deliverHeld(agent)) as? NSDictionary,
                        try JSONSerialization.jsonObject(with: fixture("request_deliverHeld")) as? NSDictionary)
+        let chat = UUID(uuidString: "00000004-ABCD-4EF0-8A1B-000000000004")!
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: BoardSay.clearChat(chat, agent: agent)) as? NSDictionary,
+                       try JSONSerialization.jsonObject(with: fixture("request_clearChat")) as? NSDictionary)
     }
 
     /// The returned prompt goes back in front of what was typed since, with the Mac's notice;

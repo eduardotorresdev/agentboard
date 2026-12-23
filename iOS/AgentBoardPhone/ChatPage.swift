@@ -70,6 +70,10 @@ struct ChatPage: View {
     /// A suggestion tapped: the field makes it a tag.
     @State private var pick: String?
     @State private var replying: ChatMessage?
+    /// The messages laid out: a long chat's newest, and older ones as the user scrolls up.
+    @State private var window = ChatWindow()
+    /// The user asked to compact the agents, and the confirmation is open.
+    @State private var compacting = false
     @State private var attachments: [PendingAttachment] = []
     @State private var photo: PhotosPickerItem?
     @State private var choosing: Choice?
@@ -139,6 +143,7 @@ struct ChatPage: View {
 
     private var conversation: some View {
         let shown = link.chatMessages.filter { $0.chat == element.id }
+        let ids = shown.map(\.id)
         // The core holds the newest ones while the user types in an agent's terminal.
         let holding = agents.filter { (link.heldMessages[$0.id] ?? 0) > 0 }.map(\.id)
         let held = Set(holding.flatMap { agent in shown.filter { $0.mine && $0.reached(agent) }.suffix(link.heldMessages[agent] ?? 0).map(\.id) })
@@ -147,9 +152,9 @@ struct ChatPage: View {
             ScrollView {
                 // Not lazy: a LazyVStack under a bottom anchor drew nothing on every other resize
                 // of the scroll view (the composer growing a line), its visible range computed
-                // against the old height.
+                // against the old height. `window` bounds what is laid out instead.
                 VStack(alignment: .leading, spacing: 8) {
-                    ForEach(Array(shown.enumerated()), id: \.element.id) { index, message in
+                    ForEach(Array(shown.enumerated()).suffix(from: window.start(in: ids)), id: \.element.id) { index, message in
                         let previous = index > 0 ? shown[index - 1] : nil
                         // In a group, the first of an agent's run says who wrote it.
                         let sender = group && !message.mine && (previous?.mine != false || previous?.agent != message.agent)
@@ -162,6 +167,16 @@ struct ChatPage: View {
             }
             // Opens on the newest message and follows each new one, the user's own too.
             .defaultScrollAnchor(.bottom)
+            .onScrollGeometryChange(for: Bool.self) { $0.contentOffset.y + $0.contentInsets.top <= 0 } action: { _, top in
+                guard top, let kept = window.reachedStart(of: ids) else { return }
+                // Once the older ones are laid out above it.
+                Task { proxy.scrollTo(kept, anchor: .top) }
+            }
+            .onScrollGeometryChange(for: Bool.self) {
+                $0.contentOffset.y + $0.containerSize.height - $0.contentInsets.bottom >= $0.contentSize.height - 1
+            } action: { _, end in
+                if end, window.reachedEnd(of: ids) { Task { proxy.scrollTo(Self.bottom, anchor: .bottom) } }
+            }
             .onChange(of: shown.last?.id) { withAnimation(.smooth) { proxy.scrollTo(Self.bottom, anchor: .bottom) } }
         }
     }
@@ -261,6 +276,8 @@ struct ChatPage: View {
                 .padding(.leading, 12).padding(.trailing, 6).padding(.vertical, 6)
                 .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
             }
+            let tokens = ChatLength.tokens(in: link.chatMessages.lazy.filter { $0.chat == element.id }.map(\.text))
+            if replying == nil, tokens >= ChatLength.long { longBar(tokens) }
             if !attachments.isEmpty { chips }
             if group, let query {
                 let names = ChatMention.matches(query, in: agents.map(\.name))
@@ -299,6 +316,39 @@ struct ChatPage: View {
         .padding(12)
         // Down behind the keyboard, so its rounded top corners show no gap.
         .background(Theme.surface.ignoresSafeArea(edges: .bottom))
+    }
+
+    /// A long chat, above the field: how much it holds, and a button to compact it.
+    private func longBar(_ tokens: Int) -> some View {
+        HStack(spacing: 8) {
+            Text("Long chat: about \(tokens / 1000)k tokens").font(Theme.Font.caption).foregroundStyle(Theme.ink)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button { compacting = true } label: {
+                Text("Compact").font(Theme.Font.label).foregroundStyle(Theme.onAccent)
+                    .padding(.horizontal, 12).frame(minHeight: 32)
+                    .background(Theme.accent, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.leading, 12).padding(.trailing, 6).padding(.vertical, 6)
+        .background(Theme.surfaceDeep, in: RoundedRectangle(cornerRadius: Theme.Radius.dialog, style: .continuous))
+        .alert("Compact this chat?", isPresented: $compacting) {
+            Button("Compact", role: .destructive) { compact() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The agents summarize their conversations, and every message leaves this card. This can't be undone.")
+        }
+    }
+
+    /// Has every agent summarize its own conversation, and clears the chat; neither when one can't take it now.
+    private func compact() {
+        if let busy = agents.first(where: { link.status(of: $0) != .running }) {
+            link.composerNotices[element.id] = "\(busy.name): \(link.status(of: busy).label)"
+            return
+        }
+        link.composerNotices[element.id] = nil
+        for agent in agents { link.send(BoardSay.prompt(agent.id, "/compact")) }
+        for agent in Set(link.chatMessages.filter { $0.chat == element.id }.map(\.agent)) { link.send(BoardSay.clearChat(element.id, agent: agent)) }
     }
 
     private enum Choice: Identifiable { case file, photo, camera; var id: Self { self } }

@@ -440,6 +440,9 @@ enum BoardSay {
         return json(["deliver": body])
     }
 
+    /// Forgets the chat's messages with `agent`.
+    static func clearChat(_ chat: UUID, agent: UUID) -> Data { json(["clearChat": ["chat": chat.uuidString, "agent": agent.uuidString]]) }
+
     /// Delivers the messages held while the user had text on the agent's terminal line.
     static func deliverHeld(_ id: UUID) -> Data { json(["deliverHeld": ["_0": id.uuidString]]) }
 

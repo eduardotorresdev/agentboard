@@ -84,12 +84,10 @@ final class AgentStore {
     var heldMessages: [UUID: Int] = [:]
     /// Agents in the middle of a turn: what is sent to them waits for it unless sent now.
     var workingAgents: Set<UUID> = []
-    /// Why the core gave a composer prompt back, by agent: shown in its composer.
+    /// Why the core gave a composer prompt back or a file couldn't be attached, by card: shown in its composer.
     var composerNotices: [UUID: String] = [:]
-    /// Files being sent to the host from an agent's composer or terminal, by agent: shown under its composer.
-    var uploads: [UUID: [Upload]] = [:] {
-        didSet { for id in Set(oldValue.keys).union(uploads.keys) { ComposerDrafts.setUploads(uploads[id]?.count ?? 0, for: id) } }
-    }
+    /// Files being sent to the host from a composer or terminal, by its card: shown under its composer.
+    var uploads: [UUID: [Upload]] = [:]
     /// False until the core has said which cards there are.
     private(set) var isLoaded = false
     /// Why the cards can't be shown, when the core runs another build this one can't talk to.

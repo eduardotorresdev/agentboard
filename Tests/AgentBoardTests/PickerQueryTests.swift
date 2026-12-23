@@ -39,6 +39,55 @@ struct PickerQueryTests {
         #expect(BoardMention.serialize(view.textStorage!) == "ask front end")
     }
 
+    /// A mention is one character: a backspace takes it whole, and it goes as the core reads it.
+    @MainActor @Test func aMentionIsOnePiece() {
+        let id = UUID()
+        let mention = BoardMention(name: "Claude 2", type: "agent", id: id)
+        let view = ComposerTextView()
+        view.insertText("ask ", replacementRange: view.selectedRange())
+        view.textStorage?.append(ComposerTextView.token(mention))
+        #expect(view.string.utf16.count == 5)
+        #expect(BoardMention.mentions(in: view.textStorage!) == [mention])
+        #expect(BoardMention.serialize(view.textStorage!) == "ask @[Claude 2](agent:\(id.uuidString))")
+        // A chat's own agent goes by its name, which tells whom the message is for.
+        #expect(BoardMention.serialize(view.textStorage!, naming: [id]) == "ask @Claude 2")
+        view.setSelectedRange(NSRange(location: 5, length: 0))
+        view.deleteBackward(nil)
+        #expect(view.string == "ask ")
+    }
+
+    @MainActor @Test func aWholeNameBecomesAMentionUnlessALongerOneCanFollow() {
+        let mentions = ["Claude", "Claude 2", "Plan"].map { BoardMention(name: $0, type: "agent", id: UUID()) }
+        #expect(ComposerTextView.finished("see @plan", in: mentions)?.mention == mentions[2])
+        #expect(ComposerTextView.finished("see @plan", in: mentions)?.start == 4)
+        #expect(ComposerTextView.finished("@Claude", in: mentions) == nil)
+        #expect(ComposerTextView.finished("@Claude 2", in: mentions)?.mention == mentions[1])
+        #expect(ComposerTextView.finished("me@plan", in: mentions) == nil)
+    }
+
+    /// The field is as tall as its lines, the empty one a break just made included, whatever is on
+    /// them; it holds still while they fit and follows the caret once they don't.
+    @MainActor @Test func theFieldGrowsByLinesThenScrolls() {
+        let view = ComposerTextView()
+        let scroll = ComposerScrollView(view)
+        scroll.maxHeight = ComposerTextView.height(lines: 3)
+        scroll.frame = CGRect(x: 0, y: 0, width: 300, height: ComposerTextView.height(lines: 1))
+        view.frame.size.width = 300
+        for lines in 1...3 {
+            view.insertText("line 🙂", replacementRange: view.selectedRange())
+            #expect(view.textHeight == ComposerTextView.height(lines: lines))
+            #expect(view.frame.height == view.textHeight)
+            // Before the field has grown to it.
+            #expect(scroll.contentView.bounds.minY == 0)
+            view.insertText("\n", replacementRange: view.selectedRange())
+            #expect(view.textHeight == ComposerTextView.height(lines: lines + 1))
+        }
+        scroll.frame.size.height = scroll.maxHeight
+        view.insertText("\n", replacementRange: view.selectedRange())
+        #expect(!scroll.fits)
+        #expect(scroll.contentView.bounds.maxY == view.frame.height)
+    }
+
     @Test func aFolderGitNoLongerListsStillNamesItsProject() {
         #expect(RemoteAgent.project(ofFolder: "/Users/me/pbs-worktrees/fix-bugs") == "pbs")
         #expect(RemoteAgent.project(ofFolder: "/Users/me/iandara") == "iandara")

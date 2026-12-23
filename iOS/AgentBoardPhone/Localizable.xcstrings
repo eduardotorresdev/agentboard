@@ -2,6 +2,56 @@
   "sourceLanguage": "en",
   "version": "1.0",
   "strings": {
+    "Cancel": {
+      "localizations": {
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cancelar"
+          }
+        }
+      }
+    },
+    "Long chat: about %lldk tokens": {
+      "localizations": {
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chat longo: cerca de %lld mil tokens"
+          }
+        }
+      }
+    },
+    "Compact": {
+      "localizations": {
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compactar"
+          }
+        }
+      }
+    },
+    "Compact this chat?": {
+      "localizations": {
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compactar este chat?"
+          }
+        }
+      }
+    },
+    "The agents summarize their conversations, and every message leaves this card. This can't be undone.": {
+      "localizations": {
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Os agentes resumem as conversas deles, e todas as mensagens saem deste cartão. Isso não pode ser desfeito."
+          }
+        }
+      }
+    },
     "typing…": {
       "localizations": {
         "pt-BR": {

@@ -194,31 +194,21 @@ final class RunnerChromeLayer: CALayer {
 extension CardMetrics {
     /// Where a terminal card shows its terminal: under the title bar, and under the strip on
     /// runners; above the composer on agents.
-    @MainActor static func terminal(of record: AgentRecord) -> CGRect {
+    static func terminal(of record: AgentRecord) -> CGRect {
         guard record.runner == nil else { return RunnerChromeLayout.terminal(in: record.frame) }
         var area = content(of: record.frame)
-        area.size.height -= composerHeight(of: record.id) + composerGap
+        area.size.height -= ComposerTextView.height(lines: 1) + composerGap
         return area
     }
 
-    /// The agent's composer, along the bottom of the card, growing upward one line at a time.
-    @MainActor static func composer(of record: AgentRecord) -> CGRect {
-        let height = composerHeight(of: record.id)
-        return CGRect(x: record.frame.minX + inset, y: record.frame.maxY - inset - height, width: record.frame.width - inset * 2, height: height)
-    }
-
     static let composerGap: CGFloat = 8
-    /// Lines the composer grows to before it scrolls.
-    static let composerMaxLines = 10
 
-    /// One row per file being sent, under the text.
-    static let uploadRowHeight: CGFloat = 20
+    /// Where the agent's composer can grow, up from the bottom of the card and over the terminal,
+    /// which keeps its size: resizing it at every line would make its program redraw each time.
+    static func composer(of frame: CGRect) -> CGRect { content(of: frame) }
 
-    @MainActor static func composerHeight(of id: UUID) -> CGFloat {
-        composerHeight(lines: ComposerDrafts.lines(id)) + CGFloat(ComposerDrafts.uploads(id)) * uploadRowHeight
-    }
-
-    static func composerHeight(lines: Int) -> CGFloat {
-        36 + CGFloat(min(max(lines, 1), composerMaxLines) - 1) * ComposerTextView.lineHeight
+    /// Lines the composer grows to before it scrolls: fewer in a short card.
+    static func composerLines(in frame: CGRect) -> Int {
+        min(8, max(1, Int((content(of: frame).height - ComposerTextView.height(lines: 0)) / ComposerTextView.lineHeight)))
     }
 }
