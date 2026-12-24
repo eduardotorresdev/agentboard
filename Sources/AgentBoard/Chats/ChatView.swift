@@ -34,6 +34,7 @@ struct ChatView: View {
     @State private var replying: ChatMessage?
     /// The messages laid out: a long chat's newest, and older ones as the user scrolls up.
     @State private var window = ChatWindow()
+    @State private var jumps = ChatJumps()
     /// Bumped to put the caret in the field.
     @State private var focus = 0
 
@@ -124,7 +125,7 @@ struct ChatView: View {
                         .onGeometryChange(for: Bool.self) { $0.frame(in: .named(Bubble.viewport)).maxY >= 0 } action: { top in
                             guard top, let kept = window.reachedStart(of: ids) else { return }
                             // Once the older ones are laid out above it.
-                            Task { reader.scrollTo(kept, anchor: .top) }
+                            Task { jumps.placing(); reader.scrollTo(kept, anchor: .top) }
                         }
                     ForEach(Array(messages.enumerated()).suffix(from: window.start(in: ids)), id: \.element.id) { index, message in
                         let previous = index > 0 ? messages[index - 1] : nil
@@ -141,6 +142,7 @@ struct ChatView: View {
                                openGallery: openGallery, tags: group ? agents.map { ChatTag(name: $0.name, provider: $0.providerID) } : [])
                             .swipeToReply(message.mine ? nil : { replying = message; focus += 1 })
                             .padding(.top, previous?.mine == message.mine && previous?.agent == message.agent ? 2 : 8)
+                            .onGeometryChange(for: Bool.self) { $0.frame(in: .named(Bubble.viewport)).minY < -1 } action: { jumps.set(message.id, above: $0) }
                         if message.id == held.last { forceSend(to: holding) }
                     }
                     if typing { TypingBubble().padding(.top, 8) }
@@ -151,16 +153,27 @@ struct ChatView: View {
                         .onGeometryChange(for: Bool.self) { $0.frame(in: .named(Bubble.viewport)).maxY <= visible + 120 } action: { atEnd = $0 }
                 }
                 .padding(.horizontal, 12).padding(.vertical, 8)
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Bubble.viewport)) } action: { jumps.moved(above: -$0.minY, below: $0.maxY - visible) }
             }
             .contentMargins(.bottom, composerHeight)
             .coordinateSpace(name: Bubble.viewport)
             // Opens on the newest message and follows each new one, the user's own too.
             .defaultScrollAnchor(.bottom)
-            .onChange(of: messages.last?.id) { withAnimation(.smooth) { reader.scrollTo("end", anchor: .bottom) } }
+            // Never in `withAnimation`: AppKit's scroll animation can fail to end when the content changes
+            // under it, and then holds the conversation where it was going, against every scroll.
+            .onChange(of: messages.last?.id) { Task { reader.scrollTo("end", anchor: .bottom) } }
             // The composer grew or shrank: the newest message stays above it.
             // Once the messages are laid out: earlier, a chat that is opening stops short of its end.
             .onChange(of: visible) { if atEnd { Task { reader.scrollTo("end", anchor: .bottom) } } }
-            .onChange(of: typing) { if typing { withAnimation(.smooth) { reader.scrollTo("end", anchor: .bottom) } } }
+            .onChange(of: typing) { if typing, atEnd { Task { reader.scrollTo("end", anchor: .bottom) } } }
+            .overlay(alignment: .bottom) {
+                JumpButton(jumps: jumps) { target in
+                    let shown = ids.suffix(from: window.start(in: ids))
+                    if target == .latest { reader.scrollTo("end", anchor: .bottom) }
+                    else if let previous = shown.last(where: jumps.above.contains) ?? shown.first { reader.scrollTo(previous, anchor: .top) }
+                }
+                .padding(.bottom, composerHeight)
+            }
         } }
         .frame(maxHeight: .infinity)
     }
@@ -279,6 +292,58 @@ struct ChatView: View {
         }
         replying = nil
         return nil
+    }
+}
+
+/// What the conversation's scrolling offers. Apart from `ChatView`, whose body would lay every message
+/// out again at each step of a scroll.
+@MainActor @Observable private final class ChatJumps {
+    private(set) var target: ChatJump.Target?
+    /// Messages that start above what is visible.
+    @ObservationIgnored private(set) var above: Set<UUID> = []
+    @ObservationIgnored private var jump = ChatJump()
+    @ObservationIgnored private var hiding: Task<Void, Never>?
+
+    func set(_ message: UUID, above isAbove: Bool) {
+        if isAbove { above.insert(message) } else { above.remove(message) }
+    }
+
+    func placing() { jump.placing() }
+
+    func moved(above: CGFloat, below: CGFloat) {
+        let scrolled = jump.moved(above: above, below: below)
+        if target != jump.target { target = jump.target }
+        guard scrolled else { return }
+        hiding?.cancel()
+        guard target != nil else { return }
+        hiding = Task {
+            guard (try? await Task.sleep(for: .seconds(2))) != nil else { return }
+            jump.hide()
+            target = nil
+        }
+    }
+}
+
+/// Over the conversation's end while it scrolls, and two seconds more.
+private struct JumpButton: View {
+    let jumps: ChatJumps
+    let jump: (ChatJump.Target) -> Void
+
+    var body: some View {
+        ZStack {
+            if let target = jumps.target {
+                let up = target == .previous
+                Button { jump(target) } label: {
+                    Label(up ? L("Previous message") : L("Latest message"), systemImage: up ? "arrow.up" : "arrow.down")
+                        .font(Theme.Font.label).foregroundStyle(Theme.deep)
+                        .padding(.horizontal, 12).frame(height: 28)
+                        .background(Theme.accentTint, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .transition(.opacity)
+            }
+        }
+        .animation(.snappy, value: jumps.target)
     }
 }
 
