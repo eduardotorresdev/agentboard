@@ -834,6 +834,8 @@
 "The chat isn't on the board." = "O bate-papo não está no board.";
 "Not sent." = "Não enviado.";
 "Copies the message." = "Copia a mensagem.";
+"Previous message" = "Mensagem anterior";
+"Latest message" = "Última mensagem";
 "Clears this conversation from the card. The agent keeps its own." = "Limpa esta conversa do cartão. O agente mantém a dele.";
 "Clear conversation" = "Limpar conversa";
 "Reply" = "Responder";

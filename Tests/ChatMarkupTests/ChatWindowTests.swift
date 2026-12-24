@@ -50,4 +50,42 @@ struct ChatWindowTests {
         #expect(ChatLength.tokens(in: []) == 0)
         #expect(ChatLength.tokens(in: ["abcd", "ef", "gh"]) == 2)
     }
+
+    /// A 1000 pt scroll range, `above` of it scrolled past.
+    private func scroll(_ jump: inout ChatJump, to above: CGFloat, height: CGFloat = 1000) -> Bool {
+        jump.moved(above: above, below: height - above)
+    }
+
+    @Test func scrollingOffersTheMessageInItsDirection() {
+        var jump = ChatJump()
+        let opened = scroll(&jump, to: 1000)
+        #expect(!opened && jump.target == nil)
+        let nudged = scroll(&jump, to: 995)
+        #expect(nudged && jump.target == nil)
+        _ = scroll(&jump, to: 500)
+        #expect(jump.target == .previous)
+        _ = scroll(&jump, to: 600)
+        #expect(jump.target == .latest)
+        _ = scroll(&jump, to: 950)
+        #expect(jump.target == nil)
+        _ = scroll(&jump, to: 500)
+        jump.hide()
+        #expect(jump.target == nil)
+        _ = scroll(&jump, to: 0)
+        #expect(jump.target == nil)
+    }
+
+    @Test func bouncesGrowthAndTheChatsOwnMovesOfferNothing() {
+        var jump = ChatJump()
+        _ = scroll(&jump, to: 1000)
+        _ = scroll(&jump, to: 1060)
+        _ = scroll(&jump, to: 1000)
+        #expect(jump.target == nil)
+        // Older messages laid out above, then the one being read put back in place.
+        _ = scroll(&jump, to: 0)
+        let grew = scroll(&jump, to: 0, height: 3000)
+        jump.placing()
+        let placed = scroll(&jump, to: 2000, height: 3000)
+        #expect(!grew && !placed && jump.target == nil)
+    }
 }

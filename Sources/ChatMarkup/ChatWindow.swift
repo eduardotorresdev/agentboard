@@ -36,6 +36,41 @@ public struct ChatWindow: Equatable {
     }
 }
 
+/// Where scrolling a chat offers to jump: up, to the previous message; down, away from the end, to the newest.
+public struct ChatJump {
+    public enum Target { case previous, latest }
+    /// Scrolling less than this in one direction offers nothing.
+    static let reach: CGFloat = 12
+    /// This close to the end there is no jump to it.
+    static let near: CGFloat = 120
+    public private(set) var target: Target?
+    private var last: (above: CGFloat, height: CGFloat)?
+    private var travel: CGFloat = 0
+
+    public init() {}
+
+    /// `above` and `below`: how much of the conversation is out of view on each side, negative past its
+    /// ends. True when it scrolled, rather than grew or shrank.
+    public mutating func moved(above: CGFloat, below: CGFloat) -> Bool {
+        let height = max(0, above + below), above = min(max(0, above), height)
+        defer {
+            last = (above, height)
+            if target == .latest && height - above < Self.near || target == .previous && above < 1 || height - above < 1 { target = nil }
+        }
+        guard let last, abs(last.height - height) < 1 else { travel = 0; return false }
+        let step = above - last.above
+        guard step != 0 else { return false }
+        travel = travel * step > 0 ? travel + step : step
+        if abs(travel) >= Self.reach { target = travel < 0 ? .previous : .latest }
+        return true
+    }
+
+    /// The next move is the chat's own, not the reader's.
+    public mutating func placing() { last = nil }
+
+    public mutating func hide() { (target, travel) = (nil, 0) }
+}
+
 /// How much a chat's text weighs in tokens, to suggest compacting a long one.
 public enum ChatLength {
     /// From here on the chat suggests it.
