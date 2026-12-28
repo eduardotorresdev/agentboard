@@ -227,6 +227,17 @@ fn repository(worktree: &Path, home: &Path, data_folder: &Path) -> Option<PathBu
 const KEPT_FOLDERS: [&str; 5] = [".config/systemd", ".local/share/systemd", ".config/autostart", ".ssh", ".config/git"];
 const KEPT_FILES: [&str; 10] = [".local/bin/agentboard", ".gitconfig", ".profile", ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".zshrc", ".zprofile", ".zshenv"];
 
+/// The graphics cards' device files in `dev`, which the sandbox's own `/dev` lacks: without them
+/// programs inside (Blender, CUDA) only have the processor. The system's permissions still apply.
+fn graphics_devices(dev: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dev).into_iter().flatten().flatten()
+        .filter(|entry| entry.file_name().to_str().is_some_and(|name| name == "dri" || name.starts_with("nvidia")))
+        .map(|entry| entry.path())
+        .collect();
+    found.sort();
+    found
+}
+
 /// `visible`: what of `~/agentboard` the programs see and write, the rest of it hidden.
 /// `extra`: arguments that must come right after the system's own bind (a project network's
 /// `/etc` files, read from the data folder that a later `--tmpfs` hides).
@@ -235,6 +246,9 @@ fn arguments(home: &Path, visible: &[PathBuf], data_folder: &Path, directory: Op
     let mut list: Vec<String> = ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"].map(String::from).to_vec();
     list.extend(extra.iter().cloned());
     let bind = |list: &mut Vec<String>, flag: &str, from: &Path, to: &Path| list.extend([flag.to_string(), text(from), text(to)]);
+    for device in graphics_devices(Path::new("/dev")) {
+        bind(&mut list, "--dev-bind-try", &device, &device);
+    }
     bind(&mut list, "--bind", home, home);
     bind(&mut list, "--bind", Path::new("/tmp"), Path::new("/tmp"));
     for folder in KEPT_FOLDERS.map(|name| home.join(name)) {
@@ -387,6 +401,18 @@ mod tests {
         std::fs::write(outside.join(".git"), format!("gitdir: {}\n", real.display())).unwrap();
         assert_eq!(super::repository(&outside, &home, &data), Some(std::fs::canonicalize(root.join("repo/.git")).unwrap()));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn only_graphics_devices_are_let_in() {
+        let dev = std::env::temp_dir().join(format!("sandbox-dev-{}", std::process::id()));
+        std::fs::create_dir_all(dev.join("dri")).unwrap();
+        for name in ["nvidia0", "nvidiactl", "nvidia-uvm", "sda", "mem", "kvm"] {
+            std::fs::write(dev.join(name), "").unwrap();
+        }
+        assert_eq!(graphics_devices(&dev), ["dri", "nvidia-uvm", "nvidia0", "nvidiactl"].map(|name| dev.join(name)));
+        assert!(graphics_devices(&dev.join("absent")).is_empty());
+        let _ = std::fs::remove_dir_all(dev);
     }
 
     #[test]

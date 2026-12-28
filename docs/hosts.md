@@ -76,7 +76,8 @@ same gate (`GOAL.md`); the Rust core ships on Linux first.
   writable, and the network is shared. It keeps worktrees out of each other's way; it is not a
   wall against a program that means harm. The host's own program and service, the shell's start
   files, `~/.ssh` and git's settings are read-only inside, and its programs can't signal or
-  read the core. What a board runs about a project there (git, reading files) runs in the same
+  read the core. Of the machine's devices they get the graphics cards only (`/dev/nvidia*` and
+  `/dev/dri`, those there when the program starts). What a board runs about a project there (git, reading files) runs in the same
   kind of sandbox, seeing that project's clone and worktrees only, and is looked up in the
   system's folders and the host's private toolchain, never in a folder a worktree can write.
   One way out remains: Docker (a container can mount anything; `AGENTBOARD_SANDBOX_DOCKER=0` in
