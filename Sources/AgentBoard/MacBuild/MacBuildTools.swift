@@ -67,7 +67,8 @@ final class MacBuildTools {
                 args = Self.arguments(arguments, id: id, remote: remote, state: state, scheme: scheme, host: agents.host?.id, device: device)
                 lane = .build(remote: remote)
             }
-            return await run(id, lane: lane, args: args, intent: sign ? "build.sign" : "build.run", caller: caller, settings: settings, launch: launch)
+            return await run(id, lane: lane, args: args, intent: sign ? "build.sign" : "build.run", caller: caller, settings: settings,
+                             pack: sign ? nil : text("pack").map { ($0, arguments["packSize"] as? Int ?? 0) }, launch: launch)
         default:
             return .error("Unknown tool “\(name)”.")
         }
@@ -116,7 +117,7 @@ final class MacBuildTools {
     static func owner(_ host: UUID?) -> String { host?.uuidString.lowercased() ?? "local" }
 
     private func run(_ id: String, lane: MacBuildQueue.Lane, args: IntentArgs, intent: String, caller: UUID, settings: () -> MacBuildSettings,
-                     launch: ((IntentResult) async -> Launched?)? = nil) async -> ToolResult {
+                     pack: (path: String, size: Int)? = nil, launch: ((IntentResult) async -> Launched?)? = nil) async -> ToolResult {
         // A call whose agent goes away is cancelled.
         let watcher = Task { [weak self] in
             while !Task.isCancelled, (try? await Task.sleep(for: .seconds(2))) != nil {
@@ -136,6 +137,32 @@ final class MacBuildTools {
         defer { Self.resume(Self.queue.finish(id)) }
         // B6: consent read again as the build starts; the slot is freed by the defer above.
         if intent == "build.run", let refusal = settings().refusal(tool: "mac_build", remote: agents.host != nil) { return .error(refusal) }
+        var copy: URL?
+        defer { if let copy { try? FileManager.default.removeItem(at: copy) } }
+        if let pack {
+            if agents.host == nil {
+                args.path = pack.path
+            } else {
+                Self.queue.append("Copying \(pack.size.formatted(.byteCount(style: .file))) of changes to this Mac", to: id)
+                let file = FileManager.default.temporaryDirectory.appendingPathComponent("mac-build-\(UUID().uuidString).pack")
+                copy = file
+                let agents = agents
+                do {
+                    try await Self.copyPack(to: file, size: pack.size) { offset, length in
+                        // Cancelled meanwhile: the core has no build to stop yet, so it must not start.
+                        guard Self.queue.isRunning(id) else { throw CancellationError() }
+                        let range = IntentRange(offset: offset, length: length)
+                        return try await agents.ask("fs.read", IntentArgs(path: pack.path, range: range)).data ?? Data()
+                    }
+                } catch is CancellationError {
+                    return .error("\(id): cancelled before it started.")
+                } catch {
+                    return .error("\(id): couldn't copy the changes to this Mac: \(error.localizedDescription)")
+                }
+                guard Self.queue.isRunning(id) else { return .error("\(id): cancelled before it started.") }
+                args.path = file.path
+            }
+        }
         do {
             // shortcut: progress lines land in the queue's log (mac_build_status), not on the caller's card; the relay has no progress frame yet.
             // Patience restarts with every log line: a long archive or UI test runs as long as it
@@ -158,6 +185,37 @@ final class MacBuildTools {
             return .error("\(id): no log line for \(Int(Self.silence / 60)) minutes; cancelled.")
         } catch {
             return .error("\(id): \(error.localizedDescription)")
+        }
+    }
+
+    /// The largest pack taken from a host (the core's `PACK_CAP`).
+    nonisolated static let packLimit = 1024 * 1024 * 1024
+    /// Pieces a pack comes in, and how many are asked for at once, so a slow round trip doesn't
+    /// leave the line idle. All of them, as base64, stay under the 64 MB the core queues for a
+    /// board before it drops the line.
+    nonisolated static let packPiece = 8 * 1024 * 1024
+    nonisolated static let packPieces = 4
+
+    /// Writes to `file` the `size` bytes that `read` (offset, length) gives, several pieces at a time.
+    static func copyPack(to file: URL, size: Int, piece: Int = packPiece, limit: Int = packLimit,
+                         read: @escaping @MainActor @Sendable (Int, Int) async throws -> Data) async throws {
+        guard size > 0, size <= limit else { throw IntentError(code: "tooLarge", message: "They are larger than \(limit / 1024 / 1024) MB.") }
+        try Data().write(to: file, options: .withoutOverwriting)
+        let handle = try FileHandle(forWritingTo: file)
+        defer { try? handle.close() }
+        try await withThrowingTaskGroup(of: (Int, Data).self) { group in
+            var offsets = stride(from: 0, to: size, by: piece).makeIterator()
+            func ask() {
+                guard let offset = offsets.next() else { return }
+                group.addTask { (offset, try await read(offset, min(piece, size - offset))) }
+            }
+            for _ in 0..<packPieces { ask() }
+            while let (offset, data) = try await group.next() {
+                guard data.count == min(piece, size - offset) else { throw IntentError(code: "failed", message: "A piece came incomplete.") }
+                try handle.seek(toOffset: UInt64(offset))
+                try handle.write(contentsOf: data)
+                ask()
+            }
         }
     }
 

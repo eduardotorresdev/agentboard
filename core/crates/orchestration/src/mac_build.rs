@@ -85,7 +85,15 @@ pub fn run(args: &IntentArgs, data: &Path, progress: &dyn Fn(IntentProgress)) ->
     let say = |step: &str, line: String| progress(IntentProgress { step: step.into(), share: None, line: Some(line) });
     say("sync", format!("Syncing {base}"));
     own_folders(&mirror, slot_number)?;
-    let ios_tracked = sync(remote, base, args.patch.as_ref().map(|patch| patch.0.as_slice()).unwrap_or_default(), &mirror, &slot, &out, args.directory.as_deref())?;
+    let patch = args.patch.as_ref().map(|patch| patch.0.as_slice()).unwrap_or_default();
+    // Changes too large for a message are a pack the app left on this Mac, `state` its commit.
+    let pack = args.path.as_deref().map(|path| args.state.as_deref().filter(|state| is_commit(state)).map(|state| (Path::new(path), state)).ok_or_else(|| invalid("Invalid “state”."))).transpose()?;
+    let ios_tracked = sync(remote, base, if pack.is_some() { &[] } else { patch }, pack, &mirror, &slot, &out, args.directory.as_deref()).inspect_err(|error| {
+        // The relay sends everything under the same id: its folder must be free again.
+        if error.code == "stale" {
+            let _ = std::fs::remove_dir_all(&out);
+        }
+    })?;
 
     let folder = app_folder(&slot, args.directory.as_deref())?;
     let device = target(args, || simulator(&mirror, slot_number))?;
@@ -671,9 +679,25 @@ fn between_markers(printed: &str) -> Option<String> {
     (!path.is_empty()).then(|| path.to_string())
 }
 
-/// The slot checked out at `base` with `patch` applied. `directory` is the app's folder, as given.
+fn is_commit(name: &str) -> bool {
+    matches!(name.len(), 40 | 64) && name.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Puts a pack's objects in the mirror and checks that all of `commit` is there: a pack leaves
+/// out what the last build sent, which the mirror may have lost since.
+fn unpack(mirror: &Path, file: &Path, commit: &str, base: &str) -> Result<(), IntentError> {
+    let input = std::fs::File::open(file).map_err(|error| failed(format!("Couldn't read the changes: {error}")))?;
+    let output = crate::projects::git_command().arg("-C").arg(mirror).args(["index-pack", "--stdin", "--fix-thin"]).stdin(input).output().map_err(|error| failed(format!("git: {error}")))?;
+    if output.status.success() && git(Some(mirror), &["rev-list", "--objects", "--quiet", commit, "--not", base]).is_ok() {
+        return Ok(());
+    }
+    Err(IntentError { code: "stale".into(), message: format!("{} {}", crate::mac_build_source::STALE, String::from_utf8_lossy(&output.stderr).trim()) })
+}
+
+/// The slot checked out at `base` with `patch` applied, or at the commit `pack` brings: git then
+/// touches only the files that differ from the last build's, so Xcode rebuilds only those. `directory` is the app's folder, as given.
 /// Whether its `ios` folder counts as tracked (`ios_tracked`).
-fn sync(remote: &str, base: &str, patch: &[u8], mirror: &Path, slot: &Path, out: &Path, directory: Option<&str>) -> Result<bool, IntentError> {
+fn sync(remote: &str, base: &str, patch: &[u8], pack: Option<(&Path, &str)>, mirror: &Path, slot: &Path, out: &Path, directory: Option<&str>) -> Result<bool, IntentError> {
     if base.starts_with('-') {
         return Err(invalid("Invalid “base”."));
     }
@@ -686,7 +710,10 @@ fn sync(remote: &str, base: &str, patch: &[u8], mirror: &Path, slot: &Path, out:
         let _ = git(Some(mirror), &["worktree", "prune"]);
         git(Some(mirror), &["worktree", "add", "--force", "--detach", &text(slot), base]).map_err(failed)?;
     }
-    slot_git(mirror, slot, &["checkout", "--force", "--detach", base]).map_err(failed)?;
+    if let Some((file, commit)) = pack {
+        unpack(mirror, file, commit, base)?;
+    }
+    slot_git(mirror, slot, &["checkout", "--force", "--detach", pack.map_or(base, |(_, commit)| commit)]).map_err(failed)?;
     // Packages, pods and a prebuilt ios folder outlive the run, so the next one can skip their steps.
     let inside = directory.map(|directory| Path::new(directory).components().filter_map(|part| if let std::path::Component::Normal(name) = part { Some(name.to_string_lossy()) } else { None }).collect::<Vec<_>>().join("/"));
     let ios = ios_in(&inside.unwrap_or_default());
@@ -1852,6 +1879,43 @@ mod tests {
     }
 
     #[test]
+    fn a_pack_brings_only_the_changes_and_leaves_the_other_files_alone() {
+        let root = scratch("pack");
+        let (origin, base) = origin(&root);
+        let (mirror, out) = (root.join("mirror"), root.join("out"));
+        let slot = mirror.join("slots/0");
+        std::fs::create_dir_all(&out).unwrap();
+        let work = root.join("work");
+        git(None, &["clone", &text(&origin), &text(&work)]).unwrap();
+        std::fs::write(work.join(".git/info/exclude"), "Builds\n").unwrap();
+        std::fs::create_dir_all(work.join("Builds")).unwrap();
+        std::fs::write(work.join("Builds/kept"), "kept").unwrap();
+        std::fs::write(work.join("Builds/gone"), "gone").unwrap();
+        let send = |whole: bool| {
+            let source = crate::mac_build_source::source(&work, Some("Builds"), whole).unwrap();
+            assert_eq!(source.base, base);
+            let done = sync(&text(&origin), &base, &[], Some((&source.pack.unwrap().file, &source.state)), &mirror, &slot, &out, None);
+            (source.state, done)
+        };
+        let (first, done) = send(false);
+        done.unwrap();
+        crate::mac_build_source::sent(&work, &first);
+        let modified = || std::fs::metadata(slot.join("Builds/kept")).unwrap().modified().unwrap();
+        let before = modified();
+        std::fs::remove_file(work.join("Builds/gone")).unwrap();
+        std::fs::write(work.join("Builds/new"), "new").unwrap();
+        send(false).1.unwrap();
+        assert_eq!(modified(), before);
+        assert!(slot.join("Builds/new").exists() && !slot.join("Builds/gone").exists());
+        // A mirror made anew lacks the last build: said as `stale`, and everything sent mends it.
+        std::fs::remove_dir_all(&mirror).unwrap();
+        assert_eq!(send(false).1.unwrap_err().code, "stale");
+        send(true).1.unwrap();
+        assert_eq!(std::fs::read_to_string(slot.join("Builds/kept")).unwrap(), "kept");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_patch_that_does_not_apply_is_code_patch() {
         let root = scratch("patch");
         let (origin, base) = origin(&root);
@@ -1859,10 +1923,10 @@ mod tests {
         let slot = mirror.join("slots/0");
         std::fs::create_dir_all(&out).unwrap();
         let patch = b"--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-nope\n+two\n";
-        let error = sync(&text(&origin), &base, patch, &mirror, &slot, &out, None).unwrap_err();
+        let error = sync(&text(&origin), &base, patch, None, &mirror, &slot, &out, None).unwrap_err();
         assert_eq!(error.code, "patch", "{error:?}");
         let good = b"--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+two\n";
-        sync(&text(&origin), &base, good, &mirror, &slot, &out, None).unwrap();
+        sync(&text(&origin), &base, good, None, &mirror, &slot, &out, None).unwrap();
         assert_eq!(std::fs::read_to_string(slot.join("a.txt")).unwrap(), "two\n");
         assert_eq!(slot_git(&mirror, &slot, &["ls-files"]).unwrap(), "a.txt");
         // A hook in the mirror runs at a checkout of the slot when hooks are on, as plain git shows.
@@ -1875,7 +1939,7 @@ mod tests {
         git(Some(&slot), &["-c", &hooks, "checkout", "--force", "--detach", &base]).unwrap();
         assert!(hooked.exists(), "the hook never runs here, so its absence below would prove nothing");
         std::fs::remove_file(&hooked).unwrap();
-        sync(&text(&origin), &base, good, &mirror, &slot, &out, None).unwrap();
+        sync(&text(&origin), &base, good, None, &mirror, &slot, &out, None).unwrap();
         assert!(!hooked.exists());
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1887,7 +1951,7 @@ mod tests {
         let (mirror, out) = (root.join("mirror"), root.join("out"));
         let slot = mirror.join("slots/0");
         std::fs::create_dir_all(&out).unwrap();
-        let sync_to = |base: &str, directory: Option<&str>| sync(&text(&origin), base, &[], &mirror, &slot, &out, directory).unwrap();
+        let sync_to = |base: &str, directory: Option<&str>| sync(&text(&origin), base, &[], None, &mirror, &slot, &out, directory).unwrap();
         let write = |files: &[&str]| {
             for file in files {
                 std::fs::create_dir_all(slot.join(file).parent().unwrap()).unwrap();
@@ -1943,10 +2007,10 @@ mod tests {
         let slot = mirror.join("slots/0");
         std::fs::create_dir_all(&out).unwrap();
         let patch = b"diff --git a/ios/App.swift b/ios/App.swift\nnew file mode 100644\n--- /dev/null\n+++ b/ios/App.swift\n@@ -0,0 +1 @@\n+x\n";
-        assert!(!sync(&text(&origin), &base, &[], &mirror, &slot, &out, None).unwrap());
-        assert!(sync(&text(&origin), &base, patch, &mirror, &slot, &out, None).unwrap());
+        assert!(!sync(&text(&origin), &base, &[], None, &mirror, &slot, &out, None).unwrap());
+        assert!(sync(&text(&origin), &base, patch, None, &mirror, &slot, &out, None).unwrap());
         // Counted tracked, the folder is cleaned, so the same new file applies again.
-        assert!(sync(&text(&origin), &base, patch, &mirror, &slot, &out, None).unwrap());
+        assert!(sync(&text(&origin), &base, patch, None, &mirror, &slot, &out, None).unwrap());
         assert_eq!(std::fs::read_to_string(slot.join("ios/App.swift")).unwrap(), "x\n");
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1958,12 +2022,12 @@ mod tests {
         let (mirror, out) = (root.join("mirror"), root.join("out"));
         let slot = mirror.join("slots/0");
         std::fs::create_dir_all(&out).unwrap();
-        sync(&text(&origin), &base, &[], &mirror, &slot, &out, None).unwrap();
+        sync(&text(&origin), &base, &[], None, &mirror, &slot, &out, None).unwrap();
         // The build points the slot at a git folder of its own, whose config could run a filter.
         let elsewhere = root.join("other/worktrees/0");
         std::fs::create_dir_all(&elsewhere).unwrap();
         std::fs::write(slot.join(".git"), format!("gitdir: {}\n", elsewhere.display())).unwrap();
-        let error = sync(&text(&origin), &base, &[], &mirror, &slot, &out, None).unwrap_err();
+        let error = sync(&text(&origin), &base, &[], None, &mirror, &slot, &out, None).unwrap_err();
         assert!(error.message.contains(".git was changed"), "{error:?}");
         let _ = std::fs::remove_dir_all(root);
     }

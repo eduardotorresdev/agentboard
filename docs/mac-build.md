@@ -77,13 +77,23 @@ about it:
   `HEAD` itself when pushed), so a branch never pushed builds from where it left origin and its
   local commits travel in the patch. If none, the call fails with "Push the branch first."
 - `patch`: `git diff --binary <base>` plus untracked files (`git add -N` on a temporary index,
-  never the real one). Capped at 50 MB; above that the call fails.
-- `state`: sha256 of base + patch. It is the build's identity in logs and in the answer.
+  never the real one).
+- `pack`, `packSize`: instead of the patch when it passes 16 MB, isn't UTF-8, or the call names a
+  `sync` folder (one git ignores, such as a generated Xcode project). The worktree's files become a
+  commit on `base` (made on the temporary index, LFS files as themselves), and a git pack holds what
+  neither `base` nor the last build sent (`refs/worktree/mac-build`) has. Capped at 1 GB. The app
+  copies it to the Mac once the build has its slot, in 8 MB pieces, four at a time (`fs.read`), and
+  gives `build.run` the copy as `path`; the Mac core adds it to the mirror, checks that the whole
+  commit is there and checks the slot out at it, so files that didn't change keep their dates and
+  Xcode rebuilds only the rest. When the mirror lost the last build (code `stale`), the host core
+  sends everything once by itself. `patch` then holds a line `git apply` refuses, so an older app
+  or core fails instead of building without the changes. Both files go when the build ends.
+- `state`: sha256 of base + patch, or the pack's commit. It is the build's identity in logs and in the answer.
 
 ## Intents (Mac core)
 
 ```
-build.run     {id, remote, base, patch, state, action, scheme, project?, workspace?,
+build.run     {id, remote, base, patch, path?, state, action, scheme, project?, workspace?,
                destination, configuration, slot, owner, device?, app?, directory?}
               progress {"step":"sync"|"deps"|"prebuild"|"pods"|"build"|"test"|"collect", "line":"…"}
               ok {exit, diagnostics:[{file,line,column,severity,message}],
@@ -308,6 +318,6 @@ A stage that needs the key and finds none fails with "Add an App Store Connect k
 ## Phases
 
 0. This document.
-1. Incremental patches against the slot's last state; a `pipeline` tool that chains
+1. A `pipeline` tool that chains
    test → archive → sign → upload and stops at the first failure.
 2. Several Macs (pick the one with a free slot), cache by branch.

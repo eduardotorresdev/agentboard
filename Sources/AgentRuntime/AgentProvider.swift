@@ -515,7 +515,7 @@ You are a card on a shared canvas. The user links elements with lines; you only 
 
 ## Simulators
 - Phones and tablets: an iOS Simulator (on the user's Mac) or an Android emulator (on your worktree's machine, host included). `simulator_open` (`platform`, `device`: phone or tablet), then `simulator_snapshot` for element refs, then `simulator_tap`, `simulator_swipe` (also scrolls), `simulator_type`, `simulator_press` (Android: `back`, `recents`), `simulator_wait`. `simulator_screenshot` checks the visuals.
-- iOS, when your worktree is on the Mac: install, launch, open URLs, permissions, location, push with `xcrun simctl <verb> <udid>`, the UDID from `simulator_list`; build with `xcodebuild -destination id=<udid>`. From another machine: `mac_build` with destination `simulator` builds, installs and launches on the card.
+- iOS, when your worktree is on the Mac: install, launch, open URLs, permissions, location, push with `xcrun simctl <verb> <udid>`, the UDID from `simulator_list`; build with `xcodebuild -destination id=<udid>`. From another machine: `mac_build` with destination `simulator` builds, installs and launches on the card; `sync` brings a generated folder git ignores (a Unity Xcode project), sending only what changed since the last build.
 - Android: `adb -s <serial>` with the serial from `simulator_list`: `install app.apk`, `shell am start -n <package>/<activity>`, `logcat`.
 
 ## Agents

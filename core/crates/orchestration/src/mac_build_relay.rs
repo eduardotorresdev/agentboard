@@ -4,6 +4,8 @@ use serde_json::{json, Map, Value};
 
 use connections::{Reply, ToolContent, ToolDefinition, ToolProvider, ToolResult, Uuid};
 
+use runtime::CoreHandle;
+
 use crate::orchestrator::{Orchestrator, Turn};
 
 /// The Mac build tools, listed by every core and run by the board (the Mac app), like the
@@ -33,6 +35,7 @@ impl<'a> ToolProvider<Turn<'a>> for MacBuildRelay {
                     "simulator": {"type": "string", "description": "Which connected simulator card, by name or id. Needed only when several are connected."},
                     "app": {"type": "string", "description": "The product to take (`Name.app`); needed when the build leaves more than one."},
                     "directory": {"type": "string", "description": "The app's folder in the repository: where `package.json` is for a React Native or Expo app, else where the Xcode project is. The root when left out."},
+                    "sync": {"type": "string", "description": "A generated folder to bring along even though git ignores it (`unity/Builds/ios`), relative to the repository root. Only what changed since your last build travels."},
                 }, "required": ["action", "scheme"]}),
             ),
             tool(
@@ -71,26 +74,78 @@ impl<'a> ToolProvider<Turn<'a>> for MacBuildRelay {
         } else {
             None
         };
-        // git takes seconds on a slow disk: off the core's thread, which must keep answering boards.
-        std::thread::spawn(move || {
-            if let Some(worktree) = worktree {
-                match crate::mac_build_source::source(Path::new(&worktree)) {
-                    Ok(source) => {
-                        for (key, value) in [("remote", source.remote), ("base", source.base), ("patch", source.patch), ("state", source.state)] {
-                            arguments.insert(key.to_string(), Value::String(value));
-                        }
+        // Only the core names these: the board reads whatever path is here.
+        arguments.remove("pack");
+        arguments.remove("packSize");
+        let sync = arguments.remove("sync").and_then(|sync| sync.as_str().map(|sync| sync.trim().to_string())).filter(|sync| !sync.is_empty());
+        let stage = Stage { name, id, caller, arguments, source: worktree.map(|worktree| (worktree, sync)) };
+        std::thread::spawn(move || stage.send(handle, Some(reply)));
+    }
+}
+
+/// A stage on its way to the board.
+struct Stage {
+    name: String,
+    id: String,
+    caller: Uuid,
+    arguments: Map<String, Value>,
+    /// The worktree a build is made from and its `sync` folder; none for a signature.
+    source: Option<(String, Option<String>)>,
+}
+
+impl Stage {
+    /// Off the core's thread, which must keep answering boards: git takes seconds on a large
+    /// worktree. `reply` is the tool call's, answered once queued; none the second time, when
+    /// the Mac lost what the pack built on and everything goes.
+    fn send(mut self, handle: CoreHandle<Orchestrator>, reply: Option<Reply>) {
+        let mut pack = None;
+        if let Some((worktree, sync)) = &self.source {
+            match crate::mac_build_source::source(Path::new(worktree), sync.as_deref(), reply.is_none()) {
+                Ok(source) => {
+                    for (key, value) in [("remote", source.remote), ("base", source.base), ("patch", source.patch), ("state", source.state.clone())] {
+                        self.arguments.insert(key.to_string(), Value::String(value));
                     }
-                    Err(error) => return reply.send(ToolResult::error(error)),
+                    if let Some(made) = source.pack {
+                        self.arguments.insert("pack".into(), Value::String(made.file.to_string_lossy().into_owned()));
+                        self.arguments.insert("packSize".into(), made.size.into());
+                        pack = Some((made, source.state, worktree.clone()));
+                    }
                 }
+                Err(error) => match reply {
+                    Some(reply) => return reply.send(ToolResult::error(error)),
+                    None => {
+                        return handle.post(move |orchestrator: &mut Orchestrator, server| orchestrator.turn(server).tell(self.caller, finished(&self.id, &ToolResult::error(error)), None));
+                    }
+                },
             }
-            handle.post(move |orchestrator: &mut Orchestrator, server| {
-                let mut turn = orchestrator.turn(server);
-                reply.send(ToolResult::text(started(&name, &id)));
-                let then = id.clone();
-                turn.relay_then(&name, &arguments, caller, Box::new(move |turn, result| turn.tell(caller, finished(&then, &result), None)));
-            });
+        }
+        let again = handle.clone();
+        handle.post(move |orchestrator: &mut Orchestrator, server| {
+            let mut turn = orchestrator.turn(server);
+            if let Some(reply) = reply {
+                reply.send(ToolResult::text(started(&self.name, &self.id)));
+            }
+            let (name, arguments) = (self.name.clone(), self.arguments.clone());
+            turn.relay_then(&name, &arguments, self.caller, Box::new(move |turn, result| {
+                if let Some((pack, commit, worktree)) = pack {
+                    let _ = std::fs::remove_file(&pack.file);
+                    if pack.partial && lost(&result) {
+                        std::thread::spawn(move || self.send(again, None));
+                        return;
+                    }
+                    if !result.is_error {
+                        std::thread::spawn(move || crate::mac_build_source::sent(Path::new(&worktree), &commit));
+                    }
+                }
+                turn.tell(self.caller, finished(&self.id, &result), None)
+            }));
         });
     }
+}
+
+/// Whether the Mac refused a pack because it lacks what the pack builds on.
+fn lost(result: &ToolResult) -> bool {
+    result.is_error && result.content.iter().any(|content| matches!(content, ToolContent::Text(text) if text.contains(crate::mac_build_source::STALE)))
 }
 
 /// The answer to `mac_build` or `mac_sign` once the stage is on its way.
@@ -112,6 +167,14 @@ fn finished(id: &str, result: &ToolResult) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_build_relay_sends_everything_only_when_the_mac_lost_the_last_build() {
+        let stale = format!("b1: {} fatal: early EOF", crate::mac_build_source::STALE);
+        assert!(lost(&ToolResult::error(stale.clone())));
+        assert!(!lost(&ToolResult::text(stale)));
+        assert!(!lost(&ToolResult::error("b1: cancelled before it started.")));
+    }
 
     #[test]
     fn mac_build_relay_messages_name_the_build() {

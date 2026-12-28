@@ -56,6 +56,28 @@ struct MacBuildFetchTests {
         #expect(written.isEmpty)
     }
 
+    @Test @MainActor func aPackArrivesWholeWhateverOrderItsPiecesCome() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("mac-build-pack-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        // One that ends mid-piece, and one that ends exactly on a piece; the first piece comes last.
+        for count in [30, 32] {
+            let pack = Data((0..<count).map(UInt8.init))
+            let file = folder.appendingPathComponent("\(count).pack")
+            try await MacBuildTools.copyPack(to: file, size: count, piece: 4, limit: 32) { offset, length in
+                if offset == 0 { try await Task.sleep(for: .milliseconds(50)) }
+                return pack.dropFirst(offset).prefix(length)
+            }
+            #expect(try Data(contentsOf: file) == pack)
+        }
+        await #expect(throws: IntentError.self) {
+            try await MacBuildTools.copyPack(to: folder.appendingPathComponent("large"), size: 33, piece: 4, limit: 32) { _, length in Data(count: length) }
+        }
+        await #expect(throws: IntentError.self) {
+            try await MacBuildTools.copyPack(to: folder.appendingPathComponent("short"), size: 8, piece: 4, limit: 32) { _, _ in Data(count: 1) }
+        }
+    }
+
     @Test @MainActor func statusShowsOnlyTheEndOfAHugeLog() {
         let lines = (0..<200).map { "line \($0) " + String(repeating: "x", count: 300) }
         let shown = MacBuildTools.tail(lines)

@@ -1074,7 +1074,7 @@ fn the_tools_are_listed_with_their_instructions() {
     assert_eq!(build["properties"]["simulator"]["description"], "Which connected simulator card, by name or id. Needed only when several are connected.");
     assert_eq!(build["properties"]["app"]["type"], "string");
     assert_eq!(build["properties"]["app"]["description"], "The product to take (`Name.app`); needed when the build leaves more than one.");
-    assert_eq!(build["properties"].as_object().unwrap().keys().collect::<Vec<_>>(), ["action", "app", "configuration", "destination", "directory", "project", "scheme", "simulator", "workspace"]);
+    assert_eq!(build["properties"].as_object().unwrap().keys().collect::<Vec<_>>(), ["action", "app", "configuration", "destination", "directory", "project", "scheme", "simulator", "sync", "workspace"]);
     assert_eq!(build["properties"]["directory"]["description"], "The app's folder in the repository: where `package.json` is for a React Native or Expo app, else where the Xcode project is. The root when left out.");
     assert_eq!(build["properties"]["project"]["description"], "Path of the .xcodeproj, found when there is only one, relative to `directory` (the repository root when it is left out).");
     assert_eq!(build["properties"]["workspace"]["description"], "Path of the .xcworkspace, instead of project, relative to `directory` (the repository root when it is left out).");
