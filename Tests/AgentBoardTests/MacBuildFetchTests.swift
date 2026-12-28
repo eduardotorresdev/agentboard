@@ -13,7 +13,7 @@ struct MacBuildFetchTests {
         try FileManager.default.createDirectory(at: outputs.appendingPathComponent("s1"), withIntermediateDirectories: true)
         let ipa = outputs.appendingPathComponent("s1/App.ipa")
         try Data("ipa".utf8).write(to: ipa)
-        let artifacts = #"[{"id":"s1/App.ipa","kind":"ipa","path":"\#(ipa.path)","size":3},{"id":"b1/App.xcarchive","kind":"archive","path":"\#(mac.path)/App.xcarchive","size":0}]"#
+        let artifacts = #"[{"id":"s1","kind":"ipa","path":"\#(ipa.path)","size":3},{"id":"b1/App.xcarchive","kind":"archive","path":"\#(mac.path)/App.xcarchive","size":0}]"#
         let answer = IntentResult(artifacts: try JSONDecoder().decode([BuildArtifact].self, from: Data(artifacts.utf8)))
         var written: [String: Data] = [:]
         let fetched = await MacBuildTools.fetch(answer, into: "/host/worktree", outputs: outputs) { data, path in

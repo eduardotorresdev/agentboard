@@ -1091,8 +1091,10 @@ fn the_tools_are_listed_with_their_instructions() {
 /// the tokens they were launched with, and the tool server its port.
 #[test]
 fn cards_outlive_the_core() {
-    let core = Core::new();
-    let folder = core.folder.clone();
+    let folder = temporary("abtest");
+    // Below the ports systems hand out, or another test could take it between the two cores.
+    std::fs::write(folder.join("tools.port"), (20_000 + std::process::id() % 10_000).to_string()).unwrap();
+    let core = Core::on(folder.clone());
     let (a, b) = (agent("Ada", &folder), agent("Bob", &folder));
     let board = Board::open(&core);
     board.add(&[&a, &b]);

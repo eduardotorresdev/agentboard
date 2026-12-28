@@ -120,7 +120,9 @@ impl Drop for PrivateDir {
 
 pub fn perform(args: &IntentArgs, data_folder: &Path, progress: &dyn Fn(IntentProgress)) -> Result<IntentResult, IntentError> {
     let id = checked_id(&args.id, "id")?;
-    let archive_id = checked_id(&args.archive, "archive")?;
+    // `mac_build` lists the archive as `<build id>/App.xcarchive`; either names it.
+    let named = args.archive.as_deref().map(|archive| archive.strip_suffix("/App.xcarchive").unwrap_or(archive).to_string());
+    let archive_id = checked_id(&named, "archive")?;
     let owner = crate::mac_build::owner(args)?;
     let given = args.method.as_deref().unwrap_or_default();
     let method = export_method(given).ok_or_else(|| invalid(format!("“{given}” isn't a signing method: development, ad-hoc or app-store.")))?;
@@ -332,7 +334,7 @@ mod tests {
     #[test]
     fn build_sign_rejects_traversal_ids() {
         let root = folder("ids");
-        for (id, archive) in [("s1", "../a1"), ("../x", "a1"), ("s1", "a/1"), ("", "a1")] {
+        for (id, archive) in [("s1", "../a1"), ("../x", "a1"), ("s1", "a/1"), ("s1", "../a1/App.xcarchive"), ("", "a1")] {
             let args = IntentArgs { id: Some(id.into()), archive: Some(archive.into()), method: Some("app-store".into()), ..Default::default() };
             assert_eq!(perform(&args, &root, &|_| {}).unwrap_err().code, "invalid", "{id} {archive}");
         }
@@ -343,12 +345,14 @@ mod tests {
     fn build_sign_takes_only_its_owners_archive() {
         let root = folder("owner");
         // A blank key stops the call right after the owner check, before xcodebuild.
-        let sign = |owner: Option<&str>| {
-            let args = IntentArgs { id: Some("s1".into()), archive: Some("a1".into()), method: Some("app-store".into()), owner: owner.map(String::from), app_store_key: Some(AppStoreKey { p8: " ".into(), ..key() }), ..Default::default() };
+        let sign_as = |archive: &str, owner: Option<&str>| {
+            let args = IntentArgs { id: Some("s1".into()), archive: Some(archive.into()), method: Some("app-store".into()), owner: owner.map(String::from), app_store_key: Some(AppStoreKey { p8: " ".into(), ..key() }), ..Default::default() };
             perform(&args, &root, &|_| {}).unwrap_err()
         };
+        let sign = |owner: Option<&str>| sign_as("a1", owner);
         // No owner file: built before owners, on this Mac.
         assert_eq!(sign(Some("local")).message, NO_KEY);
+        assert_eq!(sign_as("a1/App.xcarchive", Some("local")).message, NO_KEY, "the id as mac_build lists it");
         assert_eq!(sign(Some("host-b")).message, "That archive belongs to another machine.");
         fs::write(root.join("build-outputs/a1/owner"), "host-a").unwrap();
         assert_eq!(sign(Some("host-a")).message, NO_KEY);

@@ -93,6 +93,8 @@ pub struct ToolServer {
     running: Mutex<Option<Running>>,
 }
 
+const TOOLS_CHANGED: &[u8] = b"data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n";
+
 struct Shared {
     handler: Handler,
     secret: Option<Vec<u8>>,
@@ -105,6 +107,9 @@ struct Shared {
     calls: Mutex<Calls>,
     /// Signalled when a call ends or draining stops.
     calls_changed: Condvar,
+    /// Taken over from an older core: agents listed that one's tools, so a new stream starts by
+    /// saying they changed.
+    inherited: AtomicBool,
 }
 
 /// The calls being answered, by connection, and whether the server drains.
@@ -194,6 +199,7 @@ impl ToolServer {
             next_connection: AtomicU64::new(0),
             calls: Mutex::default(),
             calls_changed: Condvar::new(),
+            inherited: AtomicBool::new(false),
         };
         Self { shared: Arc::new(shared), running: Mutex::new(None) }
     }
@@ -214,6 +220,7 @@ impl ToolServer {
     /// the agents' calls waiting in its backlog are answered here.
     pub fn start_inherited(&self, fd: RawFd) -> Option<String> {
         self.stop();
+        self.shared.inherited.store(true, Ordering::SeqCst);
         // SAFETY: the old core handed the descriptor over to be owned here, once.
         self.start_on(unsafe { TcpListener::from_raw_fd(fd) })
     }
@@ -572,6 +579,9 @@ impl Shared {
         {
             let mut connections = self.connections.lock().unwrap();
             stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n")?;
+            if self.inherited.load(Ordering::SeqCst) {
+                stream.write_all(TOOLS_CHANGED)?;
+            }
             if let Some(connection) = connections.get_mut(&id) {
                 connection.1 = true;
             }
@@ -592,7 +602,7 @@ impl Shared {
         let mut next_keep_alive = Instant::now() + self.keep_alive_interval;
         loop {
             let event: &[u8] = match pending.recv_timeout(next_keep_alive.saturating_duration_since(Instant::now())) {
-                Ok(()) => b"data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n",
+                Ok(()) => TOOLS_CHANGED,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     next_keep_alive += self.keep_alive_interval;
                     b": keep-alive\n\n"
@@ -655,6 +665,25 @@ mod tests {
             let count = stream.read(&mut chunk).unwrap();
             assert!(count > 0, "the stream closed");
             received.extend_from_slice(&chunk[..count]);
+        }
+    }
+
+    /// After an update in place, an agent that reconnects lists the new core's tools.
+    #[test]
+    fn a_stream_on_an_inherited_socket_starts_with_the_tools_changed() {
+        use std::os::fd::IntoRawFd;
+        let server = ToolServer::new(Arc::new(|_| {}), None);
+        let url = server.start_inherited(TcpListener::bind("127.0.0.1:0").unwrap().into_raw_fd()).unwrap();
+        let token = server.token(Uuid::new());
+        let mut stream = TcpStream::connect(url.trim_start_matches("http://").trim_end_matches("/mcp")).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(stream, "GET /mcp HTTP/1.1\r\nAuthorization: Bearer {token}\r\nAccept: text/event-stream\r\n\r\n").unwrap();
+        let mut received = String::new();
+        let mut chunk = [0; 256];
+        while !received.contains("tools/list_changed") {
+            let count = stream.read(&mut chunk).unwrap();
+            assert!(count > 0, "the stream closed");
+            received += &String::from_utf8_lossy(&chunk[..count]);
         }
     }
 

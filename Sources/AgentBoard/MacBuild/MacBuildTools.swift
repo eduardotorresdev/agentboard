@@ -231,7 +231,9 @@ final class MacBuildTools {
                       write: (Data, String) async -> Bool) async -> IntentResult {
         var result = result
         for (index, artifact) in (result.artifacts ?? []).enumerated() where ["ipa", "screenshot"].contains(artifact.kind) {
-            let target = worktree + "/.build-mac/" + artifact.id
+            // A signature's id names a folder, as the core looks it up; the others end in the file's name.
+            let name = artifact.id.contains("/") ? "" : "/" + (artifact.path as NSString).lastPathComponent
+            let target = worktree + "/.build-mac/" + artifact.id + name
             guard !artifact.id.contains(".."),
                   let file = artifactFile(artifact.path, outputs: outputs),
                   let data = try? Data(contentsOf: URL(fileURLWithPath: file)),

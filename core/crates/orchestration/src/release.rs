@@ -13,7 +13,7 @@ use connections::{Reply, ToolDefinition, ToolProvider, ToolResult, Uuid};
 
 use crate::board_protocol::{IntentArgs, IntentError, IntentResult};
 use crate::build_sign::{load_key, AppStoreKey};
-use crate::orchestrator::Turn;
+use crate::orchestrator::{Orchestrator, Turn};
 
 const BASE: &str = "https://api.appstoreconnect.apple.com";
 /// Apple caps a token's life at 20 minutes.
@@ -45,14 +45,15 @@ pub fn token(key: &AppStoreKey, now: u64) -> Result<String, String> {
 
 pub struct Api {
     pub base: String,
-    pub token: String,
+    /// A token for one call: one made at the start would expire while a build processes.
+    pub token: Box<dyn Fn() -> Result<String, String>>,
     /// Between two looks at processing.
     pub poll: Duration,
 }
 
 impl Api {
     fn call(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value, IntentError> {
-        let request = ureq::request(method, &format!("{}{path}", self.base)).set("Authorization", &format!("Bearer {}", self.token));
+        let request = ureq::request(method, &format!("{}{path}", self.base)).set("Authorization", &format!("Bearer {}", (self.token)().map_err(failed)?));
         let answer = match body {
             Some(body) => request.send_json(body),
             None => request.call(),
@@ -99,13 +100,15 @@ pub fn upload(api: &Api, ipa: &Path) -> Result<IntentResult, IntentError> {
         "attributes": {"cfBundleShortVersionString": version, "cfBundleVersion": build, "platform": "IOS"},
         "relationships": {"app": {"data": {"type": "apps", "id": app}}}}})))?)?;
     let size = std::fs::metadata(ipa).map_err(|error| failed(error.to_string()))?.len();
-    let file_name = ipa.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| "App.ipa".into());
+    // Always `.ipa`: without the extension Apple calls the package corrupt (ITMS-90168).
+    let file_name = format!("{}.ipa", ipa.file_stem().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| "App".into()));
     let reserved = api.call("POST", "/v1/buildUploadFiles", Some(json!({"data": {"type": "buildUploadFiles",
         "attributes": {"assetType": "ASSET", "fileName": file_name, "fileSize": size, "uti": "com.apple.ipa"},
         "relationships": {"buildUpload": {"data": {"type": "buildUploads", "id": upload}}}}})))?;
     let file_id = id(&reserved)?;
     let mut file = File::open(ipa).map_err(|error| failed(error.to_string()))?;
-    for operation in reserved["data"]["attributes"]["uploadOperations"].as_array().into_iter().flatten() {
+    let operations = reserved["data"]["attributes"]["uploadOperations"].as_array().filter(|operations| !operations.is_empty()).ok_or_else(|| failed("App Store Connect gave nowhere to upload the .ipa."))?;
+    for operation in operations {
         let (offset, length) = (operation["offset"].as_u64().unwrap_or(0), operation["length"].as_u64().unwrap_or(size));
         let mut part = vec![0; length as usize];
         file.seek(SeekFrom::Start(offset)).and_then(|_| file.read_exact(&mut part)).map_err(|error| failed(error.to_string()))?;
@@ -177,8 +180,8 @@ pub fn perform(intent: &str, args: &IntentArgs, data_folder: &Path) -> Result<In
         _ => None,
     };
     let key = load_key(data_folder)?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|since| since.as_secs()).unwrap_or(0);
-    let api = Api { base: BASE.into(), token: token(&key, now).map_err(failed)?, poll: Duration::from_secs(30) };
+    let token = move || token(&key, SystemTime::now().duration_since(UNIX_EPOCH).map(|since| since.as_secs()).unwrap_or(0));
+    let api = Api { base: BASE.into(), token: Box::new(token), poll: Duration::from_secs(30) };
     match ipa {
         Some(ipa) => upload(&api, &ipa),
         None => submit(&api, args.version.as_deref().ok_or_else(|| missing("version"))?, args.build.as_deref().ok_or_else(|| missing("build"))?),
@@ -193,7 +196,7 @@ impl<'a> ToolProvider<Turn<'a>> for AppStoreTools {
         vec![
             ToolDefinition::with_schema(
                 "app_store_upload",
-                "Uploads a signed .ipa to App Store Connect (TestFlight) and waits for processing. The result has the build number and the processing state.",
+                "Uploads a signed .ipa to App Store Connect (TestFlight) . Answers at once; the build number and the processing state come to you as a message when Apple is done, which takes minutes. Don't upload again meanwhile.",
                 json!({"type": "object", "properties": {
                     "ipa": {"type": "string", "description": "The .ipa's id from mac_sign, or its path in your worktree."},
                 }, "required": ["ipa"]}),
@@ -217,12 +220,21 @@ impl<'a> ToolProvider<Turn<'a>> for AppStoreTools {
         let args = IntentArgs { ipa: text("ipa"), version: text("version"), build: text("build"), worktree: Some(worktree), ..Default::default() };
         let intent = if name == "app_store_upload" { "release.upload" } else { "release.submit" };
         let data_folder = turn.data_folder.clone();
-        // Off the main loop: processing takes minutes.
+        let answer = |done: Result<IntentResult, IntentError>| done.map(|result| serde_json::to_string(&result).unwrap_or_default()).map_err(|error| error.message);
+        if intent == "release.submit" {
+            std::thread::spawn(move || reply.send(answer(perform(intent, &args, &data_folder)).map_or_else(ToolResult::error, ToolResult::text)));
+            return;
+        }
+        // Uploading and processing outlast any tool call's clock: the result comes as a message.
+        let handle = turn.handle.clone();
         std::thread::spawn(move || {
-            reply.send(match perform(intent, &args, &data_folder) {
-                Ok(result) => ToolResult::text(serde_json::to_string(&result).unwrap_or_default()),
-                Err(error) => ToolResult::error(error.message),
-            })
+            let ipa = args.ipa.clone().unwrap_or_default();
+            reply.send(ToolResult::text(format!("Uploading {ipa}. The result comes to you as a message when App Store Connect is done; don't upload it again meanwhile.")));
+            let text = match answer(perform(intent, &args, &data_folder)) {
+                Ok(result) => format!("App Store upload of {ipa} ended:\n{result}"),
+                Err(error) => format!("App Store upload of {ipa} failed:\n{error}"),
+            };
+            handle.post(move |orchestrator: &mut Orchestrator, server| orchestrator.turn(server).tell(caller, text, None));
         });
     }
 }
@@ -302,7 +314,7 @@ mod tests {
     }
 
     fn api(base: &str) -> Api {
-        Api { base: base.into(), token: "t".into(), poll: Duration::ZERO }
+        Api { base: base.into(), token: Box::new(|| Ok("t".into())), poll: Duration::ZERO }
     }
 
     fn ipa(folder: &Path) -> PathBuf {
@@ -336,7 +348,10 @@ mod tests {
     fn release_upload_request_sequence() {
         let folder = std::env::temp_dir().join(format!("release-upload-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
-        let ipa = ipa(&folder);
+        // As a file with no extension, the way an older app left it on a host.
+        let made = ipa(&folder);
+        let ipa = folder.join("8c9f3860");
+        std::fs::rename(made, &ipa).unwrap();
         let size = std::fs::metadata(&ipa).unwrap().len();
         let (base, log) = serve(vec![
             ("GET /v1/apps", json!({"data": [{"id": "app1"}]})),
@@ -358,6 +373,7 @@ mod tests {
             "GET /v1/buildUploads/up1",
         ]);
         assert!(log.lock().unwrap()[1].contains(r#""cfBundleVersion":"42""#));
+        assert!(log.lock().unwrap()[2].contains(r#""fileName":"8c9f3860.ipa""#));
     }
 
     #[test]
